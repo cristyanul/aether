@@ -77,6 +77,19 @@ bool lte_has_anomaly(const lte_state_t *s);
 // Copy up to `max` cells into out, sorted strongest signal first. Returns count.
 int lte_get_cells(const lte_state_t *s, lte_cell_rec_t *out, int max);
 
+// Compact POD for persisting learned baseline cells across reboots.
+typedef struct {
+    uint8_t  band;
+    uint16_t pci;
+    uint16_t tac;
+    uint32_t plmn;
+    uint32_t cell_id;
+    int16_t  sig_x10;
+} lte_baseline_rec_t;
+
+int  lte_export_baseline(const lte_state_t *s, lte_baseline_rec_t *out, int max);
+void lte_import_baseline(lte_state_t *s, const lte_baseline_rec_t *in, int count, uint32_t now_ms);
+
 #ifdef __cplusplus
 }
 #endif

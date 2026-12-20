@@ -7,7 +7,27 @@
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "nvs.h"
+#include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+
+#define EVT_JSONL_PATH "/littlefs/events.jsonl"
+#define EVT_JSONL_MAX  32768u
+
+static void jsonl_append(const evlog_entry_t *e)
+{
+    struct stat st;
+    if (stat("/littlefs", &st) != 0) return; // LittleFS not mounted yet
+    const char *mode = "a";
+    if (stat(EVT_JSONL_PATH, &st) == 0 && (size_t)st.st_size >= EVT_JSONL_MAX) {
+        mode = "w"; // simple rotation at 32 KB
+    }
+    FILE *f = fopen(EVT_JSONL_PATH, mode);
+    if (!f) return;
+    fprintf(f, "{\"boot\":%u,\"uptime_min\":%u,\"kind\":%u}\n",
+            (unsigned)e->boot, (unsigned)e->uptime_min, (unsigned)e->kind);
+    fclose(f);
+}
 
 static const char *TAG = "aether-evt";
 #define EVT_NS   "aether-evt"
@@ -52,6 +72,7 @@ static void record(const evlog_entry_t *tmpl)
     e.uptime_min = (uint16_t)(now_ms() / 60000u);
     evlog_append(&s_log, &e);
     store_commit();
+    jsonl_append(&e);
     xSemaphoreGive(s_lock);
 }
 

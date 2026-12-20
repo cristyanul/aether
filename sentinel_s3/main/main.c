@@ -46,14 +46,57 @@ static const char *TAG = "sentinel-s3";
 
 #define HB_PERIOD_MS        2000
 #define SPEC_PERIOD_MS      3000
+#define CFO_PERIOD_MS       10000
 #define LTE_PERIOD_MS       180000
 
-// Primary EU/Romania LTE FDD downlink bands (B3 1800, B1 2100, B7 2600)
+// Regional LTE FDD downlink band profiles (0=EU, 1=NA, 2=APAC)
 static const int32_t s_eu_lte_ranges[][2] = {
-    { 1840000, 1880000 },
-    { 2110000, 2200000 },
-    { 2620000, 2690000 },
+    { 1840000, 1880000 }, // B3 (1800)
+    { 2110000, 2200000 }, // B1 (2100)
+    { 2620000, 2690000 }, // B7 (2600)
 };
+static const int32_t s_na_lte_ranges[][2] = {
+    { 1930000, 1990000 }, // B2 (1900)
+    { 2110000, 2155000 }, // B4 (AWS)
+    { 2620000, 2690000 }, // B7 (2600)
+};
+static const int32_t s_apac_lte_ranges[][2] = {
+    { 2110000, 2170000 }, // B1 (2100)
+    { 1805000, 1880000 }, // B3 (1800)
+    { 2620000, 2690000 }, // B7 (2600)
+};
+
+static volatile uint8_t s_lte_region = 0;
+
+static void region_save(uint8_t r)
+{
+    nvs_handle_t h;
+    if (nvs_open("sentinel", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "region", r);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static uint8_t region_load(void)
+{
+    nvs_handle_t h;
+    uint8_t r = 0;
+    if (nvs_open("sentinel", NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, "region", &r);
+        nvs_close(h);
+    }
+    return (r <= 2) ? r : 0;
+}
+
+static const char *region_name(uint8_t r)
+{
+    switch (r) {
+        case 1:  return "NA (B2/B4/B7)";
+        case 2:  return "APAC (B1/B3/B7)";
+        default: return "EU (B3/B1/B7)";
+    }
+}
 
 static SemaphoreHandle_t           s_tx_mtx = NULL;
 static temperature_sensor_handle_t s_tsens  = NULL;
@@ -179,6 +222,19 @@ static void emit_vtx(const sentinel_vtx_t *v)
     emit_frame(payload);
 }
 
+static void emit_cfo(const sentinel_cfo_t *c)
+{
+    char payload[128];
+    snprintf(payload, sizeof(payload),
+             "CFO,%u,%02x:%02x:%02x:%02x:%02x:%02x,%ld,%d,%u",
+             (unsigned)c->radio,
+             c->mac[0], c->mac[1], c->mac[2], c->mac[3], c->mac[4], c->mac[5],
+             (long)c->cfo_hz,
+             (int)c->rssi,
+             (unsigned)c->channel);
+    emit_frame(payload);
+}
+
 static void run_lte_scan(void)
 {
     if (!s_lte_ready) return;
@@ -186,10 +242,19 @@ static void run_lte_scan(void)
     (void)esp_sdr_rx_set_lpf(0);
     (void)esp_sdr_rx_set_gain(40);
     int shifts = s_xtal_stored ? 3 : CS_SHIFTS_WIDE;
+    uint8_t reg = s_lte_region;
+    const int32_t (*ranges)[2] = s_eu_lte_ranges;
     int nranges = (int)(sizeof(s_eu_lte_ranges) / sizeof(s_eu_lte_ranges[0]));
+    if (reg == 1) {
+        ranges = s_na_lte_ranges;
+        nranges = (int)(sizeof(s_na_lte_ranges) / sizeof(s_na_lte_ranges[0]));
+    } else if (reg == 2) {
+        ranges = s_apac_lte_ranges;
+        nranges = (int)(sizeof(s_apac_lte_ranges) / sizeof(s_apac_lte_ranges[0]));
+    }
 
-    ESP_LOGI(TAG, "Starting receive-only LTE scan (B3/B1/B7, shifts=%d)...", shifts);
-    int n = scan_run(s_eu_lte_ranges, nranges, shifts, s_cells, SCAN_CELLS_MAX);
+    ESP_LOGI(TAG, "Starting receive-only LTE scan (%s, shifts=%d)...", region_name(reg), shifts);
+    int n = scan_run(ranges, nranges, shifts, s_cells, SCAN_CELLS_MAX);
     ESP_LOGI(TAG, "LTE scan complete: %d cell(s) found", n);
 
     for (int i = 0; i < n; i++) {
@@ -224,6 +289,9 @@ static void handle_cmd_line(const char *line)
     buf[sizeof(buf) - 1] = '\0';
 
     char *star = strrchr(buf, '*');
+#ifndef SENTINEL_ALLOW_UNFRAMED_CMD
+    if (!star) return;
+#endif
     if (star) {
         if (strlen(star + 1) != 4) return;
         unsigned got = 0;
@@ -237,6 +305,17 @@ static void handle_cmd_line(const char *line)
         s_spec_now = true;
     } else if (strncmp(buf, "CMD,SCAN_LTE", 12) == 0) {
         s_lte_now = true;
+    } else if (strncmp(buf, "CMD,REGION,", 11) == 0) {
+        int r = atoi(buf + 11);
+        if (r >= 0 && r <= 2) {
+            uint8_t next = (uint8_t)r;
+            if (next != s_lte_region) {
+                s_lte_region = next;
+                region_save(next);
+                ESP_LOGI(TAG, "LTE region switched to %s", region_name(next));
+                s_lte_now = true;
+            }
+        }
     } else if (strncmp(buf, "CMD,SAFE", 8) == 0) {
         ESP_LOGI(TAG, "SAFE window sync received from C6");
     } else if (strncmp(buf, "CMD,ALERT,", 10) == 0) {
@@ -306,6 +385,7 @@ static void sdr_task(void *arg)
     }
 
     int64_t last_spec = 0;
+    int64_t last_cfo  = 0;
     int64_t last_lte  = 0;
 
     if (s_lte_ready) {
@@ -334,6 +414,13 @@ static void sdr_task(void *arg)
             last_spec = esp_timer_get_time() / 1000LL;
         }
 
+        if (esp_sdr_ready && (now - last_cfo >= CFO_PERIOD_MS)) {
+            sentinel_cfo_t cfos[3];
+            int nc = sdr_cfo_sniff(s_xtal_ppb, cfos, 3);
+            for (int i = 0; i < nc; i++) emit_cfo(&cfos[i]);
+            last_cfo = esp_timer_get_time() / 1000LL;
+        }
+
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
@@ -349,6 +436,7 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
+    s_lte_region = region_load();
     s_tx_mtx = xSemaphoreCreateMutex();
 
     temperature_sensor_config_t tcfg = TEMPERATURE_SENSOR_CONFIG_DEFAULT(10, 80);

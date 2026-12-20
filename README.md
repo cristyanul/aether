@@ -11,7 +11,22 @@ Aether is designed sensor-first: it defaults to **Silent Sensor** posture (zero 
 | Node | Chip | Role |
 |---|---|---|
 | **Primary Sensor & UI** | ESP32-C6 SuperMini (160 MHz, Wi-Fi 6 + BLE 5 + 802.15.4) | Passive sniffing (BLE uncoded + Coded PHY, Wi-Fi beacons/probes/probe-responses/NAN action frames, promiscuous 802.15.4 PAN RX + ED), follower detection, Evil-Twin AP detection, RemoteID/DroneID decoder, RF jam detection, posture-gated airtime arbiter, SoftAP Web UI (`http://192.168.4.1/`), OTA updates |
-| **SDR Sentinel** (`sentinel_s3/`) | Seeed Studio XIAO ESP32S3 (240 MHz dual core, external antenna) | **Receive-only** LTE cell scanner (PSS/SSS/PBCH/MIB/SIB1 on EU FDD B3/B1/B7 via vendored `NoModem`, zero TX symbols enforced by `no_tx.cmake`), NVS crystal calibration (`xtal_ppb`), and raw-I/Q 40 MS/s 128-pt Hann FFT 2.4 GHz spectrum analyzer + VTX/FHSS/OOB FPV detector |
+| **SDR Sentinel** (`sentinel_s3/`) | Seeed Studio XIAO ESP32S3 (240 MHz dual core, external antenna) | **Receive-only** LTE cell scanner (PSS/SSS/PBCH/MIB/SIB1 on selectable EU/NA/APAC FDD bands via vendored `NoModem`, zero TX symbols enforced by `no_tx.cmake`), NVS crystal calibration (`xtal_ppb`), and raw-I/Q 40 MS/s 128-pt Hann FFT 2.4 GHz spectrum analyzer + VTX/FHSS/OOB FPV detector |
+
+```mermaid
+flowchart LR
+    subgraph C6["ESP32-C6 SuperMini (Primary Sensor & UI)"]
+        SNIFF["Wi-Fi 6 / BLE 5 / 802.15.4"]
+        CORE["Detection, LTE Guard, DroneID & Tech Census"]
+        UI["SoftAP Web UI & OTA"]
+    end
+    subgraph S3["XIAO ESP32S3 (SDR Sentinel)"]
+        LTE["Receive-only LTE Scanner (NoModem)"]
+        SPEC["40 MS/s Raw-I/Q FFT Spectrum"]
+    end
+    S3 -- "D6/TX (GPIO43) -> RX (GPIO17)\n$HB/$CELL/$SPEC/$VTX*CRC" --> C6
+    C6 -- "TX (GPIO16) -> D7/RX (GPIO44)\n$CMD,...*CRC" --> S3
+```
 
 ### UART Wiring (`115200 8N1`)
 
@@ -109,3 +124,7 @@ The optional `sentinel_s3/` companion firmware uses:
 - [`ESPARGOS/esp-sdr`](https://github.com/ESPARGOS/esp-sdr) (GPL-3.0) — raw baseband I/Q capture path on ESP32-S3.
 
 Aether keeps cellular scanning strictly **receive-only** (no LTE transmit code is linked into `sentinel_s3`).
+
+## License
+- Aether's primary ESP32-C6 firmware, shared pure-C modules, tests, and Web UI are licensed under the [MIT License](LICENSE).
+- Optional builds of the `sentinel_s3/` companion firmware link against `NoModem` (AGPL-3.0) and `esp-sdr` (GPL-3.0), so distributed `sentinel_s3` binaries are subject to those copyleft licenses.

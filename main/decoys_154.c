@@ -182,6 +182,13 @@ static int build_beacon(uint8_t *buf, uint8_t seq)
     return i;
 }
 
+static volatile bool s_paused_154 = false;
+
+void decoys_154_set_paused(bool paused)
+{
+    s_paused_154 = paused;
+}
+
 static void task_154(void *arg)
 {
     bool radio_up = false;
@@ -196,14 +203,17 @@ static void task_154(void *arg)
         // Live toggle: bring the 802.15.4 radio up on first enable and power it
         // back down when disabled, so the web UI switch takes effect without a
         // reboot and frees the radio (and its coex slot) while off.
-        if (!cfg->ieee154_enabled) {
+        if (!cfg->ieee154_enabled || s_paused_154) {
             if (radio_up) {
+                esp_ieee802154_sleep();
+                esp_ieee802154_set_rx_when_idle(false);
                 esp_ieee802154_disable();
                 radio_up = false;
                 s_rate = 0;
-                ESP_LOGW(TAG, "802.15.4 decoys disabled; radio down");
+                ESP_LOGW(TAG, "802.15.4 %s; radio down",
+                         s_paused_154 ? "paused for SoftAP" : "decoys disabled");
             }
-            vTaskDelay(pdMS_TO_TICKS(500));
+            vTaskDelay(pdMS_TO_TICKS(s_paused_154 ? 200 : 500));
             continue;
         }
 
@@ -386,6 +396,7 @@ void decoys_154_drain_ed(jam_ed_sample_t *out)
 void decoys_154_start(void) {
     ESP_LOGI("aether-154", "802.15.4 radio not present on this chip; skipping");
 }
+void decoys_154_set_paused(bool paused) { (void)paused; }
 uint32_t decoys_154_rate(void) { return 0; }
 uint32_t decoys_154_thread_rate(void) { return 0; }
 void decoys_154_drain_ed(jam_ed_sample_t *out) {

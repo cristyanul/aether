@@ -26,6 +26,8 @@ void world_sensor_on_vtx(uint16_t freq_mhz, uint8_t bw_mhz,
                          int8_t peak_dbm, uint8_t kind);
 void world_sensor_on_spec(const sentinel_spec_t *sp);
 void world_sensor_on_154_pan(uint16_t pan_id);
+void world_sensor_on_targeted_deauth(void);
+void world_sensor_on_matter(void);
 
 void world_sensor_get_summary(tech_summary_t *out);
 int  world_sensor_get_drones(drone_rec_t *out, int max);

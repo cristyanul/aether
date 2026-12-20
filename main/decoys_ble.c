@@ -31,6 +31,7 @@
 #include "config.h"
 #include "profiles.h"
 #include "sniff_ble.h"
+#include "ble_companion.h"
 #include "persona.h"
 #include "airtime_arb.h"
 #include "detector.h"
@@ -217,7 +218,6 @@ static void aether_run(void)
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
-        advertising = true;
 
         airtime_budget_t ab = airtime_compute_posture((aether_posture_t)cfg->posture,
                                                       cfg->airtime_adaptive,
@@ -370,6 +370,7 @@ void decoys_ble_start(void)
     ble_hs_cfg.reset_cb = on_reset;
 
     ble_svc_gap_init();
+    ble_companion_init();
 
     nimble_port_freertos_init(nimble_host_task);
     xTaskCreate(aether_task, "aether", 4096, NULL, 5, NULL);

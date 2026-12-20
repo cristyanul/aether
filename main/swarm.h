@@ -4,11 +4,15 @@
 
 #define SWARM_MSG_WIFI_PROBE 0x01
 #define SWARM_MSG_THREAT     0x02
+#define SWARM_MSG_INTEL      0x03
 
-// Protocol magic ("SPL4"). Bump when the wire format changes; rejects stray /
-// mismatched frames early. Bumped from "SPL3" when the anti-replay
-// {boot_id, seq} fields were added to the authenticated payload.
-#define SWARM_PROTO_MAGIC 0x53504C34u
+#define SWARM_INTEL_DRONE    1
+#define SWARM_INTEL_JAM      2
+#define SWARM_INTEL_CELL     3
+
+// Protocol magic ("SPL5"). Bump when the wire format changes; rejects stray /
+// mismatched frames early. Bumped from "SPL4" for SWARM_MSG_INTEL sharing.
+#define SWARM_PROTO_MAGIC 0x53504C35u
 
 // Fixed rendezvous channel for ESP-NOW persona exchange. The single radio can
 // only be on one channel at a time, so swarm members periodically park here to
@@ -71,6 +75,29 @@ void swarm_broadcast_persona(swarm_persona_t *persona);
 
 // Pop one authenticated persona from the RX queue. Returns false if none.
 bool swarm_receive_persona(swarm_persona_t *out_persona);
+
+// Shared cross-domain threat intel (drone, RF jam, LTE anomaly) across swarm nodes.
+typedef struct {
+    uint32_t magic;        // SWARM_PROTO_MAGIC
+    uint8_t  type;         // SWARM_MSG_INTEL
+    uint8_t  kind;         // SWARM_INTEL_*
+    int8_t   rssi;         // dBm / relative signal
+    uint16_t freq_or_band; // MHz (drone) or band (jam/cell)
+    uint16_t aux;          // PCI (cell), duration_s (jam), src (drone)
+    char     label[12];    // short tag
+    uint32_t boot_id;      // sender anti-replay boot counter
+    uint32_t seq;          // sender anti-replay sequence counter
+    uint8_t  auth[8];      // truncated HMAC-SHA256 over preceding fields
+} __attribute__((packed)) swarm_intel_t;
+
+// Stamp magic + auth and broadcast shared drone/jam/cell intel.
+void swarm_broadcast_intel(swarm_intel_t *intel);
+
+// Pop one authenticated peer intel report from the RX queue.
+bool swarm_receive_intel(swarm_intel_t *out_intel);
+
+// Total authenticated peer intel frames received since boot.
+uint32_t swarm_peer_intel_count(void);
 
 // Best-effort fleet size from the authenticated-peer roster: 1 (self) + distinct
 // peers we've received valid frames from. For divide-and-conquer channel coverage.

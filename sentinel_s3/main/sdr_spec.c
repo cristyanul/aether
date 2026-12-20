@@ -2,6 +2,7 @@
 // and wideband VTX / FHSS burst detector for the XIAO ESP32S3 SDR Sentinel.
 
 #include "sdr_spec.h"
+#include "cfo_core.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -279,4 +280,62 @@ int sdr_spec_sweep(sentinel_spec_t *spec,
 
     if (vtx_count) *vtx_count = found;
     return 0;
+}
+
+int sdr_cfo_sniff(int32_t xtal_ppb, sentinel_cfo_t *out, int max)
+{
+    if (!out || max <= 0) return 0;
+
+    static const struct { uint8_t ch; uint32_t mhz; } ble_chs[3] = {
+        { 37, 2402 },
+        { 38, 2426 },
+        { 39, 2480 },
+    };
+
+    int found = 0;
+    // Capture 16384 @ 40 MS/s => ~409 us => ~409 1-MS/s symbols (enough for AA+hdr+AdvA)
+    enum { RAW_N = 8192, MAX_SYM = 256 };
+    static int16_t s_iq_1m[MAX_SYM * 2];
+
+    for (int i = 0; i < 3 && found < max; i++) {
+        esp_sdr_fofs_khz = 0;
+        if (esp_sdr_set_freq(ble_chs[i].mhz) != 0) continue;
+        sdr_sleep_ms(2);
+        (void)esp_sdr_rx_set_gain(ESP_SDR_RX_GAIN_AUTO);
+        (void)esp_sdr_rx_set_lpf(ESP_SDR_RX_LPF_AUTO);
+
+        struct esp_sdr_rx_burst burst = {0};
+        if (esp_sdr_rx_capture_at(ESP_SDR_RATE_40MSPS, RAW_N, &burst, 0, 0, NULL) != 0) {
+            continue;
+        }
+        if (!burst.words || burst.count < 40 * 120) continue;
+
+        size_t nsym = burst.count / 40u;
+        if (nsym > MAX_SYM) nsym = MAX_SYM;
+        for (size_t s = 0; s < nsym; s++) {
+            int32_t si = 0, sq = 0;
+            size_t base = s * 40u;
+            for (size_t k = 0; k < 40u; k++) {
+                uint32_t w = burst.words[base + k];
+                si += (int32_t)esp_sdr_rx_i(w);
+                sq += (int32_t)esp_sdr_rx_q(w);
+            }
+            s_iq_1m[s * 2]     = (int16_t)(si / 40);
+            s_iq_1m[s * 2 + 1] = (int16_t)(sq / 40);
+        }
+
+        uint8_t mac[6];
+        int32_t cfo_hz = 0;
+        int8_t  rssi   = -98;
+        if (cfo_estimate_ble_adv(s_iq_1m, nsym, 1000000u, ble_chs[i].ch, xtal_ppb,
+                                 mac, &cfo_hz, &rssi)) {
+            out[found].radio   = 0; // BLE
+            memcpy(out[found].mac, mac, 6);
+            out[found].cfo_hz  = cfo_hz;
+            out[found].rssi    = rssi;
+            out[found].channel = ble_chs[i].ch;
+            found++;
+        }
+    }
+    return found;
 }

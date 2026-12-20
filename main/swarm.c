@@ -13,6 +13,8 @@
 static const char *TAG = "aether-swarm";
 static QueueHandle_t s_swarm_queue = NULL;   // personas (decoy sharing)
 static QueueHandle_t s_threat_queue = NULL;  // peer threat reports
+static QueueHandle_t s_intel_queue = NULL;   // peer drone/jam/cell intel
+static volatile uint32_t s_peer_intel_count = 0;
 static const uint8_t broadcast_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 // Anti-replay counters for OUR outbound frames (see swarm.h). boot_id is loaded
@@ -142,6 +144,15 @@ static void swarm_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *d
         if (!ct_eq(expect, threat.auth, 8)) return;
         if (!replay_ok(recv_info->src_addr, threat.boot_id, threat.seq)) return;
         if (s_threat_queue) xQueueSend(s_threat_queue, &threat, 0);
+    } else if (type == SWARM_MSG_INTEL && len == (int)sizeof(swarm_intel_t)) {
+        swarm_intel_t intel;
+        memcpy(&intel, data, sizeof(intel));
+        uint8_t expect[8];
+        if (!swarm_hmac(&intel, offsetof(swarm_intel_t, auth), expect)) return;
+        if (!ct_eq(expect, intel.auth, 8)) return;
+        if (!replay_ok(recv_info->src_addr, intel.boot_id, intel.seq)) return;
+        __atomic_fetch_add(&s_peer_intel_count, 1, __ATOMIC_RELAXED);
+        if (s_intel_queue) xQueueSend(s_intel_queue, &intel, 0);
     }
 }
 
@@ -167,7 +178,8 @@ void swarm_init(void)
 
     s_swarm_queue = xQueueCreate(20, sizeof(swarm_persona_t));
     s_threat_queue = xQueueCreate(10, sizeof(swarm_threat_t));
-    if (!s_swarm_queue || !s_threat_queue) {
+    s_intel_queue = xQueueCreate(12, sizeof(swarm_intel_t));
+    if (!s_swarm_queue || !s_threat_queue || !s_intel_queue) {
         ESP_LOGE(TAG, "swarm queue alloc failed");
         return;
     }
@@ -242,6 +254,29 @@ bool swarm_receive_threat(swarm_threat_t *out_threat)
 {
     if (!s_threat_queue) return false;
     return xQueueReceive(s_threat_queue, out_threat, 0) == pdTRUE;
+}
+
+void swarm_broadcast_intel(swarm_intel_t *intel)
+{
+    if (!config_get()->swarm_enabled || !intel) return;
+    intel->magic   = SWARM_PROTO_MAGIC;
+    intel->type    = SWARM_MSG_INTEL;
+    intel->boot_id = s_boot_id;
+    intel->seq     = __atomic_add_fetch(&s_seq, 1, __ATOMIC_RELAXED);
+    if (!swarm_hmac(intel, offsetof(swarm_intel_t, auth), intel->auth)) return;
+    esp_err_t err = esp_now_send(broadcast_mac, (const uint8_t *)intel, sizeof(*intel));
+    if (err != ESP_OK) ESP_LOGD(TAG, "Swarm intel broadcast failed: %d", err);
+}
+
+bool swarm_receive_intel(swarm_intel_t *out_intel)
+{
+    if (!s_intel_queue) return false;
+    return xQueueReceive(s_intel_queue, out_intel, 0) == pdTRUE;
+}
+
+uint32_t swarm_peer_intel_count(void)
+{
+    return s_peer_intel_count;
 }
 
 bool swarm_using_default_key(void)

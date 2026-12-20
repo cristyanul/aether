@@ -32,6 +32,7 @@
 #include "detector.h"
 #include "jam_detect.h"
 #include "sniff_wifi.h"
+#include "pcap_capture.h"
 #include "events.h"
 #include "sentinel_uart.h"
 #include "world_sensor.h"
@@ -118,6 +119,7 @@ void app_main(void)
     // disabled an engine idles cheaply; BLE stops advertising and 802.15.4
     // powers its radio down, while Wi-Fi parks its probe flood.
     events_start();   // forensic timeline; ready before the producers below record into it
+    pcap_capture_init();
     decoys_ble_start();
     decoys_154_start();
     decoys_wifi_start();
@@ -133,27 +135,59 @@ void app_main(void)
 
     button_init();
     bool ui_active = false;
+    bool ps_active = false;
+    uint32_t last_maint_log = 0;
     for (;;) {
         if (button_pressed()) {
             ui_active = !ui_active;
             if (ui_active) {
+                if (ps_active) { esp_wifi_set_ps(WIFI_PS_NONE); ps_active = false; }
                 webui_start();
                 status_led_set(LED_STATE_MAINTENANCE);
+                last_maint_log = 0;
             } else {
                 webui_stop();
                 status_led_set(LED_STATE_RUNNING);
             }
         }
-        if (!ui_active) {
-            const aether_cfg_t *c = config_get();
+        uint32_t delay_ms = 50;
+        if (ui_active) {
+            uint32_t now = esp_log_timestamp();
+            if (now - last_maint_log >= 3000) {
+                wifi_mode_t wm = WIFI_MODE_NULL;
+                uint8_t ch = 0;
+                wifi_second_chan_t sec = WIFI_SECOND_CHAN_NONE;
+                wifi_config_t chk = {0};
+                esp_wifi_get_mode(&wm);
+                esp_wifi_get_channel(&ch, &sec);
+                esp_wifi_get_config(WIFI_IF_AP, &chk);
+                ESP_LOGW(TAG, "MAINT ACTIVE: mode=%d ch=%u ssid='%.*s'",
+                         (int)wm, ch, (int)chk.ap.ssid_len, (const char *)chk.ap.ssid);
+                last_maint_log = now;
+            }
+        } else {
+            aether_cfg_t c;
+            config_snapshot(&c);
             led_state_t st = LED_STATE_RUNNING;
+            bool jam = c.jam_detect_enabled && jam_detect_alert();
+            bool alert = (c.detect_enabled && detector_alert()) ||
+                         (c.sentinel_enabled && sentinel_lte_anomaly()) ||
+                         world_sensor_drone_active();
             // Jam (active spectrum attack) takes visual priority over a follower alert.
-            if (c->jam_detect_enabled && jam_detect_alert())          st = LED_STATE_JAM;
-            else if ((c->detect_enabled && detector_alert()) ||
-                     (c->sentinel_enabled && sentinel_lte_anomaly()) ||
-                     world_sensor_drone_active())                       st = LED_STATE_ALERT;
+            if (jam)        st = LED_STATE_JAM;
+            else if (alert) st = LED_STATE_ALERT;
             status_led_set(st);
+
+            bool want_ps = c.sentry_mode && !jam && !alert;
+            if (want_ps && !ps_active) {
+                esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
+                ps_active = true;
+            } else if (!want_ps && ps_active) {
+                esp_wifi_set_ps(WIFI_PS_NONE);
+                ps_active = false;
+            }
+            if (ps_active) delay_ms = 250;
         }
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
     }
 }

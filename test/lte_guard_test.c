@@ -63,6 +63,20 @@ int main(void)
     assert(lte_on_scene_change(&s, 21000) & LTE_ANOM_FOLLOWING_CELL); // 2 scenes -> alert!
     assert(lte_has_anomaly(&s));
 
+    // 5. Export / import baseline across reboot
+    lte_baseline_rec_t saved[8];
+    int nb = lte_export_baseline(&s, saved, 8);
+    assert(nb == 1);
+    assert(saved[0].pci == 37 && saved[0].plmn == 22601);
+
+    lte_state_t s2;
+    lte_init(&s2);
+    lte_import_baseline(&s2, saved, nb, 0);
+    // Same strong rogue cell immediately flags post-reboot without re-learning
+    uint8_t flags2 = lte_ingest_cell(&s2, &rogue, 1000);
+    assert(flags2 & LTE_ANOM_STRONG_UNKNOWN);
+    assert(flags2 & LTE_ANOM_TAC_MISMATCH);
+
     printf("OK\n");
     return 0;
 }

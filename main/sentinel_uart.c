@@ -7,6 +7,7 @@
 #include "driver/uart.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -16,6 +17,7 @@
 #include "events.h"
 #include "jam_detect.h"
 #include "remote_alert.h"
+#include "swarm.h"
 #include "world_sensor.h"
 
 static const char *TAG = "aether-sent";
@@ -25,6 +27,8 @@ static const char *TAG = "aether-sent";
 #define SENT_LINE_MAX      256
 #define SENT_LINK_TTL_MS   15000u
 #define SENT_SAFE_MS       180000u
+#define LTE_NVS_NS         "aether_lte"
+#define LTE_NVS_BASE_KEY   "base"
 
 static SemaphoreHandle_t s_lock;
 static lte_state_t       s_lte;
@@ -33,8 +37,36 @@ static bool              s_spec_valid;
 static sentinel_hb_t     s_hb;
 static uint32_t          s_last_rx_ms;
 static bool              s_ever_rx;
+static bool              s_region_synced;
 static uint32_t          s_rx_frames;
 static uint32_t          s_crc_errors;
+
+static void lte_save_baseline_unlocked(void)
+{
+    lte_baseline_rec_t recs[LTE_MAX_CELLS];
+    int n = lte_export_baseline(&s_lte, recs, LTE_MAX_CELLS);
+    if (n <= 0) return;
+    nvs_handle_t h;
+    if (nvs_open(LTE_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_blob(h, LTE_NVS_BASE_KEY, recs, (size_t)n * sizeof(lte_baseline_rec_t));
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static int lte_load_baseline_unlocked(uint32_t t)
+{
+    nvs_handle_t h;
+    if (nvs_open(LTE_NVS_NS, NVS_READONLY, &h) != ESP_OK) return 0;
+    lte_baseline_rec_t recs[LTE_MAX_CELLS];
+    size_t sz = sizeof(recs);
+    esp_err_t err = nvs_get_blob(h, LTE_NVS_BASE_KEY, recs, &sz);
+    nvs_close(h);
+    if (err != ESP_OK || sz < sizeof(lte_baseline_rec_t)) return 0;
+    int count = (int)(sz / sizeof(lte_baseline_rec_t));
+    lte_import_baseline(&s_lte, recs, count, t);
+    return count;
+}
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -153,6 +185,8 @@ void sentinel_on_scene_change(void)
 static void handle_msg(const sentinel_msg_t *m, uint32_t t)
 {
     bool macro_move = false;
+    bool save_base = false;
+    bool send_region = false;
     uint8_t new_anom = 0;
     lte_cell_rec_t top = {0};
 
@@ -163,12 +197,23 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
         switch (m->kind) {
             case SENT_MSG_HB:
                 s_hb = m->d.hb;
+                if (!s_region_synced) {
+                    s_region_synced = true;
+                    send_region = true;
+                }
                 break;
-            case SENT_MSG_CELL:
+            case SENT_MSG_CELL: {
+                bool was_learning = s_lte.learning;
+                int prev_ncells = s_lte.ncells;
                 new_anom = lte_ingest_cell(&s_lte, &m->d.cell, t);
                 macro_move = lte_take_macro_move(&s_lte);
+                if ((was_learning && s_lte.ncells > prev_ncells) ||
+                    (was_learning && !s_lte.learning)) {
+                    save_base = true;
+                }
                 if (new_anom) top = s_lte.top_anom;
                 break;
+            }
             case SENT_MSG_SPEC:
                 s_spec = m->d.spec;
                 s_spec_valid = true;
@@ -179,10 +224,18 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
             default:
                 break;
         }
+        if (save_base) lte_save_baseline_unlocked();
         xSemaphoreGive(s_lock);
     }
 
     // Dispatch outside s_lock to avoid lock ordering issues.
+    if (send_region) {
+        aether_cfg_t cfg;
+        config_snapshot(&cfg);
+        char reg_arg[4];
+        snprintf(reg_arg, sizeof(reg_arg), "%u", (unsigned)(cfg.lte_region <= 2 ? cfg.lte_region : 0));
+        sentinel_send_cmd("REGION", reg_arg);
+    }
     if (m->kind == SENT_MSG_CELL) {
         if (macro_move) detector_hint_macro_move();
         if (new_anom) {
@@ -190,6 +243,13 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
                      top.band, top.pci, new_anom, top.sig_x10 / 10.0);
             events_record_cell_anomaly(top.band, new_anom, top.pci, top.sig_x10);
             remote_alert_cell(top.band, top.pci, new_anom, top.sig_x10 / 10);
+            swarm_intel_t si = {0};
+            si.kind = SWARM_INTEL_CELL;
+            si.rssi = (int8_t)(top.sig_x10 / 10);
+            si.freq_or_band = top.band;
+            si.aux = top.pci;
+            snprintf(si.label, sizeof(si.label), "B%u:%u", top.band, top.pci);
+            swarm_broadcast_intel(&si);
         }
     } else if (m->kind == SENT_MSG_SPEC) {
         jam_sdr_sample_t r = {
@@ -265,7 +325,12 @@ void sentinel_uart_start(void)
     s_lock = xSemaphoreCreateMutex();
     if (!s_lock) { ESP_LOGE(TAG, "alloc failed"); return; }
     lte_init(&s_lte);
-    lte_begin_safe(&s_lte, now_ms(), SENT_SAFE_MS);
+    int loaded = lte_load_baseline_unlocked(now_ms());
+    if (loaded > 0) {
+        ESP_LOGI(TAG, "Loaded %d persisted LTE baseline cell(s) from NVS", loaded);
+    } else {
+        lte_begin_safe(&s_lte, now_ms(), SENT_SAFE_MS);
+    }
 
     uart_config_t ucfg = {
         .baud_rate  = CONFIG_AETHER_SENTINEL_UART_BAUD,

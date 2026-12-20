@@ -68,6 +68,53 @@ int main(void)
     tech_get_summary(&s, &sum, 190000);
     assert(sum.ieee154_pans == 1); // 0x1234 refreshed, 0x5678 expired
 
+    // 8. Same-BSSID open downgrade raises evil_twin
+    uint8_t bssid_down[6] = { 0xEE, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    tech_classify_wifi_beacon(&s, bssid_down, -55, 11, true, "CorpNet", 7, 191000, &evil);
+    assert(!evil);
+    tech_classify_wifi_beacon(&s, bssid_down, -52, 11, false, "CorpNet", 7, 192000, &evil);
+    assert(evil);
+
+    // 9. Karma/Mana trap: one BSSID advertising >= 4 distinct SSIDs in 60s
+    uint8_t bssid_karma[6] = { 0xFE, 0xED, 0xFA, 0xCE, 0x00, 0x01 };
+    tech_classify_wifi_beacon(&s, bssid_karma, -48, 6, false, "FreeWifi1", 9, 200000, &evil);
+    tech_classify_wifi_beacon(&s, bssid_karma, -48, 6, false, "Starbucks", 9, 201000, &evil);
+    tech_classify_wifi_beacon(&s, bssid_karma, -48, 6, false, "AirportWiFi", 11, 202000, &evil);
+    tech_get_summary(&s, &sum, 203000);
+    assert(sum.karma_count == 0);
+    tech_classify_wifi_beacon(&s, bssid_karma, -48, 6, false, "HotelGuest", 10, 204000, &evil);
+    tech_get_summary(&s, &sum, 205000);
+    assert(sum.karma_count == 1);
+
+    // 10. WPA3 -> WPA2 downgrade detection + targeted deauth + Matter count
+    // RSN IE (0x30): ver=1, group=00:0F:AC:04, pc=1, pairwise=00:0F:AC:04, ac=1, AKM=00:0F:AC:08 (SAE)
+    uint8_t rsn_wpa3[] = {
+        0x30, 20, 0x01, 0x00,
+        0x00, 0x0F, 0xAC, 0x04,
+        0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04,
+        0x01, 0x00, 0x00, 0x0F, 0xAC, 0x08,
+        0x00, 0x00
+    };
+    uint8_t rsn_wpa2[] = {
+        0x30, 20, 0x01, 0x00,
+        0x00, 0x0F, 0xAC, 0x04,
+        0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04,
+        0x01, 0x00, 0x00, 0x0F, 0xAC, 0x02,
+        0x00, 0x00
+    };
+    uint8_t bssid_w3[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+    uint8_t bssid_w2[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x77 };
+    assert(tech_parse_rsn_tier(true, rsn_wpa3, sizeof(rsn_wpa3)) == 3);
+    assert(tech_parse_rsn_tier(true, rsn_wpa2, sizeof(rsn_wpa2)) == 2);
+    tech_classify_wifi_beacon_ex(&s, bssid_w3, -50, 6, true, "OfficeW3", 8, rsn_wpa3, sizeof(rsn_wpa3), 210000, &evil);
+    tech_classify_wifi_beacon_ex(&s, bssid_w2, -45, 6, true, "OfficeW3", 8, rsn_wpa2, sizeof(rsn_wpa2), 211000, &evil);
+    tech_note_targeted_deauth(&s, 212000);
+    tech_note_matter(&s, 212000);
+    tech_get_summary(&s, &sum, 213000);
+    assert(sum.downgrade_count >= 1);
+    assert(sum.deauth_targeted_count == 1);
+    assert(sum.matter_count == 1);
+
     printf("OK\n");
     return 0;
 }

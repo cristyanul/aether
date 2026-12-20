@@ -26,3 +26,6 @@ CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 # esp_ota_mark_app_valid once init succeeds — see ota_confirm_healthy() in
 # aether_main.c.
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# Async WebSocket streaming for live spectrum/status push in the Web UI.
+CONFIG_HTTPD_WS_SUPPORT=y

@@ -1,4 +1,45 @@
+let lastEvents = [];
+let lastDrones = [];
+let lastCells = [];
+let specHistory = [];
+let userPos = null;
+
+function syncDeviceClock() {
+    fetch('/api/time', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ epoch_s: Math.floor(Date.now() / 1000) })
+    }).catch(() => {});
+}
+
+function connectWs() {
+    try {
+        const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+        const ws = new WebSocket(proto + location.host + '/api/ws');
+        ws.onmessage = (ev) => {
+            try {
+                const m = JSON.parse(ev.data);
+                if (m.type === 'tick' && m.spec) {
+                    drawSparkline(m.spec);
+                    drawWaterfall(m.spec);
+                }
+            } catch (e) { /* ignore malformed frame */ }
+        };
+        ws.onclose = () => setTimeout(connectWs, 5000);
+        ws.onerror = () => ws.close();
+    } catch (e) { /* WS unsupported; REST polling remains active */ }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
+    // Sync browser wall-clock time so current-boot forensic events show HH:MM:SS.
+    syncDeviceClock();
+    connectWs();
+    // Optional browser geolocation to center the offline airspace canvas map.
+    if (navigator.geolocation) {
+        navigator.geolocation.getCurrentPosition(pos => {
+            userPos = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+        }, () => {}, { maximumAge: 60000, timeout: 4000 });
+    }
     // Serialized polling so only ONE HTTP request hits the C6's single-threaded
     // httpd worker at a time (prevents socket exhaustion / partial loads).
     (async function pollLoop() {
@@ -25,6 +66,11 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn-sent-spec')?.addEventListener('click', () => sendSentinelCmd('SCAN_SPEC'));
     document.getElementById('btn-sent-safe')?.addEventListener('click', () => sendSentinelCmd('SAFE'));
     document.getElementById('btn-log-csv')?.addEventListener('click', downloadLogCsv);
+    document.getElementById('btn-events-csv')?.addEventListener('click', downloadEventsCsv);
+    document.getElementById('btn-export-geojson')?.addEventListener('click', exportGeoJson);
+    document.getElementById('btn-export-kml')?.addEventListener('click', exportKml);
+    document.getElementById('btn-export-wigle')?.addEventListener('click', exportWigleCsv);
+    document.getElementById('btn-export-cot')?.addEventListener('click', exportTakCot);
     document.getElementById('btn-safe').addEventListener('click', async (e) => {
         const b = e.target;
         await fetch('/api/safe', { method: 'POST' });
@@ -46,6 +92,8 @@ document.addEventListener('DOMContentLoaded', () => {
             jam_detect_enabled: document.getElementById('jam_detect_enabled').checked,
             sentinel_enabled: document.getElementById('sentinel_enabled').checked,
             airtime_adaptive: document.getElementById('airtime_adaptive').checked,
+            companion_ble_enabled: document.getElementById('companion_ble_enabled')?.checked || false,
+            sentry_mode: document.getElementById('sentry_mode')?.checked || false,
             ieee154_respond: document.getElementById('ieee154_respond').checked,
             ble_adv_ms: parseInt(document.getElementById('ble_adv_ms').value),
             ble_name_prob: parseInt(document.getElementById('ble_name_prob').value),
@@ -58,7 +106,8 @@ document.addEventListener('DOMContentLoaded', () => {
             alert_webhook: document.getElementById('alert_webhook').value,
             softap_ssid: document.getElementById('softap_ssid').value,
             softap_pass: document.getElementById('softap_pass').value,
-            swarm_key: document.getElementById('swarm_key').value
+            swarm_key: document.getElementById('swarm_key').value,
+            lte_region: parseInt(document.getElementById('lte_region')?.value || '0', 10)
         };
         const btn = document.querySelector('.btn.primary');
         const origText = btn.innerText;
@@ -138,6 +187,10 @@ async function fetchConfig() {
         document.getElementById('jam_detect_enabled').checked = cfg.jam_detect_enabled;
         document.getElementById('sentinel_enabled').checked = cfg.sentinel_enabled !== false;
         document.getElementById('airtime_adaptive').checked = cfg.airtime_adaptive !== false;
+        const cb = document.getElementById('companion_ble_enabled');
+        if (cb) cb.checked = !!cfg.companion_ble_enabled;
+        const sm = document.getElementById('sentry_mode');
+        if (sm) sm.checked = !!cfg.sentry_mode;
         document.getElementById('alert_enabled').checked = cfg.alert_enabled;
         document.getElementById('alert_webhook').value = cfg.alert_webhook || '';
 
@@ -151,6 +204,8 @@ async function fetchConfig() {
         document.getElementById('softap_ssid').value = cfg.softap_ssid;
         document.getElementById('softap_pass').value = cfg.softap_pass;
         document.getElementById('swarm_key').value = '';   // never returned by the device (redacted)
+        const lr = document.getElementById('lte_region');
+        if (lr) lr.value = String(cfg.lte_region || 0);
         applyCaps(cfg.caps || {});
     } catch (e) {
         console.error(e);
@@ -201,6 +256,8 @@ async function fetchStatus() {
         document.getElementById('stat-awdl').innerText = (st.awdl_rate ?? 0) + '/s';
         const airEl = document.getElementById('stat-airtime');
         if (airEl) airEl.innerText = st.airtime_mode || 'normal';
+        const swEl = document.getElementById('stat-swarm-intel');
+        if (swEl) swEl.innerText = st.swarm_intel || 0;
         if (typeof st.posture === 'number') highlightPosture(st.posture);
         const badge = document.getElementById('threat-badge');
         const n = st.threats || 0;
@@ -402,6 +459,7 @@ async function fetchEvents() {
         const res = await fetch('/api/events');
         const data = await res.json();
         const log = data.log || [];
+        lastEvents = log;
         document.getElementById('event-log-count').textContent = log.length;
         const tbl = document.getElementById('event-log-table');
         if (!tbl) return;
@@ -438,7 +496,9 @@ async function fetchEvents() {
                 label = 'Boot';
                 detail = 'device started';
             }
-            html += '<tr><td>b' + e.boot + '+' + e.uptime_min + 'm</td><td>' + label +
+            const whenStr = e.epoch_s ? new Date(e.epoch_s * 1000).toTimeString().slice(0, 8)
+                                      : ('b' + e.boot + '+' + e.uptime_min + 'm');
+            html += '<tr><td>' + whenStr + '</td><td>' + label +
                 '</td><td>' + detail + '</td></tr>';
         });
         tbl.innerHTML = html;
@@ -455,6 +515,145 @@ function downloadLogCsv() {
     a.download = 'aether-threats.csv';
     a.click();
     URL.revokeObjectURL(a.href);
+}
+
+function downloadText(filename, content, mime) {
+    const blob = new Blob([content], { type: mime });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(a.href);
+}
+
+function downloadEventsCsv() {
+    const rows = [['when', 'boot', 'uptime_min', 'kind', 'detail']];
+    lastEvents.forEach(e => {
+        const when = e.epoch_s ? new Date(e.epoch_s * 1000).toISOString() : ('b' + e.boot + '+' + e.uptime_min + 'm');
+        const detail = JSON.stringify(e).replace(/"/g, '""');
+        rows.push([when, e.boot, e.uptime_min, e.kind, '"' + detail + '"']);
+    });
+    downloadText('aether-events.csv', rows.map(r => r.join(',')).join('\n'), 'text/csv');
+}
+
+function exportGeoJson() {
+    const features = [];
+    if (userPos) {
+        features.push({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [userPos.lon, userPos.lat] },
+            properties: { kind: 'observer', name: 'Aether' }
+        });
+    }
+    lastDrones.filter(d => d.has_loc).forEach(d => {
+        features.push({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [d.lon, d.lat, d.alt || 0] },
+            properties: { kind: 'drone', src: d.src, label: d.label, rssi: d.rssi, freq_mhz: d.freq }
+        });
+    });
+    downloadText('aether-airspace.geojson', JSON.stringify({ type: 'FeatureCollection', features }, null, 2), 'application/geo+json');
+}
+
+function exportKml() {
+    let body = '';
+    lastDrones.filter(d => d.has_loc).forEach(d => {
+        body += '<Placemark><name>' + (d.label || 'drone') + '</name>' +
+            '<description>' + d.src + ' ' + d.freq + ' MHz ' + d.rssi + ' dBm</description>' +
+            '<Point><coordinates>' + d.lon + ',' + d.lat + ',' + (d.alt || 0) + '</coordinates></Point></Placemark>';
+    });
+    const kml = '<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Aether Airspace</name>' + body + '</Document></kml>';
+    downloadText('aether-airspace.kml', kml, 'application/vnd.google-earth.kml+xml');
+}
+
+function exportWigleCsv() {
+    const rows = [
+        'WigleWifi-1.4,appRelease=aether,model=ESP32-C6,release=1,device=aether,display=webui,board=esp32c6,brand=Aether',
+        'MAC,SSID,AuthMode,FirstSeen,Channel,RSSI,CurrentLatitude,CurrentLongitude,AltitudeMeters,AccuracyMeters,Type'
+    ];
+    const nowIso = new Date().toISOString();
+    const lat = userPos ? userPos.lat.toFixed(6) : '0';
+    const lon = userPos ? userPos.lon.toFixed(6) : '0';
+    lastDrones.forEach(d => {
+        const dlat = d.has_loc ? d.lat.toFixed(6) : lat;
+        const dlon = d.has_loc ? d.lon.toFixed(6) : lon;
+        rows.push([d.src, '"' + (d.label || 'drone') + '"', '[RID]', nowIso, d.freq, d.rssi, dlat, dlon, d.alt || 0, 10, 'BLE/WIFI'].join(','));
+    });
+    downloadText('aether-wigle.csv', rows.join('\n'), 'text/csv');
+}
+
+function exportTakCot() {
+    const now = new Date();
+    const stale = new Date(now.getTime() + 120000);
+    const items = lastDrones.filter(d => d.has_loc).map(d =>
+        '<event version="2.0" uid="aether-' + (d.label || 'drone') + '" type="a-u-A-M-H-Q" how="m-g" time="' +
+        now.toISOString() + '" start="' + now.toISOString() + '" stale="' + stale.toISOString() + '">' +
+        '<point lat="' + d.lat + '" lon="' + d.lon + '" hae="' + (d.alt || 0) + '" ce="25" le="25"/>' +
+        '<detail><contact callsign="' + (d.label || 'DRONE') + '"/><remarks>' + d.src + ' ' + d.freq + 'MHz ' + d.rssi + 'dBm</remarks></detail></event>'
+    );
+    const xml = '<?xml version="1.0" encoding="UTF-8"?><events>' + items.join('\n') + '</events>';
+    downloadText('aether-airspace-cot.xml', xml, 'application/xml');
+}
+
+function drawWaterfall(spec) {
+    const cv = document.getElementById('spec-waterfall');
+    if (!cv || !spec || !spec.bins || !spec.bins.length) return;
+    specHistory.unshift(spec.bins.slice());
+    if (specHistory.length > 40) specHistory.pop();
+    const ctx = cv.getContext('2d');
+    const w = cv.width, h = cv.height;
+    ctx.clearRect(0, 0, w, h);
+    const nbins = spec.bins.length;
+    const bw = w / nbins;
+    const rh = h / 40;
+    specHistory.forEach((row, r) => {
+        row.forEach((dbm, i) => {
+            const t = Math.max(0, Math.min(1, (dbm + 98) / 72));
+            const red = Math.round(t > 0.5 ? 255 : t * 2 * 255);
+            const grn = Math.round(t > 0.5 ? (1 - (t - 0.5) * 2) * 220 : t * 2 * 180);
+            const blu = Math.round(t < 0.35 ? 120 : 20);
+            ctx.fillStyle = 'rgb(' + red + ',' + grn + ',' + blu + ')';
+            ctx.fillRect(i * bw, r * rh, Math.ceil(bw), Math.ceil(rh));
+        });
+    });
+}
+
+function drawAirspaceMap(drones) {
+    const cv = document.getElementById('airspace-map');
+    if (!cv) return;
+    const ctx = cv.getContext('2d');
+    const w = cv.width, h = cv.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    ctx.lineWidth = 1;
+    for (let x = w / 4; x < w; x += w / 4) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+    for (let y = h / 4; y < h; y += h / 4) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+    const located = drones.filter(d => d.has_loc);
+    if (!located.length) {
+        ctx.fillStyle = '#a1a1aa';
+        ctx.font = '11px sans-serif';
+        ctx.fillText('No geolocated RemoteID tracks yet', 12, h / 2);
+        return;
+    }
+    const cx = userPos ? userPos.lon : located.reduce((a, d) => a + d.lon, 0) / located.length;
+    const cy = userPos ? userPos.lat : located.reduce((a, d) => a + d.lat, 0) / located.length;
+    let span = 0.005;
+    located.forEach(d => {
+        span = Math.max(span, Math.abs(d.lon - cx) * 2.4, Math.abs(d.lat - cy) * 2.4);
+    });
+    if (userPos) {
+        ctx.fillStyle = '#38bdf8';
+        ctx.beginPath(); ctx.arc(w / 2, h / 2, 4, 0, Math.PI * 2); ctx.fill();
+    }
+    located.forEach(d => {
+        const px = w / 2 + ((d.lon - cx) / span) * (w - 24);
+        const py = h / 2 - ((d.lat - cy) / span) * (h - 24);
+        ctx.fillStyle = '#f97316';
+        ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = '10px sans-serif';
+        ctx.fillText((d.label || 'drone').slice(0, 10) + ' ' + (d.alt || 0) + 'm', px + 6, py + 3);
+    });
 }
 
 // Kind-level tracker alerts: a commercial tracker (AirTag/SmartTag/Tile) rotates
@@ -526,7 +725,9 @@ async function fetchSentinel() {
         const fr = document.getElementById('sent-frames');
         if (fr) fr.textContent = (d.rx_frames || 0) + ' / ' + (d.crc_errors || 0);
         drawSparkline(d.spec);
+        drawWaterfall(d.spec);
         const cells = d.cells || [];
+        lastCells = cells;
         const cc = document.getElementById('sent-cell-count');
         if (cc) cc.textContent = cells.length;
         const tbl = document.getElementById('sent-cell-table');
@@ -569,20 +770,37 @@ async function fetchWorld() {
         const d = await res.json();
         const s = d.summary || {};
         const drones = d.drones || [];
+        lastDrones = drones;
+        drawAirspaceMap(drones);
         document.getElementById('wc-drones').textContent = Math.max(s.drones || 0, drones.length);
         document.getElementById('wc-cameras').textContent = s.cameras || 0;
         document.getElementById('wc-smarthome').textContent = s.smarthome || 0;
         document.getElementById('wc-trackers').textContent = s.trackers || 0;
         document.getElementById('wc-personal').textContent = s.personal || 0;
         document.getElementById('wc-aps').textContent = s.aps || 0;
+        const dw = document.getElementById('wc-downgrades');
+        if (dw) dw.textContent = s.downgrades || 0;
+        const dt = document.getElementById('wc-deauth');
+        if (dt) dt.textContent = s.deauth_targeted || 0;
+        const mt = document.getElementById('wc-matter');
+        if (mt) mt.textContent = s.matter_devices || 0;
 
         const eb = document.getElementById('evil-twin-banner');
         if (eb) {
             if (s.evil_twins > 0) {
                 eb.style.display = '';
-                eb.textContent = '⚠ Evil-Twin AP detected: ' + s.evil_twins + ' open spoof(s) (latest: "' + (s.last_evil_ssid || '') + '")';
+                eb.textContent = '⚠ Evil-Twin AP detected: ' + s.evil_twins + ' open/downgrade spoof(s) (latest: "' + (s.last_evil_ssid || '') + '")';
             } else {
                 eb.style.display = 'none';
+            }
+        }
+        const kb = document.getElementById('karma-banner');
+        if (kb) {
+            if (s.karma_aps > 0) {
+                kb.style.display = '';
+                kb.textContent = '⚠ Karma/Mana trap suspected: ' + s.karma_aps + ' BSSID(s) advertising 4+ distinct SSIDs';
+            } else {
+                kb.style.display = 'none';
             }
         }
 

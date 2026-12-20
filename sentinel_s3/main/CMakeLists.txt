@@ -6,6 +6,7 @@ idf_component_register(
         "main.c"
         "sdr_spec.c"
         "../../main/sentinel_proto.c"
+        "../../main/cfo_core.c"
         "${CELL_SCAN}/scan.c"
         "${CELL_SCAN}/pss.c"
         "${CELL_SCAN}/sss.c"
@@ -27,5 +28,6 @@ set_source_files_properties(
     "${CELL_SCAN}/sss.c"
     "${CELL_SCAN}/synth.c"
     "sdr_spec.c"
+    "../../main/cfo_core.c"
     PROPERTIES COMPILE_OPTIONS "-O2;-ffast-math"
 )

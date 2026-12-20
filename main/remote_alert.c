@@ -30,6 +30,7 @@ static const char *trk_name(uint8_t k)
         case DC_TRK_APPLE_FINDMY: return "Apple Find My";
         case DC_TRK_SAMSUNG:      return "Samsung SmartTag";
         case DC_TRK_TILE:         return "Tile";
+        case DC_TRK_GOOGLE_FMDN:  return "Google Find My";
         default:                  return "device";
     }
 }
@@ -38,15 +39,16 @@ static const char *trk_name(uint8_t k)
 // the STA has no upstream connectivity (see remote_alert.h).
 static void post(const char *msg)
 {
-    const aether_cfg_t *c = config_get();
+    aether_cfg_t cfg;
+    config_snapshot(&cfg);
     bool delivered = false;
-    if (c->alert_webhook[0] != '\0') {
-        esp_http_client_config_t cfg = {
-            .url        = c->alert_webhook,
+    if (cfg.alert_webhook[0] != '\0') {
+        esp_http_client_config_t hcfg = {
+            .url        = cfg.alert_webhook,
             .method     = HTTP_METHOD_POST,
             .timeout_ms = 5000,
         };
-        esp_http_client_handle_t cl = esp_http_client_init(&cfg);
+        esp_http_client_handle_t cl = esp_http_client_init(&hcfg);
         if (cl) {
             esp_http_client_set_header(cl, "Content-Type", "text/plain");
             esp_http_client_set_post_field(cl, msg, (int)strlen(msg));
@@ -63,8 +65,9 @@ static void post(const char *msg)
 
 static bool enabled(void)
 {
-    const aether_cfg_t *c = config_get();
-    return c->alert_enabled && (c->alert_webhook[0] != '\0' || sentinel_can_relay_alert());
+    aether_cfg_t cfg;
+    config_snapshot(&cfg);
+    return cfg.alert_enabled && (cfg.alert_webhook[0] != '\0' || sentinel_can_relay_alert());
 }
 
 void remote_alert_follower(uint8_t radio, uint8_t tracker_kind, int8_t rssi, uint16_t minutes)

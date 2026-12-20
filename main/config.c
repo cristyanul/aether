@@ -3,8 +3,11 @@
 #include <string.h>
 #include <stdio.h>
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_random.h"
 #include "nvs.h"
 #include "hw_caps.h"
 
@@ -20,6 +23,7 @@ static const char *NS  = "aether";
 static const char *LEGACY_BLOB_KEY = "cfg";
 
 static aether_cfg_t s_cfg;
+static SemaphoreHandle_t s_cfg_mtx;
 
 // Built-in default fleet secret. Overridable at runtime via the web UI (stored
 // in NVS). CHANGE THIS (or set a per-fleet key in the UI) before deploying more
@@ -62,6 +66,7 @@ void config_sanitize(aether_cfg_t *c)
     c->softap_pass[sizeof(c->softap_pass) - 1] = '\0';
     c->alert_webhook[sizeof(c->alert_webhook) - 1] = '\0';
     if (c->posture > 3) c->posture = 0;
+    if (c->lte_region > 2) c->lte_region = 0;
 }
 
 void config_set_defaults(aether_cfg_t *c)
@@ -94,16 +99,26 @@ void config_set_defaults(aether_cfg_t *c)
     c->sentinel_enabled   = true;
     c->airtime_adaptive   = true;
     c->posture            = 0;   // POSTURE_SILENT_SENSOR by default
+    c->lte_region         = 0;   // EU (B3/B1/B7)
+    c->companion_ble_enabled = false;
+    c->sentry_mode           = false;
 
-    // Per-device SoftAP credentials derived from the MAC, so a factory-default unit
-    // isn't reachable with one hard-coded credential lifted from the public source.
-    // The password gates both the config API and OTA; it's logged at SoftAP bring-up
-    // and should be changed in the web UI for anything past a test bench.
+    // Per-device SoftAP SSID derived from the MAC; WPA2 password is randomly
+    // generated on first boot using the hardware RNG (never derived from the
+    // broadcast BSSID), persisted to NVS, and logged once on serial.
     uint8_t mac[6] = {0};
     esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);   // eFuse read; valid this early in boot
     snprintf(c->softap_ssid, sizeof(c->softap_ssid), "Aether-%02X%02X", mac[4], mac[5]);
-    snprintf(c->softap_pass, sizeof(c->softap_pass), "aether-%02X%02X%02X%02X",
-             mac[2], mac[3], mac[4], mac[5]);   // 17 chars: satisfies WPA2 (>= 8)
+
+    static const char alnum[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    uint8_t rnd[12];
+    esp_fill_random(rnd, sizeof(rnd));
+    char suffix[13];
+    for (size_t i = 0; i < 12; i++) {
+        suffix[i] = alnum[rnd[i] % (sizeof(alnum) - 1)];
+    }
+    suffix[12] = '\0';
+    snprintf(c->softap_pass, sizeof(c->softap_pass), "aether-%s", suffix);
 }
 
 // Read a bool stored as u8; leave *v untouched (default) if the key is absent.
@@ -156,10 +171,14 @@ static void config_load_keys(nvs_handle_t h)
     load_bool(h, "sent_en", &s_cfg.sentinel_enabled);
     load_bool(h, "air_adp", &s_cfg.airtime_adaptive);
     nvs_get_u8(h, "posture", &s_cfg.posture);
+    nvs_get_u8(h, "lte_reg", &s_cfg.lte_region);
+    load_bool(h, "ble_cmp",  &s_cfg.companion_ble_enabled);
+    load_bool(h, "sentry",   &s_cfg.sentry_mode);
 }
 
 void config_init(void)
 {
+    if (!s_cfg_mtx) s_cfg_mtx = xSemaphoreCreateMutex();
     config_set_defaults(&s_cfg);
 
     nvs_handle_t h;
@@ -182,9 +201,11 @@ void config_init(void)
     // migrate it so the user keeps their settings; otherwise stay on defaults.
     aether_cfg_t legacy;
     size_t sz = sizeof(legacy);
+    bool migrated = false;
     if (nvs_get_blob(h, LEGACY_BLOB_KEY, &legacy, &sz) == ESP_OK &&
         sz == sizeof(legacy) && legacy.version == AETHER_CFG_VERSION) {
         s_cfg = legacy;
+        migrated = true;
         ESP_LOGI(TAG, "migrated legacy config blob -> per-key store");
     } else {
         ESP_LOGI(TAG, "no compatible stored config; writing defaults");
@@ -195,11 +216,43 @@ void config_init(void)
 
     config_sanitize(&s_cfg);
     config_save(); // persist in the per-key format (also writes "ver")
+    if (!migrated) {
+        ESP_LOGW(TAG, "Generated initial SoftAP credentials: SSID='%s' PASS='%s' (save this password!)",
+                 s_cfg.softap_ssid, s_cfg.softap_pass);
+    }
 }
 
 aether_cfg_t *config_get(void)
 {
     return &s_cfg;
+}
+
+void config_snapshot(aether_cfg_t *out)
+{
+    if (!out) return;
+    if (s_cfg_mtx && xSemaphoreTake(s_cfg_mtx, portMAX_DELAY) == pdTRUE) {
+        *out = s_cfg;
+        xSemaphoreGive(s_cfg_mtx);
+    } else {
+        *out = s_cfg;
+    }
+}
+
+esp_err_t config_apply_and_save(const aether_cfg_t *next)
+{
+    if (!next) return ESP_ERR_INVALID_ARG;
+    esp_err_t err;
+    if (s_cfg_mtx && xSemaphoreTake(s_cfg_mtx, portMAX_DELAY) == pdTRUE) {
+        s_cfg = *next;
+        config_sanitize(&s_cfg);
+        err = config_save();
+        xSemaphoreGive(s_cfg_mtx);
+    } else {
+        s_cfg = *next;
+        config_sanitize(&s_cfg);
+        err = config_save();
+    }
+    return err;
 }
 
 bool config_swarm_key_is_default(void)
@@ -242,6 +295,9 @@ esp_err_t config_save(void)
     nvs_set_u8 (h, "sent_en",  s_cfg.sentinel_enabled);
     nvs_set_u8 (h, "air_adp",  s_cfg.airtime_adaptive);
     nvs_set_u8 (h, "posture",  s_cfg.posture);
+    nvs_set_u8 (h, "lte_reg",  s_cfg.lte_region);
+    nvs_set_u8 (h, "ble_cmp",  s_cfg.companion_ble_enabled);
+    nvs_set_u8 (h, "sentry",   s_cfg.sentry_mode);
 
     err = nvs_commit(h);
     nvs_close(h);

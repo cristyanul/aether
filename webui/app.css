@@ -329,3 +329,22 @@ input:checked + .slider:before { transform: translateX(20px); }
     color: #fca5a5;
     font-size: 0.85rem;
 }
+.waterfall-canvas,
+.airspace-map-canvas {
+    width: 100%;
+    height: auto;
+    margin-top: 0.45rem;
+    background: rgba(0, 0, 0, 0.35);
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    display: block;
+}
+.input-group select {
+    width: 100%;
+    padding: 0.55rem 0.7rem;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(15, 23, 42, 0.75);
+    color: #f8fafc;
+    font-size: 0.9rem;
+}

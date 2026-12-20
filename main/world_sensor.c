@@ -11,6 +11,7 @@
 
 #include "events.h"
 #include "remote_alert.h"
+#include "swarm.h"
 
 static const char *TAG = "aether-world";
 
@@ -51,6 +52,13 @@ void world_sensor_on_ble(const uint8_t mac[6], int8_t rssi,
         remote_alert_drone(drone_src_name(DRONE_SRC_BLE_RID),
                            rec.label[0] ? rec.label : "RemoteID",
                            rec.freq_mhz ? rec.freq_mhz : 2402, rssi);
+        swarm_intel_t si = {0};
+        si.kind = SWARM_INTEL_DRONE;
+        si.rssi = rssi;
+        si.freq_or_band = rec.freq_mhz ? rec.freq_mhz : 2402;
+        si.aux = DRONE_SRC_BLE_RID;
+        strncpy(si.label, rec.label[0] ? rec.label : "BLE-RID", sizeof(si.label) - 1);
+        swarm_broadcast_intel(&si);
     }
 }
 
@@ -69,8 +77,8 @@ void world_sensor_on_wifi_beacon(const uint8_t bssid[6], int8_t rssi,
 
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
         uint32_t t = now_ms();
-        tech_classify_wifi_beacon(&s_tech, bssid, rssi, channel, encrypted,
-                                  ssid, ssid_len, t, &evil_raised);
+        tech_classify_wifi_beacon_ex(&s_tech, bssid, rssi, channel, encrypted,
+                                     ssid, ssid_len, ies, ies_len, t, &evil_raised);
         if (evil_raised && ssid && ssid_len > 0) {
             size_t cp = ssid_len > 32 ? 32 : ssid_len;
             memcpy(evil_ssid, ssid, cp);
@@ -99,6 +107,13 @@ void world_sensor_on_wifi_beacon(const uint8_t bssid[6], int8_t rssi,
     if (new_drone) {
         events_record_drone(drone_src, rssi, drone_freq);
         remote_alert_drone(drone_src_name(drone_src), label, drone_freq, rssi);
+        swarm_intel_t si = {0};
+        si.kind = SWARM_INTEL_DRONE;
+        si.rssi = rssi;
+        si.freq_or_band = drone_freq;
+        si.aux = drone_src;
+        strncpy(si.label, label, sizeof(si.label) - 1);
+        swarm_broadcast_intel(&si);
     }
 }
 
@@ -167,6 +182,24 @@ void world_sensor_on_154_pan(uint16_t pan_id)
     if (!s_lock) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
         tech_note_154_pan(&s_tech, pan_id, now_ms());
+        xSemaphoreGive(s_lock);
+    }
+}
+
+void world_sensor_on_targeted_deauth(void)
+{
+    if (!s_lock) return;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
+        tech_note_targeted_deauth(&s_tech, now_ms());
+        xSemaphoreGive(s_lock);
+    }
+}
+
+void world_sensor_on_matter(void)
+{
+    if (!s_lock) return;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
+        tech_note_matter(&s_tech, now_ms());
         xSemaphoreGive(s_lock);
     }
 }

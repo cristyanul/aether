@@ -92,6 +92,29 @@ static void test_classify_still_returns_bare_kind(void)
     CHECK(tracker_classify(adv, sizeof(adv)) == DC_TRK_SAMSUNG);   // no flag bits
 }
 
+static void test_google_fmdn_nearby_and_separated(void)
+{
+    uint8_t nearby[] = { 0x04, 0x16, 0xAA, 0xFE, 0x40 };
+    uint8_t sep[]    = { 0x04, 0x16, 0xAA, 0xFE, 0x41 };
+    uint8_t id1 = tracker_identify(nearby, sizeof(nearby));
+    CHECK((id1 & TRK_KIND_MASK) == DC_TRK_GOOGLE_FMDN);
+    CHECK(!(id1 & TRK_F_SEPARATED));
+    uint8_t id2 = tracker_identify(sep, sizeof(sep));
+    CHECK((id2 & TRK_KIND_MASK) == DC_TRK_GOOGLE_FMDN);
+    CHECK(id2 & TRK_F_SEPARATED);
+    CHECK(tracker_classify(sep, sizeof(sep)) == DC_TRK_GOOGLE_FMDN);
+}
+
+static void test_dult_and_chipolo(void)
+{
+    uint8_t dult[]    = { 0x03, 0x16, 0x44, 0xFE };
+    uint8_t chipolo[] = { 0x03, 0x16, 0x33, 0xFE };
+    uint8_t id1 = tracker_identify(dult, sizeof(dult));
+    CHECK((id1 & TRK_KIND_MASK) == DC_TRK_GOOGLE_FMDN);
+    CHECK(id1 & TRK_F_SEPARATED);
+    CHECK(tracker_classify(chipolo, sizeof(chipolo)) == DC_TRK_TILE);
+}
+
 int main(void)
 {
     test_find_my_separated();
@@ -104,6 +127,8 @@ int main(void)
     test_identify_samsung_separated_flag();
     test_identify_tile_not_separated();
     test_classify_still_returns_bare_kind();
+    test_google_fmdn_nearby_and_separated();
+    test_dult_and_chipolo();
     if (g_fail) { printf("%d CHECK(s) FAILED\n", g_fail); return 1; }
     printf("OK\n");
     return 0;

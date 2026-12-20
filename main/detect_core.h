@@ -11,8 +11,8 @@ extern "C" {
 #define DC_ALLOW_MAX   32
 
 typedef enum { DC_RADIO_BLE = 0, DC_RADIO_WIFI = 1 } dc_radio_t;
-typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE } dc_tracker_t;
-#define DC_TRK_COUNT 4   // number of dc_tracker_t values (index by the enum)
+typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE, DC_TRK_GOOGLE_FMDN } dc_tracker_t;
+#define DC_TRK_COUNT 5   // number of dc_tracker_t values (index by the enum)
 
 // device-record flags
 #define DC_F_ALLOW   0x01u   // trusted ("my device")

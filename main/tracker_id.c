@@ -35,6 +35,16 @@ uint8_t tracker_identify(const uint8_t *data, uint8_t len)
             if (uuid == 0xFD5A) return DC_TRK_SAMSUNG | TRK_F_SEPARATED;
             // Tile advertises continuously; separation is not encoded, so kind only.
             if (uuid == 0xFEED) return DC_TRK_TILE;
+            // Google Find My Device Network (FMDN) over Eddystone UUID 0xFEAA:
+            // frame type 0x40 = nearby/normal, 0x41 = unwanted-tracking / separated.
+            if (uuid == 0xFEAA && vl >= 3) {
+                if (v[2] == 0x41) return DC_TRK_GOOGLE_FMDN | TRK_F_SEPARATED;
+                if (v[2] == 0x40) return DC_TRK_GOOGLE_FMDN;
+            }
+            // DULT accessory service UUID 0xFE44 (separated unwanted-tracking advert)
+            if (uuid == 0xFE44) return DC_TRK_GOOGLE_FMDN | TRK_F_SEPARATED;
+            // Chipolo service UUID 0xFE33
+            if (uuid == 0xFE33) return DC_TRK_TILE;
         }
 
         i += 1 + l;

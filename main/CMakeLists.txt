@@ -35,10 +35,13 @@ idf_component_register(
         "drone_detect.c"
         "tech_sensor.c"
         "world_sensor.c"
+        "pcap_ring.c"
+        "pcap_capture.c"
+        "ble_companion.c"
     INCLUDE_DIRS "."
     REQUIRES bt nvs_flash esp_driver_gpio esp_driver_uart led_strip
              esp_wifi esp_event esp_netif esp_http_server esp_http_client app_update
-             littlefs mbedtls
+             littlefs mbedtls json
 )
 
 # 802.15.4 (Zigbee/Thread) exists only on some targets (C6, C5). Require the

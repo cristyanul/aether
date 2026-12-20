@@ -226,3 +226,42 @@ int lte_get_cells(const lte_state_t *s, lte_cell_rec_t *out, int max)
     }
     return n;
 }
+
+int lte_export_baseline(const lte_state_t *s, lte_baseline_rec_t *out, int max)
+{
+    if (!s || !out || max <= 0) return 0;
+    int n = 0;
+    for (int i = 0; i < s->ncells && n < max; i++) {
+        if (!s->cells[i].baseline) continue;
+        out[n].band    = s->cells[i].band;
+        out[n].pci     = s->cells[i].pci;
+        out[n].tac     = s->cells[i].tac;
+        out[n].plmn    = s->cells[i].plmn;
+        out[n].cell_id = s->cells[i].cell_id;
+        out[n].sig_x10 = s->cells[i].sig_x10;
+        n++;
+    }
+    return n;
+}
+
+void lte_import_baseline(lte_state_t *s, const lte_baseline_rec_t *in, int count, uint32_t now_ms)
+{
+    if (!s || !in || count <= 0) return;
+    for (int i = 0; i < count && s->ncells < LTE_MAX_CELLS; i++) {
+        lte_cell_rec_t *r = &s->cells[s->ncells++];
+        memset(r, 0, sizeof(*r));
+        r->band     = in[i].band;
+        r->pci      = in[i].pci;
+        r->tac      = in[i].tac;
+        r->plmn     = in[i].plmn;
+        r->cell_id  = in[i].cell_id;
+        r->sig_x10  = in[i].sig_x10;
+        r->first_ms = now_ms;
+        r->last_ms  = now_ms;
+        r->baseline = true;
+        if (!s->base_sig_set || r->sig_x10 > s->base_sig_x10) {
+            s->base_sig_x10 = r->sig_x10;
+            s->base_sig_set = true;
+        }
+    }
+}

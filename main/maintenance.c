@@ -17,11 +17,16 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "esp_now.h"
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+#include "esp_coexist.h"
+#endif
 #include "esp_http_server.h"
 #include "esp_ota_ops.h"
 #include "esp_app_format.h"
 #include "esp_app_desc.h"
 #include "esp_littlefs.h"
+#include "cJSON.h"
 
 #include "config.h"
 #include "hw_caps.h"
@@ -37,8 +42,14 @@
 #include "airtime_arb.h"
 #include "sentinel_uart.h"
 #include "world_sensor.h"
+#include "pcap_capture.h"
+#include "sniff_ble.h"
 
 static const char *TAG = "aether-maint";
+
+// Browser-assisted wall-clock sync: epoch_s - (esp_log_timestamp() / 1000).
+// Zero until a client POSTs to /api/time.
+static int64_t s_epoch_offset_s = 0;
 
 // httpd_req_recv times out after recv_wait_timeout (5s default). Cap the number of
 // CONSECUTIVE timeouts (reset on any progress) so a stalled client cannot wedge the
@@ -48,16 +59,19 @@ static const char *TAG = "aether-maint";
 // ---------------------------------------------------------------- Wi-Fi SoftAP
 static void wifi_softap_start(void)
 {
-    aether_cfg_t *cfg = config_get();
+    aether_cfg_t cfg;
+    config_snapshot(&cfg);
 
     wifi_config_t wc = { 0 };
-    size_t slen = strnlen(cfg->softap_ssid, sizeof(wc.ap.ssid));
-    memcpy(wc.ap.ssid, cfg->softap_ssid, slen);
+    size_t slen = strnlen(cfg.softap_ssid, sizeof(wc.ap.ssid));
+    memcpy(wc.ap.ssid, cfg.softap_ssid, slen);
     wc.ap.ssid_len = slen;
     wc.ap.channel = 1;
+    wc.ap.ssid_hidden = 0;
+    wc.ap.beacon_interval = 100;
     wc.ap.max_connection = 4;
-    if (strnlen(cfg->softap_pass, 64) >= 8) {
-        memcpy(wc.ap.password, cfg->softap_pass, strnlen(cfg->softap_pass, sizeof(wc.ap.password)));
+    if (strnlen(cfg.softap_pass, 64) >= 8) {
+        memcpy(wc.ap.password, cfg.softap_pass, strnlen(cfg.softap_pass, sizeof(wc.ap.password)));
         wc.ap.authmode = WIFI_AUTH_WPA2_PSK;
     } else {
         wc.ap.authmode = WIFI_AUTH_OPEN; // password too short for WPA2
@@ -66,7 +80,7 @@ static void wifi_softap_start(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wc));
 
     ESP_LOGW(TAG, "SoftAP up: SSID='%s' auth=%s  ->  http://192.168.4.1/",
-             cfg->softap_ssid,
+             cfg.softap_ssid,
              wc.ap.authmode == WIFI_AUTH_OPEN ? "open" : "wpa2");
 }
 
@@ -127,11 +141,7 @@ static esp_err_t serve_file(httpd_req_t *req, const char *filepath, const char *
     return httpd_resp_send_chunk(req, NULL, 0); // End of stream
 }
 
-// ------------------------------------------------------- tiny JSON extractors
-// The config/allow bodies are small, flat JSON objects. These locate a value by
-// key and tolerate whitespace around ':' (so a reformatted or pretty-printed
-// body parses the same), replacing the earlier fixed-offset atoi()/substring
-// matching that broke on any spacing change.
+// --------------------------------------------------------------- JSON helpers
 static int hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -139,51 +149,27 @@ static int hexval(char c) {
     return -1;
 }
 
-// Return a pointer to the first char of "key"'s value, or NULL if the key is
-// absent / not followed by a colon.
-static const char *json_val(const char *body, const char *key) {
-    char pat[40];
-    int m = snprintf(pat, sizeof(pat), "\"%s\"", key);
-    if (m <= 0 || m >= (int)sizeof(pat)) return NULL;
-    const char *p = strstr(body, pat);
-    if (!p) return NULL;
-    p += m;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    if (*p != ':') return NULL;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    return p;
+static bool cjson_get_bool(const cJSON *obj, const char *key, bool dflt) {
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    return cJSON_IsBool(it) ? cJSON_IsTrue(it) : dflt;
 }
 
-// Present-and-true / present-and-false / absent -> keep `dflt`.
-static bool json_bool(const char *body, const char *key, bool dflt) {
-    const char *p = json_val(body, key);
-    if (!p) return dflt;
-    if (strncmp(p, "true", 4) == 0)  return true;
-    if (strncmp(p, "false", 5) == 0) return false;
-    return dflt;
-}
-
-// Parse an unsigned number value. Returns false (leaving *out) if the key is
-// absent or its value isn't a decimal number (e.g. JSON null from an empty UI field).
-static bool json_uint(const char *body, const char *key, uint32_t *out) {
-    const char *p = json_val(body, key);
-    if (!p || *p < '0' || *p > '9') return false;
-    *out = (uint32_t)strtoul(p, NULL, 10);
+static bool cjson_get_uint(const cJSON *obj, const char *key, uint32_t *out) {
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!cJSON_IsNumber(it) || it->valuedouble < 0) return false;
+    *out = (uint32_t)it->valuedouble;
     return true;
 }
 
-// Copy a string value (without surrounding quotes) into out. Returns its length,
-// or -1 if the key is absent or not a JSON string. Does not handle escapes — the
-// config strings (SSID / password / hex key) never contain them.
-static int json_str(const char *body, const char *key, char *out, size_t outsz) {
-    const char *p = json_val(body, key);
-    if (!p || *p != '"') return -1;
-    p++;
-    size_t n = 0;
-    while (*p && *p != '"' && n + 1 < outsz) out[n++] = *p++;
-    out[n] = '\0';
-    return (int)n;
+static esp_err_t send_cjson(httpd_req_t *req, cJSON *root) {
+    if (!root) return httpd_resp_send_500(req);
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json) return httpd_resp_send_500(req);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, json);
+    cJSON_free(json);
+    return err;
 }
 
 // ------------------------------------------------------------------- handlers
@@ -192,144 +178,179 @@ static esp_err_t css_get(httpd_req_t *req)   { return serve_file(req, "/littlefs
 static esp_err_t js_get(httpd_req_t *req)    { return serve_file(req, "/littlefs/app.js", "application/javascript"); }
 
 static esp_err_t api_config_get(httpd_req_t *req) {
-    aether_cfg_t *c = config_get();
+    aether_cfg_t c;
+    config_snapshot(&c);
     aether_caps_t caps = aether_caps();
-    char buf[1024];
-    snprintf(buf, sizeof(buf),
-        "{\"ble_enabled\":%s,\"ieee154_enabled\":%s,\"wifi_enabled\":%s,\"profiles_enabled\":%s,\"swarm_enabled\":%s,"
-        "\"thread_enabled\":%s,\"awdl_enabled\":%s,"
-        "\"ble_adv_ms\":%u,\"ble_name_prob\":%u,\"ble_mfg_prob\":%u,\"ble_refresh_ms\":%u,"
-        "\"ieee154_chan_mask\":%lu,\"ieee154_beacon_ms\":%u,\"ieee154_respond\":%s,"
-        // softap_pass is deliberately NOT returned (it would leak the AP key to
-        // anyone on the network); the UI sends a new one only to change it.
-        "\"wifi_interval_ms\":%u,\"softap_ssid\":\"%s\",\"softap_pass\":\"\","
-        "\"jam_detect_enabled\":%s,\"alert_enabled\":%s,\"alert_webhook\":\"%s\","
-        "\"sentinel_enabled\":%s,\"airtime_adaptive\":%s,\"posture\":%u,"
-        "\"caps\":{\"wifi\":%s,\"wifi5g\":%s,\"ble\":%s,\"ble_extadv\":%s,\"ieee154\":%s,\"chip\":\"%s\"}}",
-        c->ble_enabled?"true":"false", c->ieee154_enabled?"true":"false", c->wifi_enabled?"true":"false",
-        c->profiles_enabled?"true":"false", c->swarm_enabled?"true":"false",
-        c->thread_enabled?"true":"false", c->awdl_enabled?"true":"false",
-        c->ble_adv_ms, c->ble_name_prob, c->ble_mfg_prob, c->ble_refresh_ms,
-        (unsigned long)c->ieee154_chan_mask, c->ieee154_beacon_ms, c->ieee154_respond?"true":"false",
-        c->wifi_interval_ms, c->softap_ssid, c->jam_detect_enabled?"true":"false",
-        c->alert_enabled?"true":"false", c->alert_webhook,
-        c->sentinel_enabled?"true":"false", c->airtime_adaptive?"true":"false",
-        (unsigned)c->posture,
-        caps.wifi?"true":"false", caps.wifi_5g?"true":"false", caps.ble?"true":"false",
-        caps.ble_ext_adv?"true":"false", caps.ieee154?"true":"false", caps.chip);
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, buf);
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return httpd_resp_send_500(req);
+
+    cJSON_AddBoolToObject(root, "ble_enabled", c.ble_enabled);
+    cJSON_AddBoolToObject(root, "ieee154_enabled", c.ieee154_enabled);
+    cJSON_AddBoolToObject(root, "wifi_enabled", c.wifi_enabled);
+    cJSON_AddBoolToObject(root, "profiles_enabled", c.profiles_enabled);
+    cJSON_AddBoolToObject(root, "swarm_enabled", c.swarm_enabled);
+    cJSON_AddBoolToObject(root, "thread_enabled", c.thread_enabled);
+    cJSON_AddBoolToObject(root, "awdl_enabled", c.awdl_enabled);
+    cJSON_AddNumberToObject(root, "ble_adv_ms", c.ble_adv_ms);
+    cJSON_AddNumberToObject(root, "ble_name_prob", c.ble_name_prob);
+    cJSON_AddNumberToObject(root, "ble_mfg_prob", c.ble_mfg_prob);
+    cJSON_AddNumberToObject(root, "ble_refresh_ms", c.ble_refresh_ms);
+    cJSON_AddNumberToObject(root, "ieee154_chan_mask", c.ieee154_chan_mask);
+    cJSON_AddNumberToObject(root, "ieee154_beacon_ms", c.ieee154_beacon_ms);
+    cJSON_AddBoolToObject(root, "ieee154_respond", c.ieee154_respond);
+    cJSON_AddNumberToObject(root, "wifi_interval_ms", c.wifi_interval_ms);
+    cJSON_AddStringToObject(root, "softap_ssid", c.softap_ssid);
+    // softap_pass is deliberately redacted (never leaked to API callers).
+    cJSON_AddStringToObject(root, "softap_pass", "");
+    cJSON_AddBoolToObject(root, "jam_detect_enabled", c.jam_detect_enabled);
+    cJSON_AddBoolToObject(root, "alert_enabled", c.alert_enabled);
+    cJSON_AddStringToObject(root, "alert_webhook", c.alert_webhook);
+    cJSON_AddBoolToObject(root, "sentinel_enabled", c.sentinel_enabled);
+    cJSON_AddBoolToObject(root, "airtime_adaptive", c.airtime_adaptive);
+    cJSON_AddBoolToObject(root, "companion_ble_enabled", c.companion_ble_enabled);
+    cJSON_AddBoolToObject(root, "sentry_mode", c.sentry_mode);
+    cJSON_AddNumberToObject(root, "posture", c.posture);
+    cJSON_AddNumberToObject(root, "lte_region", c.lte_region);
+
+    cJSON *cj = cJSON_AddObjectToObject(root, "caps");
+    if (cj) {
+        cJSON_AddBoolToObject(cj, "wifi", caps.wifi);
+        cJSON_AddBoolToObject(cj, "wifi5g", caps.wifi_5g);
+        cJSON_AddBoolToObject(cj, "ble", caps.ble);
+        cJSON_AddBoolToObject(cj, "ble_extadv", caps.ble_ext_adv);
+        cJSON_AddBoolToObject(cj, "ieee154", caps.ieee154);
+        cJSON_AddStringToObject(cj, "chip", caps.chip);
+    }
+    return send_cjson(req, root);
 }
 
 static esp_err_t api_config_post(httpd_req_t *req) {
     char body[1024];
     if (recv_body(req, body, sizeof(body)) < 0) return httpd_resp_send_500(req);
 
-    // Sanity-gate: the booleans below are derived from key presence, so an empty
-    // or non-JSON body would silently disable every decoy. Require a known key
-    // before mutating anything.
-    if (strstr(body, "\"ble_enabled\"") == NULL) {
+    cJSON *root = cJSON_Parse(body);
+    if (!cJSON_IsObject(root) ||
+        cJSON_GetObjectItemCaseSensitive(root, "ble_enabled") == NULL) {
+        cJSON_Delete(root);
         httpd_resp_set_status(req, "400 Bad Request");
         httpd_resp_set_type(req, "application/json");
         return httpd_resp_sendstr(req, "{\"status\":\"bad request\"}");
     }
 
-    aether_cfg_t *c = config_get();
-    // Booleans default to the CURRENT value when the key is absent, so a partial
-    // body never silently disables an engine.
-    c->ble_enabled        = json_bool(body, "ble_enabled", c->ble_enabled);
-    c->ieee154_enabled    = json_bool(body, "ieee154_enabled", c->ieee154_enabled);
-    c->wifi_enabled       = json_bool(body, "wifi_enabled", c->wifi_enabled);
-    c->profiles_enabled   = json_bool(body, "profiles_enabled", c->profiles_enabled);
-    c->swarm_enabled      = json_bool(body, "swarm_enabled", c->swarm_enabled);
-    c->ieee154_respond    = json_bool(body, "ieee154_respond", c->ieee154_respond);
-    c->thread_enabled     = json_bool(body, "thread_enabled", c->thread_enabled);
-    c->awdl_enabled       = json_bool(body, "awdl_enabled", c->awdl_enabled);
-    c->jam_detect_enabled = json_bool(body, "jam_detect_enabled", c->jam_detect_enabled);
-    c->alert_enabled      = json_bool(body, "alert_enabled", c->alert_enabled);
-    c->sentinel_enabled   = json_bool(body, "sentinel_enabled", c->sentinel_enabled);
-    c->airtime_adaptive   = json_bool(body, "airtime_adaptive", c->airtime_adaptive);
+    aether_cfg_t c;
+    config_snapshot(&c);
+    uint8_t prev_region = c.lte_region;
+
+    c.ble_enabled        = cjson_get_bool(root, "ble_enabled", c.ble_enabled);
+    c.ieee154_enabled    = cjson_get_bool(root, "ieee154_enabled", c.ieee154_enabled);
+    c.wifi_enabled       = cjson_get_bool(root, "wifi_enabled", c.wifi_enabled);
+    c.profiles_enabled   = cjson_get_bool(root, "profiles_enabled", c.profiles_enabled);
+    c.swarm_enabled      = cjson_get_bool(root, "swarm_enabled", c.swarm_enabled);
+    c.ieee154_respond    = cjson_get_bool(root, "ieee154_respond", c.ieee154_respond);
+    c.thread_enabled     = cjson_get_bool(root, "thread_enabled", c.thread_enabled);
+    c.awdl_enabled       = cjson_get_bool(root, "awdl_enabled", c.awdl_enabled);
+    c.jam_detect_enabled = cjson_get_bool(root, "jam_detect_enabled", c.jam_detect_enabled);
+    c.alert_enabled      = cjson_get_bool(root, "alert_enabled", c.alert_enabled);
+    c.sentinel_enabled   = cjson_get_bool(root, "sentinel_enabled", c.sentinel_enabled);
+    c.airtime_adaptive   = cjson_get_bool(root, "airtime_adaptive", c.airtime_adaptive);
+    c.companion_ble_enabled = cjson_get_bool(root, "companion_ble_enabled", c.companion_ble_enabled);
+    c.sentry_mode           = cjson_get_bool(root, "sentry_mode", c.sentry_mode);
 
     uint32_t u;
-    if (json_uint(body, "ble_adv_ms", &u))        c->ble_adv_ms        = (uint16_t)u;
-    if (json_uint(body, "ble_name_prob", &u))     c->ble_name_prob     = (uint8_t)u;
-    if (json_uint(body, "ble_mfg_prob", &u))      c->ble_mfg_prob      = (uint8_t)u;
-    if (json_uint(body, "ble_refresh_ms", &u))    c->ble_refresh_ms    = (uint16_t)u;
-    if (json_uint(body, "ieee154_chan_mask", &u)) c->ieee154_chan_mask = u;
-    if (json_uint(body, "ieee154_beacon_ms", &u)) c->ieee154_beacon_ms = (uint16_t)u;
-    if (json_uint(body, "wifi_interval_ms", &u))  c->wifi_interval_ms  = (uint16_t)u;
-    if (json_uint(body, "posture", &u))           c->posture           = (uint8_t)u;
+    if (cjson_get_uint(root, "ble_adv_ms", &u))        c.ble_adv_ms        = (uint16_t)u;
+    if (cjson_get_uint(root, "ble_name_prob", &u))     c.ble_name_prob     = (uint8_t)u;
+    if (cjson_get_uint(root, "ble_mfg_prob", &u))      c.ble_mfg_prob      = (uint8_t)u;
+    if (cjson_get_uint(root, "ble_refresh_ms", &u))    c.ble_refresh_ms    = (uint16_t)u;
+    if (cjson_get_uint(root, "ieee154_chan_mask", &u)) c.ieee154_chan_mask = u;
+    if (cjson_get_uint(root, "ieee154_beacon_ms", &u)) c.ieee154_beacon_ms = (uint16_t)u;
+    if (cjson_get_uint(root, "wifi_interval_ms", &u))  c.wifi_interval_ms  = (uint16_t)u;
+    if (cjson_get_uint(root, "posture", &u))           c.posture           = (uint8_t)u;
+    if (cjson_get_uint(root, "lte_region", &u))        c.lte_region        = (uint8_t)u;
 
-    char sbuf[65];
+    const cJSON *it;
     // Ignore an empty SSID so a blank field can't knock out the AP name.
-    int sn = json_str(body, "softap_ssid", sbuf, sizeof(c->softap_ssid));
-    if (sn > 0) memcpy(c->softap_ssid, sbuf, (size_t)sn + 1);
-    // Only change the password when a non-empty value is supplied, so the
-    // redacted (blank) field from the UI leaves the current key intact.
-    sn = json_str(body, "softap_pass", sbuf, sizeof(c->softap_pass));
-    if (sn > 0) memcpy(c->softap_pass, sbuf, (size_t)sn + 1);
-    // Fleet key: accept only a full 32-hex-char (16-byte) value; a blank field
-    // (the redacted default from the UI) leaves the current key intact.
-    sn = json_str(body, "swarm_key", sbuf, sizeof(sbuf));
-    if (sn == 2 * AETHER_SWARM_KEY_LEN) {
+    it = cJSON_GetObjectItemCaseSensitive(root, "softap_ssid");
+    if (cJSON_IsString(it) && it->valuestring && it->valuestring[0] != '\0') {
+        strlcpy(c.softap_ssid, it->valuestring, sizeof(c.softap_ssid));
+    }
+    // Only change the password when a non-empty value is supplied.
+    it = cJSON_GetObjectItemCaseSensitive(root, "softap_pass");
+    if (cJSON_IsString(it) && it->valuestring && it->valuestring[0] != '\0') {
+        strlcpy(c.softap_pass, it->valuestring, sizeof(c.softap_pass));
+    }
+    // Fleet key: accept only a full 32-hex-char (16-byte) value.
+    it = cJSON_GetObjectItemCaseSensitive(root, "swarm_key");
+    if (cJSON_IsString(it) && it->valuestring &&
+        strlen(it->valuestring) == 2 * AETHER_SWARM_KEY_LEN) {
+        const char *hex = it->valuestring;
         uint8_t key[AETHER_SWARM_KEY_LEN];
         bool okhex = true;
         for (int i = 0; i < AETHER_SWARM_KEY_LEN && okhex; i++) {
-            int hi = hexval(sbuf[i * 2]), lo = hexval(sbuf[i * 2 + 1]);
+            int hi = hexval(hex[i * 2]), lo = hexval(hex[i * 2 + 1]);
             if (hi < 0 || lo < 0) okhex = false;
             else key[i] = (uint8_t)((hi << 4) | lo);
         }
-        if (okhex) memcpy(c->swarm_key, key, sizeof(c->swarm_key));
+        if (okhex) memcpy(c.swarm_key, key, sizeof(c.swarm_key));
+    }
+    // Webhook URL: an empty value is honored so the field can be cleared.
+    it = cJSON_GetObjectItemCaseSensitive(root, "alert_webhook");
+    if (cJSON_IsString(it) && it->valuestring) {
+        strlcpy(c.alert_webhook, it->valuestring, sizeof(c.alert_webhook));
     }
 
-    // Webhook URL: a separate buffer (URLs exceed sbuf's 65 bytes). An empty value
-    // is honored so the field can be cleared to disable alerting.
-    char wbuf[128];
-    int wn = json_str(body, "alert_webhook", wbuf, sizeof(c->alert_webhook));
-    if (wn >= 0) memcpy(c->alert_webhook, wbuf, (size_t)wn + 1);
+    cJSON_Delete(root);
 
-    config_sanitize(c);   // clamp everything to safe ranges before persisting
-
-    esp_err_t err = config_save();
+    esp_err_t err = config_apply_and_save(&c);
     ESP_LOGW(TAG, "config saved via API (%s)", esp_err_to_name(err));
+
+    if (c.sentinel_enabled && c.lte_region != prev_region) {
+        char reg_arg[4];
+        snprintf(reg_arg, sizeof(reg_arg), "%u", (unsigned)(c.lte_region <= 2 ? c.lte_region : 0));
+        sentinel_send_cmd("REGION", reg_arg);
+    }
 
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
 }
 
 static esp_err_t api_status_get(httpd_req_t *req) {
-    char buf[512];
+    char buf[560];
     uint32_t uptime = esp_log_timestamp() / 1000;
+    int64_t epoch_s = s_epoch_offset_s > 0 ? (s_epoch_offset_s + (int64_t)uptime) : 0;
     uint32_t heap = esp_get_free_heap_size();
+    aether_cfg_t cfg;
+    config_snapshot(&cfg);
     jam_status_t js;
     jam_detect_get_status(&js);
     sentinel_status_t ss;
     sentinel_get_status(&ss);
     bool drone_act = world_sensor_drone_active();
-    airtime_budget_t ab = airtime_compute_posture((aether_posture_t)config_get()->posture,
-                                                  config_get()->airtime_adaptive,
+    airtime_budget_t ab = airtime_compute_posture((aether_posture_t)cfg.posture,
+                                                  cfg.airtime_adaptive,
                                                   js.jammed, detector_alert() != 0,
                                                   ss.lte_anomaly, drone_act);
     snprintf(buf, sizeof(buf),
-        "{\"uptime\":%lu,\"free_heap\":%lu,"
+        "{\"uptime\":%lu,\"epoch_s\":%lld,\"free_heap\":%lu,"
         "\"ble_rate\":%lu,\"ieee154_rate\":%lu,\"wifi_rate\":%lu,"
         "\"thread_rate\":%lu,\"awdl_rate\":%lu,"
         "\"threats\":%lu,\"swarm_default_key\":%u,"
         "\"jam_active\":%u,\"jam_band\":%u,\"jam_peak\":%d,\"jam_rate\":%u,\"jam_dur\":%u,"
         "\"sentinel_connected\":%u,\"lte_anomaly\":%u,\"airtime_mode\":\"%s\","
-        "\"posture\":%u,\"drones\":%u}",
-        (unsigned long)uptime, (unsigned long)heap,
+        "\"posture\":%u,\"drones\":%u,\"swarm_intel\":%lu}",
+        (unsigned long)uptime, (long long)epoch_s, (unsigned long)heap,
         (unsigned long)decoys_ble_rate(),
         (unsigned long)decoys_154_rate(),
         (unsigned long)decoys_wifi_rate(),
         (unsigned long)decoys_154_thread_rate(),
         (unsigned long)decoys_wifi_awdl_rate(),
         (unsigned long)detector_threat_count(),
-        (unsigned)(config_get()->swarm_enabled && swarm_using_default_key()),
+        (unsigned)(cfg.swarm_enabled && swarm_using_default_key()),
         (unsigned)js.jammed, (unsigned)js.band, (int)js.peak_energy,
         (unsigned)js.peak_rate, (unsigned)js.duration_s,
         (unsigned)ss.connected, (unsigned)ss.lte_anomaly, airtime_mode_name(ab.mode),
-        (unsigned)config_get()->posture, (unsigned)drone_act);
+        (unsigned)cfg.posture, (unsigned)drone_act,
+        (unsigned long)swarm_peer_intel_count());
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
 }
@@ -358,8 +379,9 @@ static esp_err_t api_ota_post(httpd_req_t *req)
     // wifi_softap_start). On an open AP anyone in range could reflash the device,
     // so require a WPA2 key first. Config writes stay allowed — that's how the
     // user sets a password to close the AP.
-    const aether_cfg_t *cfg = config_get();
-    if (strnlen(cfg->softap_pass, sizeof(cfg->softap_pass)) < 8) {
+    aether_cfg_t cfg;
+    config_snapshot(&cfg);
+    if (strnlen(cfg.softap_pass, sizeof(cfg.softap_pass)) < 8) {
         ESP_LOGW(TAG, "OTA rejected: SoftAP is open (set a WPA2 password first)");
         httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
             "OTA is disabled on an open access point. Set a SoftAP password "
@@ -486,6 +508,7 @@ static const char *trk_name(uint8_t k) {
         case DC_TRK_APPLE_FINDMY: return "Apple Find My";
         case DC_TRK_SAMSUNG:      return "Samsung tag";
         case DC_TRK_TILE:         return "Tile";
+        case DC_TRK_GOOGLE_FMDN:  return "Google Find My";
         default:                  return "device";
     }
 }
@@ -514,22 +537,26 @@ static esp_err_t api_threats_get(httpd_req_t *req) {
 static esp_err_t api_allow_post(httpd_req_t *req) {
     char body[128];
     if (recv_body(req, body, sizeof(body)) < 0) return httpd_resp_send_500(req);
-    char *p = strstr(body, "\"id\":\"");
-    if (!p) { httpd_resp_set_status(req, "400 Bad Request");
-              return httpd_resp_sendstr(req, "{\"status\":\"bad id\"}"); }
-    p += 6;
-    // Ensure 12 hex chars are actually present before parsing so the loop below
-    // (which reads p[0]..p[11]) cannot run past the NUL terminator of a short body.
-    if (strnlen(p, 12) < 12) { httpd_resp_set_status(req, "400 Bad Request");
-                               return httpd_resp_sendstr(req, "{\"status\":\"bad id\"}"); }
+    cJSON *root = cJSON_Parse(body);
+    const cJSON *id_item = cJSON_IsObject(root) ? cJSON_GetObjectItemCaseSensitive(root, "id") : NULL;
+    if (!cJSON_IsString(id_item) || !id_item->valuestring || strlen(id_item->valuestring) != 12) {
+        cJSON_Delete(root);
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"status\":\"bad id\"}");
+    }
+    const char *p = id_item->valuestring;
     uint8_t id[6];
     for (int i = 0; i < 6; i++) {
-        int hi = hexval(p[i*2]), lo = hexval(p[i*2+1]);
-        if (hi < 0 || lo < 0) { httpd_resp_set_status(req, "400 Bad Request");
-                                return httpd_resp_sendstr(req, "{\"status\":\"bad id\"}"); }
+        int hi = hexval(p[i * 2]), lo = hexval(p[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            cJSON_Delete(root);
+            httpd_resp_set_status(req, "400 Bad Request");
+            return httpd_resp_sendstr(req, "{\"status\":\"bad id\"}");
+        }
         id[i] = (uint8_t)((hi << 4) | lo);
     }
-    bool on = (strstr(body, "\"on\":false") == NULL); // default add
+    bool on = cjson_get_bool(root, "on", true); // default add
+    cJSON_Delete(root);
     detector_allow(id, on);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
@@ -645,58 +672,65 @@ static const char *evt_kind_name(uint8_t k) {
 static esp_err_t api_events_get(httpd_req_t *req) {
     evlog_entry_t log[EVLOG_CAP];
     int n = events_read(log, EVLOG_CAP);
-    char buf[4096];
-    int o = snprintf(buf, sizeof(buf), "{\"log\":[");
+    uint16_t cur_boot = 0;
     for (int i = 0; i < n; i++) {
-        if (o > (int)sizeof(buf) - 220) break;
+        if (log[i].boot > cur_boot) cur_boot = log[i].boot;
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *arr = root ? cJSON_AddArrayToObject(root, "log") : NULL;
+    if (!arr) { cJSON_Delete(root); return httpd_resp_send_500(req); }
+
+    for (int i = 0; i < n; i++) {
         const evlog_entry_t *e = &log[i];
-        o += snprintf(buf + o, sizeof(buf) - o,
-            "%s{\"kind\":\"%s\",\"boot\":%u,\"uptime_min\":%u",
-            i ? "," : "", evt_kind_name(e->kind), e->boot, e->uptime_min);
+        cJSON *it = cJSON_CreateObject();
+        if (!it) break;
+        cJSON_AddStringToObject(it, "kind", evt_kind_name(e->kind));
+        cJSON_AddNumberToObject(it, "boot", e->boot);
+        cJSON_AddNumberToObject(it, "uptime_min", e->uptime_min);
+        if (s_epoch_offset_s > 0 && e->boot == cur_boot) {
+            cJSON_AddNumberToObject(it, "epoch_s",
+                (double)(s_epoch_offset_s + (int64_t)e->uptime_min * 60));
+        }
         switch (e->kind) {
             case EVLOG_JAM:
-                o += snprintf(buf + o, sizeof(buf) - o,
-                    ",\"band\":%u,\"peak\":%d,\"rate\":%u,\"dur\":%u",
-                    (unsigned)e->d.jam.band, (int)e->d.jam.peak_energy,
-                    (unsigned)e->d.jam.peak_rate, (unsigned)e->d.jam.duration_s);
+                cJSON_AddNumberToObject(it, "band", e->d.jam.band);
+                cJSON_AddNumberToObject(it, "peak", e->d.jam.peak_energy);
+                cJSON_AddNumberToObject(it, "rate", e->d.jam.peak_rate);
+                cJSON_AddNumberToObject(it, "dur", e->d.jam.duration_s);
                 break;
             case EVLOG_FOLLOWER:
-                o += snprintf(buf + o, sizeof(buf) - o,
-                    ",\"radio\":%u,\"tracker\":\"%s\",\"rssi\":%d,\"minutes\":%u",
-                    (unsigned)e->d.follower.radio, trk_name(e->d.follower.tracker_kind),
-                    (int)e->d.follower.rssi, (unsigned)e->d.follower.minutes);
+                cJSON_AddNumberToObject(it, "radio", e->d.follower.radio);
+                cJSON_AddStringToObject(it, "tracker", trk_name(e->d.follower.tracker_kind));
+                cJSON_AddNumberToObject(it, "rssi", e->d.follower.rssi);
+                cJSON_AddNumberToObject(it, "minutes", e->d.follower.minutes);
                 break;
             case EVLOG_KIND_ALERT:
-                o += snprintf(buf + o, sizeof(buf) - o,
-                    ",\"tracker\":\"%s\",\"present\":%u,\"baseline\":%u",
-                    trk_name(e->d.kind_alert.tracker_kind),
-                    (unsigned)e->d.kind_alert.present, (unsigned)e->d.kind_alert.baseline);
+                cJSON_AddStringToObject(it, "tracker", trk_name(e->d.kind_alert.tracker_kind));
+                cJSON_AddNumberToObject(it, "present", e->d.kind_alert.present);
+                cJSON_AddNumberToObject(it, "baseline", e->d.kind_alert.baseline);
                 break;
             case EVLOG_CELL_ANOMALY:
-                o += snprintf(buf + o, sizeof(buf) - o,
-                    ",\"band\":%u,\"flags\":%u,\"pci\":%u,\"sig_x10\":%d",
-                    (unsigned)e->d.cell.band, (unsigned)e->d.cell.flags,
-                    (unsigned)e->d.cell.pci, (int)e->d.cell.sig_x10);
+                cJSON_AddNumberToObject(it, "band", e->d.cell.band);
+                cJSON_AddNumberToObject(it, "flags", e->d.cell.flags);
+                cJSON_AddNumberToObject(it, "pci", e->d.cell.pci);
+                cJSON_AddNumberToObject(it, "sig_x10", e->d.cell.sig_x10);
                 break;
             case EVLOG_DRONE:
-                o += snprintf(buf + o, sizeof(buf) - o,
-                    ",\"src\":\"%s\",\"rssi\":%d,\"freq\":%u",
-                    drone_src_name(e->d.drone.src), (int)e->d.drone.rssi,
-                    (unsigned)e->d.drone.freq_mhz);
+                cJSON_AddStringToObject(it, "src", drone_src_name(e->d.drone.src));
+                cJSON_AddNumberToObject(it, "rssi", e->d.drone.rssi);
+                cJSON_AddNumberToObject(it, "freq", e->d.drone.freq_mhz);
                 break;
             case EVLOG_ROGUE_AP:
-                o += snprintf(buf + o, sizeof(buf) - o,
-                    ",\"ch\":%u,\"rssi\":%d,\"ssid\":\"%s\"",
-                    (unsigned)e->d.rogue_ap.channel, (int)e->d.rogue_ap.rssi,
-                    e->d.rogue_ap.ssid);
+                cJSON_AddNumberToObject(it, "ch", e->d.rogue_ap.channel);
+                cJSON_AddNumberToObject(it, "rssi", e->d.rogue_ap.rssi);
+                cJSON_AddStringToObject(it, "ssid", e->d.rogue_ap.ssid);
                 break;
             default: break;
         }
-        o += snprintf(buf + o, sizeof(buf) - o, "}");
+        cJSON_AddItemToArray(arr, it);
     }
-    o += snprintf(buf + o, sizeof(buf) - o, "]}");
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, buf);
+    return send_cjson(req, root);
 }
 
 static esp_err_t api_sentinel_get(httpd_req_t *req) {
@@ -743,20 +777,25 @@ static esp_err_t api_sentinel_get(httpd_req_t *req) {
 static esp_err_t api_sentinel_cmd_post(httpd_req_t *req) {
     char body[128];
     if (recv_body(req, body, sizeof(body)) < 0) return httpd_resp_send_500(req);
-    char cmd[24] = {0};
-    if (json_str(body, "cmd", cmd, sizeof(cmd)) <= 0) {
+    cJSON *root = cJSON_Parse(body);
+    const cJSON *cmd_it = cJSON_IsObject(root) ? cJSON_GetObjectItemCaseSensitive(root, "cmd") : NULL;
+    if (!cJSON_IsString(cmd_it) || !cmd_it->valuestring || cmd_it->valuestring[0] == '\0') {
+        cJSON_Delete(root);
         httpd_resp_set_status(req, "400 Bad Request");
         return httpd_resp_sendstr(req, "{\"status\":\"bad cmd\"}");
     }
+    const char *cmd = cmd_it->valuestring;
     bool allowed = (strcmp(cmd, "SCAN_LTE") == 0) ||
                    (strcmp(cmd, "SCAN_SPEC") == 0) ||
                    (strcmp(cmd, "SAFE") == 0);
     if (!allowed) {
+        cJSON_Delete(root);
         httpd_resp_set_status(req, "400 Bad Request");
         return httpd_resp_sendstr(req, "{\"status\":\"unsupported cmd\"}");
     }
     if (strcmp(cmd, "SAFE") == 0) sentinel_begin_safe();
     else sentinel_send_cmd(cmd, NULL);
+    cJSON_Delete(root);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, "{\"status\":\"sent\"}");
 }
@@ -767,56 +806,173 @@ static esp_err_t api_world_get(httpd_req_t *req) {
     drone_rec_t drones[10];
     int nd = world_sensor_get_drones(drones, 10);
 
-    char buf[2048];
-    int o = snprintf(buf, sizeof(buf),
-        "{\"summary\":{\"cameras\":%u,\"smarthome\":%u,\"personal\":%u,\"trackers\":%u,"
-        "\"drones\":%u,\"infra\":%u,\"aps\":%u,\"evil_twins\":%u,"
-        "\"last_evil_ssid\":\"%s\",\"ieee154_pans\":%u},\"drones\":[",
-        (unsigned)sum.counts[TECH_CAT_CAMERA], (unsigned)sum.counts[TECH_CAT_SMARTHOME],
-        (unsigned)sum.counts[TECH_CAT_PERSONAL], (unsigned)sum.counts[TECH_CAT_TRACKER],
-        (unsigned)sum.counts[TECH_CAT_DRONE], (unsigned)sum.counts[TECH_CAT_INFRA],
-        (unsigned)sum.ap_count, (unsigned)sum.evil_twin_count,
-        sum.last_evil_ssid, (unsigned)sum.ieee154_pans);
-    for (int i = 0; i < nd && o < (int)sizeof(buf) - 180; i++) {
-        o += snprintf(buf + o, sizeof(buf) - o,
-            "%s{\"src\":\"%s\",\"label\":\"%s\",\"rssi\":%d,\"freq\":%u,"
-            "\"has_loc\":%s,\"lat\":%.5f,\"lon\":%.5f,\"alt\":%d}",
-            i ? "," : "", drone_src_name(drones[i].src),
-            drones[i].label[0] ? drones[i].label : "unknown",
-            (int)drones[i].rssi, (unsigned)drones[i].freq_mhz,
-            drones[i].has_loc ? "true" : "false",
-            drones[i].lat_e7 / 1e7, drones[i].lon_e7 / 1e7, (int)drones[i].alt_m);
+    cJSON *root = cJSON_CreateObject();
+    cJSON *sj = root ? cJSON_AddObjectToObject(root, "summary") : NULL;
+    cJSON *dj = root ? cJSON_AddArrayToObject(root, "drones") : NULL;
+    if (!sj || !dj) { cJSON_Delete(root); return httpd_resp_send_500(req); }
+
+    cJSON_AddNumberToObject(sj, "cameras", sum.counts[TECH_CAT_CAMERA]);
+    cJSON_AddNumberToObject(sj, "smarthome", sum.counts[TECH_CAT_SMARTHOME]);
+    cJSON_AddNumberToObject(sj, "personal", sum.counts[TECH_CAT_PERSONAL]);
+    cJSON_AddNumberToObject(sj, "trackers", sum.counts[TECH_CAT_TRACKER]);
+    cJSON_AddNumberToObject(sj, "drones", sum.counts[TECH_CAT_DRONE]);
+    cJSON_AddNumberToObject(sj, "infra", sum.counts[TECH_CAT_INFRA]);
+    cJSON_AddNumberToObject(sj, "aps", sum.ap_count);
+    cJSON_AddNumberToObject(sj, "evil_twins", sum.evil_twin_count);
+    cJSON_AddNumberToObject(sj, "karma_aps", sum.karma_count);
+    cJSON_AddNumberToObject(sj, "downgrades", sum.downgrade_count);
+    cJSON_AddNumberToObject(sj, "deauth_targeted", sum.deauth_targeted_count);
+    cJSON_AddNumberToObject(sj, "matter_devices", sum.matter_count);
+    cJSON_AddStringToObject(sj, "last_evil_ssid", sum.last_evil_ssid);
+    cJSON_AddNumberToObject(sj, "ieee154_pans", sum.ieee154_pans);
+
+    for (int i = 0; i < nd; i++) {
+        cJSON *it = cJSON_CreateObject();
+        if (!it) break;
+        cJSON_AddStringToObject(it, "src", drone_src_name(drones[i].src));
+        cJSON_AddStringToObject(it, "label", drones[i].label[0] ? drones[i].label : "unknown");
+        cJSON_AddNumberToObject(it, "rssi", drones[i].rssi);
+        cJSON_AddNumberToObject(it, "freq", drones[i].freq_mhz);
+        cJSON_AddBoolToObject(it, "has_loc", drones[i].has_loc);
+        cJSON_AddNumberToObject(it, "lat", drones[i].lat_e7 / 1e7);
+        cJSON_AddNumberToObject(it, "lon", drones[i].lon_e7 / 1e7);
+        cJSON_AddNumberToObject(it, "alt", drones[i].alt_m);
+        cJSON_AddItemToArray(dj, it);
     }
-    if (o > (int)sizeof(buf) - 3) o = (int)sizeof(buf) - 3;
-    o += snprintf(buf + o, sizeof(buf) - o, "]}");
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, buf);
+    return send_cjson(req, root);
 }
 
 static esp_err_t api_posture_post(httpd_req_t *req) {
     char body[64];
     if (recv_body(req, body, sizeof(body)) < 0) return httpd_resp_send_500(req);
+    cJSON *root = cJSON_Parse(body);
     uint32_t p = 0;
-    if (!json_uint(body, "posture", &p) || p > 3) {
+    bool ok = cJSON_IsObject(root) && cjson_get_uint(root, "posture", &p) && p <= 3;
+    cJSON_Delete(root);
+    if (!ok) {
         httpd_resp_set_status(req, "400 Bad Request");
         return httpd_resp_sendstr(req, "{\"status\":\"bad posture\"}");
     }
-    aether_cfg_t *c = config_get();
-    c->posture = (uint8_t)p;
-    config_sanitize(c);
-    config_save();
+    aether_cfg_t c;
+    config_snapshot(&c);
+    c.posture = (uint8_t)p;
+    config_apply_and_save(&c);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
 }
 
+static esp_err_t api_time_post(httpd_req_t *req) {
+    char body[64];
+    if (recv_body(req, body, sizeof(body)) < 0) return httpd_resp_send_500(req);
+    cJSON *root = cJSON_Parse(body);
+    const cJSON *ep = cJSON_IsObject(root) ? cJSON_GetObjectItemCaseSensitive(root, "epoch_s") : NULL;
+    if (!cJSON_IsNumber(ep) || ep->valuedouble < 1700000000.0) {
+        cJSON_Delete(root);
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"status\":\"bad epoch\"}");
+    }
+    int64_t epoch_s = (int64_t)ep->valuedouble;
+    cJSON_Delete(root);
+    int64_t up_s = (int64_t)(esp_log_timestamp() / 1000);
+    s_epoch_offset_s = epoch_s - up_s;
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
+}
+
+static esp_err_t api_pcap_get(httpd_req_t *req) {
+    enum { PCAP_OUT_MAX = 12288 };
+    uint8_t *buf = malloc(PCAP_OUT_MAX);
+    if (!buf) return httpd_resp_send_500(req);
+    size_t n = pcap_capture_export(buf, PCAP_OUT_MAX);
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"aether-capture.pcapng\"");
+    esp_err_t err = httpd_resp_send(req, (const char *)buf, (ssize_t)n);
+    free(buf);
+    return err;
+}
+
+static esp_err_t api_events_jsonl_get(httpd_req_t *req) {
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"aether-events.jsonl\"");
+    return serve_file(req, "/littlefs/events.jsonl", "application/x-ndjson");
+}
+
 static httpd_handle_t srv = NULL;
+static TaskHandle_t   s_ws_task = NULL;
+static int            s_ws_fds[2] = { -1, -1 };
+
+static esp_err_t api_ws_get(httpd_req_t *req) {
+    if (req->method == HTTP_GET) {
+        int fd = httpd_req_to_sockfd(req);
+        if (fd >= 0) {
+            bool known = (s_ws_fds[0] == fd || s_ws_fds[1] == fd);
+            if (!known) {
+                if (s_ws_fds[0] < 0) s_ws_fds[0] = fd;
+                else if (s_ws_fds[1] < 0) s_ws_fds[1] = fd;
+                else s_ws_fds[0] = fd;
+            }
+        }
+        return ESP_OK;
+    }
+    return ESP_OK;
+}
+
+static void ws_push_task(void *arg) {
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (!srv) break;
+        if (s_ws_fds[0] < 0 && s_ws_fds[1] < 0) continue;
+
+        sentinel_spec_t sp;
+        bool has_spec = sentinel_get_spec(&sp);
+        sentinel_status_t ss;
+        sentinel_get_status(&ss);
+        char msg[512];
+        int o = snprintf(msg, sizeof(msg),
+            "{\"type\":\"tick\",\"threats\":%lu,\"drones\":%u,\"jam\":%u,"
+            "\"sent\":%u,\"lte_anom\":%u,\"spec\":",
+            (unsigned long)detector_threat_count(),
+            (unsigned)world_sensor_drone_active(),
+            (unsigned)jam_detect_alert(),
+            (unsigned)ss.connected,
+            (unsigned)ss.lte_anomaly);
+        if (has_spec) {
+            o += snprintf(msg + o, sizeof(msg) - o,
+                "{\"center_mhz\":%u,\"bw_mhz\":%u,\"peak_dbm\":%d,\"floor_dbm\":%d,\"bins\":[",
+                (unsigned)sp.center_mhz, (unsigned)sp.bw_mhz, (int)sp.peak_dbm, (int)sp.floor_dbm);
+            for (int i = 0; i < sp.nbins && o < (int)sizeof(msg) - 16; i++) {
+                o += snprintf(msg + o, sizeof(msg) - o, "%s%d", i ? "," : "", (int)sp.bins[i]);
+            }
+            o += snprintf(msg + o, sizeof(msg) - o, "]}");
+        } else {
+            o += snprintf(msg + o, sizeof(msg) - o, "null");
+        }
+        o += snprintf(msg + o, sizeof(msg) - o, "}");
+
+        httpd_ws_frame_t pkt = {
+            .type = HTTPD_WS_TYPE_TEXT,
+            .payload = (uint8_t *)msg,
+            .len = (size_t)o,
+            .final = true,
+        };
+        for (int i = 0; i < 2; i++) {
+            if (s_ws_fds[i] >= 0) {
+                if (httpd_ws_send_frame_async(srv, s_ws_fds[i], &pkt) != ESP_OK) {
+                    s_ws_fds[i] = -1;
+                }
+            }
+        }
+    }
+    s_ws_task = NULL;
+    vTaskDelete(NULL);
+}
 
 static void http_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.lru_purge_enable = true;
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 22; // default is 8; we register 19 and want headroom
+    cfg.max_uri_handlers = 28; // default is 8; we register 23 and want headroom
     cfg.send_wait_timeout = 10;
     cfg.recv_wait_timeout = 10;
     if (httpd_start(&srv, &cfg) != ESP_OK) {
@@ -843,10 +999,17 @@ static void http_start(void)
         { .uri = "/api/sentinel/cmd", .method = HTTP_POST, .handler = api_sentinel_cmd_post },
         { .uri = "/api/world",        .method = HTTP_GET,  .handler = api_world_get },
         { .uri = "/api/posture",      .method = HTTP_POST, .handler = api_posture_post },
+        { .uri = "/api/time",         .method = HTTP_POST, .handler = api_time_post },
+        { .uri = "/api/pcap",         .method = HTTP_GET,  .handler = api_pcap_get },
+        { .uri = "/api/events.jsonl", .method = HTTP_GET,  .handler = api_events_jsonl_get },
+        { .uri = "/api/ws",           .method = HTTP_GET,  .handler = api_ws_get, .is_websocket = true },
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         httpd_register_uri_handler(srv, &routes[i]);
     }
+    s_ws_fds[0] = -1;
+    s_ws_fds[1] = -1;
+    if (!s_ws_task) xTaskCreate(ws_push_task, "aether_ws", 3072, NULL, 3, &s_ws_task);
     ESP_LOGW(TAG, "http server up with %d routes", (int)(sizeof(routes) / sizeof(routes[0])));
 }
 
@@ -869,22 +1032,6 @@ static void littlefs_mount_once(void)
     mounted = true;
 }
 
-// The ONE guarded way to change Wi-Fi mode while the radios are live. It
-// quiesces the decoy TX + promiscuous sniffer, waits for in-flight ops to drain,
-// switches mode, then resumes. A bare esp_wifi_set_mode() concurrent with active
-// TX/RX can hard-hang the Wi-Fi driver — so once the engines are running, mode
-// changes MUST go through here, never esp_wifi_set_mode() directly.
-static esp_err_t wifi_set_mode_safe(wifi_mode_t mode)
-{
-    decoys_wifi_set_paused(true);
-    esp_wifi_set_promiscuous(false);
-    vTaskDelay(pdMS_TO_TICKS(60));            // let in-flight TX/RX drain
-    esp_err_t err = esp_wifi_set_mode(mode);
-    esp_wifi_set_promiscuous(true);           // restore the always-on sniffer
-    decoys_wifi_set_paused(false);
-    return err;
-}
-
 void webui_start(void)
 {
     if (srv != NULL) return;
@@ -892,8 +1039,35 @@ void webui_start(void)
 
     littlefs_mount_once();
 
-    ESP_ERROR_CHECK(wifi_set_mode_safe(WIFI_MODE_APSTA));
+    // Give the SoftAP uncontested RF on the C6's single 2.4 GHz radio.
+    decoys_wifi_set_paused(true);
+    decoys_154_set_paused(true);
+    sniff_ble_stop();
+    esp_wifi_set_promiscuous(false);
+    vTaskDelay(pdMS_TO_TICKS(250)); // let task_154 cleanly sleep & disable 802.15.4
+
+    // Tear down ESP-NOW before stopping Wi-Fi, then start clean pure AP matching IDF example.
+    (void)esp_now_deinit();
+    ESP_ERROR_CHECK(esp_wifi_stop());
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
     wifi_softap_start();
+    ESP_ERROR_CHECK(esp_wifi_start());
+    esp_wifi_set_max_tx_power(78); // 19.5 dBm (matches IDF softAP example)
+    esp_wifi_set_ps(WIFI_PS_NONE);
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+    esp_coex_preference_set(ESP_COEX_PREFER_WIFI);
+#endif
+
+    uint8_t ch = 0;
+    wifi_second_chan_t sec = WIFI_SECOND_CHAN_NONE;
+    esp_wifi_get_channel(&ch, &sec);
+    int8_t pwr = 0;
+    esp_wifi_get_max_tx_power(&pwr);
+    wifi_config_t chk = {0};
+    esp_wifi_get_config(WIFI_IF_AP, &chk);
+    ESP_LOGW(TAG, "SoftAP active: ssid='%.*s' ch=%u pwr=%d auth=%d",
+             (int)chk.ap.ssid_len, (const char *)chk.ap.ssid,
+             ch, (int)pwr, (int)chk.ap.authmode);
     http_start();
 }
 
@@ -902,7 +1076,19 @@ void webui_stop(void)
     if (srv == NULL) return;
     ESP_LOGW(TAG, "Stopping Web UI...");
 
+    s_ws_fds[0] = -1;
+    s_ws_fds[1] = -1;
     httpd_stop(srv);
     srv = NULL;
-    ESP_ERROR_CHECK(wifi_set_mode_safe(WIFI_MODE_STA));
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+    esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
+#endif
+    ESP_ERROR_CHECK(esp_wifi_stop());
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    swarm_init();
+    esp_wifi_set_promiscuous(true);
+    decoys_wifi_set_paused(false);
+    decoys_154_set_paused(false);
+    sniff_ble_start();
 }

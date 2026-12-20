@@ -3,6 +3,7 @@
 #include "config.h"
 #include "jam_core.h"
 #include "fingerprint.h"
+#include "pcap_capture.h"
 #include "world_sensor.h"
 #include "esp_wifi.h"
 #include "esp_log.h"
@@ -31,7 +32,14 @@ static void rx_cb(void *buf, wifi_promiscuous_pkt_type_t type)
     // when the numbers matter most.
     __atomic_fetch_add(&s_good, 1, __ATOMIC_RELAXED);
     s_last_ch = p->rx_ctrl.channel;
-    if (f[0] == 0xC0 || f[0] == 0xA0) __atomic_fetch_add(&s_deauth, 1, __ATOMIC_RELAXED); // deauth / disassoc
+    if (f[0] == 0xC0 || f[0] == 0xA0) {
+        __atomic_fetch_add(&s_deauth, 1, __ATOMIC_RELAXED); // deauth / disassoc
+        // Unicast (non-broadcast) deauth/disassoc -> targeted client kickoff
+        if (memcmp(&f[4], "\xff\xff\xff\xff\xff\xff", 6) != 0) {
+            world_sensor_on_targeted_deauth();
+        }
+        pcap_capture_push(f, (uint16_t)(p->rx_ctrl.sig_len > 256 ? 256 : p->rx_ctrl.sig_len));
+    }
 
     // Passive World-of-Tech & Drone/RemoteID/Evil-Twin beacon & probe-resp sensing (always on).
     if ((f[0] == 0x80 || f[0] == 0x50) && p->rx_ctrl.sig_len >= 36 + 4) {
@@ -55,6 +63,7 @@ static void rx_cb(void *buf, wifi_promiscuous_pkt_type_t type)
         if (body_len > 256) body_len = 256;
         world_sensor_on_wifi_action(&f[10], p->rx_ctrl.rssi, p->rx_ctrl.channel,
                                     &f[24], (size_t)body_len);
+        pcap_capture_push(f, (uint16_t)(p->rx_ctrl.sig_len > 256 ? 256 : p->rx_ctrl.sig_len));
     }
 
     // Follower detection (probe-only) — gated by its own flag.
