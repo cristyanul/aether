@@ -189,7 +189,7 @@ static bool is_drone_ssid(const char *ssid, size_t len)
     static const char *const PFXS[] = {
         "DJI-", "DJI_", "TELLO-", "MAVIC", "PARROT", "ANAFI",
         "SKYDIO", "AUTEL", "ExpressLRS", "HDZero", "Walksnail",
-        "Neo", "Avata", "Flip", "Air", "Mini",
+        "DJI-Neo", "DJI-Avata", "DJI-Flip", "DJI-Air", "DJI-Mini",
         "Betaflight", "HolyStone", "Holy Stone", "Potensic",
         "HoverAir", "Yuneec"
     };

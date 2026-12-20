@@ -161,6 +161,103 @@ static int cmp_i8(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+// Time-spaced narrowband-hop ELRS / FHSS detector.
+// Captures 6 bursts spaced 8 ms apart (48 ms total span, covering real 50–500 Hz
+// ELRS hops) at 2440 MHz / 40 MS/s. Folds inner ±16 MHz into 16 x 2 MHz sub-bins
+// (peak FFT bin per sub-bin) and requires a sharp narrowband spike (>= 18 dB above
+// median floor and >= 12 dB above ±4 MHz shoulders, rejecting 20 MHz Wi-Fi) that
+// hops across >= 3 distinct sub-bins.
+static bool detect_elrs_fhss(sentinel_vtx_t *hit)
+{
+    if (!hit) return false;
+    esp_sdr_fofs_khz = 0;
+    if (esp_sdr_set_freq(2440) != 0) return false;
+    sdr_sleep_ms(2);
+    (void)esp_sdr_rx_set_gain(ESP_SDR_RX_GAIN_AUTO);
+    (void)esp_sdr_rx_set_lpf(ESP_SDR_RX_LPF_AUTO);
+
+    uint16_t hop_mask = 0;
+    int8_t best_dbm = -98;
+    uint16_t best_mhz = 2440;
+    float re[FFT_N], im[FFT_N], psd[FFT_N];
+
+    for (int b = 0; b < 6; b++) {
+        if (b > 0) sdr_sleep_ms(8);
+        struct esp_sdr_rx_burst burst = {0};
+        if (esp_sdr_rx_capture_at(ESP_SDR_RATE_40MSPS, CAPTURE_N, &burst, 0, 0, NULL) != 0) {
+            continue;
+        }
+        if (!burst.words || burst.count < FFT_N) continue;
+
+        float mi = 0.0f, mq = 0.0f;
+        for (int i = 0; i < FFT_N; i++) {
+            uint32_t w = burst.words[i];
+            mi += (float)esp_sdr_rx_i(w);
+            mq += (float)esp_sdr_rx_q(w);
+        }
+        mi /= (float)FFT_N;
+        mq /= (float)FFT_N;
+
+        for (int i = 0; i < FFT_N; i++) {
+            uint32_t w = burst.words[i];
+            re[i] = ((float)esp_sdr_rx_i(w) - mi) * s_hann[i];
+            im[i] = ((float)esp_sdr_rx_q(w) - mq) * s_hann[i];
+        }
+        fft_128(re, im);
+
+        for (int i = 0; i < FFT_N; i++) {
+            int s = (i + FFT_N / 2) & (FFT_N - 1);
+            psd[s] = re[i] * re[i] + im[i] * im[i];
+        }
+        // Suppress LO leakage at DC ±2
+        int dc = FFT_N / 2;
+        float edge = 0.5f * (psd[dc - 3] + psd[dc + 3]);
+        for (int k = -2; k <= 2; k++) psd[dc + k] = edge;
+
+        // Fold inner ±16 MHz (2424..2456 MHz) into 16 x 2 MHz sub-bins using peak power.
+        float sub[16] = {0};
+        float df = 40.0f / (float)FFT_N;
+        for (int i = 0; i < FFT_N; i++) {
+            float f = 2420.0f + ((float)i + 0.5f) * df;
+            if (f < 2424.0f || f >= 2456.0f) continue;
+            int bi = (int)((f - 2424.0f) / 2.0f);
+            if (bi >= 0 && bi < 16 && psd[i] > sub[bi]) sub[bi] = psd[i];
+        }
+
+        int8_t db[16], sorted[16];
+        for (int i = 0; i < 16; i++) {
+            db[i] = pwr_to_dbm(sub[i]);
+            sorted[i] = db[i];
+        }
+        qsort(sorted, 16, sizeof(int8_t), cmp_i8);
+        int8_t floor_dbm = sorted[8];
+
+        // Strongest sub-bin in 2..13 so ±4 MHz shoulders (pk-2, pk+2) are in bounds.
+        int pk = 2;
+        for (int i = 3; i <= 13; i++) {
+            if (db[i] > db[pk]) pk = i;
+        }
+        if ((int)db[pk] >= (int)floor_dbm + 18 &&
+            (int)db[pk] >= (int)db[pk - 2] + 12 &&
+            (int)db[pk] >= (int)db[pk + 2] + 12) {
+            hop_mask |= (uint16_t)(1u << pk);
+            if (db[pk] > best_dbm) {
+                best_dbm = db[pk];
+                best_mhz = (uint16_t)(2425 + pk * 2);
+            }
+        }
+    }
+
+    if (__builtin_popcount(hop_mask) >= 3) {
+        hit->mhz      = best_mhz;
+        hit->bw_mhz   = 2;
+        hit->peak_dbm = best_dbm;
+        hit->kind     = 3; // 3 = RC/FHSS (ELRS narrowband hop)
+        return true;
+    }
+    return false;
+}
+
 int sdr_spec_sweep(sentinel_spec_t *spec,
                    sentinel_vtx_t *vtx_out, int vtx_max, int *vtx_count)
 {
@@ -249,35 +346,9 @@ int sdr_spec_sweep(sentinel_spec_t *spec,
         }
     }
 
-    // Detect multi-hop FHSS / RC bursts: require >= 3 distinct non-adjacent 5 MHz bins
-    // with high peak-to-mean ratio (>= 24x) and >= floor + 26 dB (avoids single Wi-Fi/BLE packets).
+    // Detect time-spaced narrowband-hop ELRS / FHSS (6 bursts x 8 ms = 48 ms window).
     if (vtx_out && found < vtx_max) {
-        int hop_bins = 0;
-        int last_hop = -2;
-        int best_bi = -1;
-        int8_t best_peak_dbm = -98;
-        for (int i = 0; i < SPEC_BINS; i++) {
-            if (bin_cnt[i] == 0) continue;
-            float avg = bin_avg[i] / (float)bin_cnt[i];
-            if (avg < 1.0f) continue;
-            float ratio = bin_max[i] / avg;
-            int8_t mdbm = pwr_to_dbm(bin_max[i]);
-            if (ratio >= 24.0f && mdbm >= spec->floor_dbm + 26) {
-                if (i - last_hop >= 2) {
-                    hop_bins++;
-                    last_hop = i;
-                }
-                if (mdbm > best_peak_dbm) {
-                    best_peak_dbm = mdbm;
-                    best_bi = i;
-                }
-            }
-        }
-        if (hop_bins >= 3 && best_bi >= 0) {
-            vtx_out[found].mhz      = (uint16_t)(2402 + best_bi * 5);
-            vtx_out[found].bw_mhz   = 5;
-            vtx_out[found].peak_dbm = best_peak_dbm;
-            vtx_out[found].kind     = 3; // 3=RC/FHSS
+        if (detect_elrs_fhss(&vtx_out[found])) {
             found++;
         }
     }
