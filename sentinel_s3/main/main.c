@@ -235,13 +235,21 @@ static void emit_cfo(const sentinel_cfo_t *c)
     emit_frame(payload);
 }
 
+static void run_spec_once(void)
+{
+    if (!esp_sdr_ready) return;
+    sentinel_spec_t sp;
+    sentinel_vtx_t vtx[2];
+    int nvtx = 0;
+    if (sdr_spec_sweep(&sp, vtx, 2, &nvtx) == 0) {
+        emit_spec(&sp);
+        for (int i = 0; i < nvtx; i++) emit_vtx(&vtx[i]);
+    }
+}
+
 static void run_lte_scan(void)
 {
     if (!s_lte_ready) return;
-    // Restore fixed LPF/gain expected by NoModem's scan_run() after sdr_spec_sweep().
-    (void)esp_sdr_rx_set_lpf(0);
-    (void)esp_sdr_rx_set_gain(40);
-    int shifts = s_xtal_stored ? 3 : CS_SHIFTS_WIDE;
     uint8_t reg = s_lte_region;
     const int32_t (*ranges)[2] = s_eu_lte_ranges;
     int nranges = (int)(sizeof(s_eu_lte_ranges) / sizeof(s_eu_lte_ranges[0]));
@@ -253,30 +261,46 @@ static void run_lte_scan(void)
         nranges = (int)(sizeof(s_apac_lte_ranges) / sizeof(s_apac_lte_ranges[0]));
     }
 
-    ESP_LOGI(TAG, "Starting receive-only LTE scan (%s, shifts=%d)...", region_name(reg), shifts);
-    int n = scan_run(ranges, nranges, shifts, s_cells, SCAN_CELLS_MAX);
-    ESP_LOGI(TAG, "LTE scan complete: %d cell(s) found", n);
+    int total_cells = 0;
+    for (int b = 0; b < nranges; b++) {
+        // Restore fixed LPF/gain expected by NoModem's scan_run() after sdr_spec_sweep().
+        (void)esp_sdr_rx_set_lpf(0);
+        (void)esp_sdr_rx_set_gain(40);
+        int shifts = s_xtal_stored ? 3 : CS_SHIFTS_WIDE;
 
-    for (int i = 0; i < n; i++) {
-        emit_cell(&s_cells[i]);
-    }
+        ESP_LOGI(TAG, "LTE band %d/%d (%s, %ld-%ld MHz, shifts=%d)...",
+                 b + 1, nranges, region_name(reg),
+                 (long)(ranges[b][0] / 1000), (long)(ranges[b][1] / 1000), shifts);
+        int n = scan_run(&ranges[b], 1, shifts, s_cells, SCAN_CELLS_MAX);
+        total_cells += n;
 
-    int32_t ppb = 0;
-    int which = -1;
-    if (n > 0 && scan_xtal_measure(s_cells, n, &ppb, &which) == 0) {
-        if (labs(ppb) <= SCAN_XTAL_MAX_PPB) {
-            int32_t stored = 0;
-            bool have = (board_xtal_load(&stored) == 0);
-            if (!have || labs(stored - ppb) > 1000) {
-                s_xtal_stored = (board_xtal_store(ppb) == 0);
-            } else {
-                ppb = stored;
-            }
-            s_xtal_ppb = ppb;
-            (void)esp_sdr_set_freq_corr_ppb(ppb);
-            ESP_LOGI(TAG, "Crystal calibrated: %ld ppb", (long)ppb);
+        for (int i = 0; i < n; i++) {
+            emit_cell(&s_cells[i]);
         }
+
+        int32_t ppb = 0;
+        int which = -1;
+        if (n > 0 && scan_xtal_measure(s_cells, n, &ppb, &which) == 0) {
+            if (labs(ppb) <= SCAN_XTAL_MAX_PPB) {
+                int32_t stored = 0;
+                bool have = (board_xtal_load(&stored) == 0);
+                if (!have || labs(stored - ppb) > 1000) {
+                    s_xtal_stored = (board_xtal_store(ppb) == 0);
+                } else {
+                    ppb = stored;
+                }
+                s_xtal_ppb = ppb;
+                (void)esp_sdr_set_freq_corr_ppb(ppb);
+                ESP_LOGI(TAG, "Crystal calibrated: %ld ppb", (long)ppb);
+            }
+        }
+
+        // Keep spectrum bars live and give the S3 a short breather between bands.
+        s_spec_now = false;
+        run_spec_once();
+        vTaskDelay(pdMS_TO_TICKS(250));
     }
+    ESP_LOGI(TAG, "LTE scan complete (%s): %d cell(s) found", region_name(reg), total_cells);
 }
 
 static void handle_cmd_line(const char *line)
@@ -388,6 +412,12 @@ static void sdr_task(void *arg)
     int64_t last_cfo  = 0;
     int64_t last_lte  = 0;
 
+    // Light up the spectrum bars immediately on boot before the longer LTE sweep.
+    if (esp_sdr_ready) {
+        run_spec_once();
+        last_spec = esp_timer_get_time() / 1000LL;
+    }
+
     if (s_lte_ready) {
         run_lte_scan();
         last_lte = esp_timer_get_time() / 1000LL;
@@ -404,13 +434,7 @@ static void sdr_task(void *arg)
 
         if (s_spec_now || (esp_sdr_ready && (now - last_spec >= SPEC_PERIOD_MS))) {
             s_spec_now = false;
-            sentinel_spec_t sp;
-            sentinel_vtx_t vtx[2];
-            int nvtx = 0;
-            if (sdr_spec_sweep(&sp, vtx, 2, &nvtx) == 0) {
-                emit_spec(&sp);
-                for (int i = 0; i < nvtx; i++) emit_vtx(&vtx[i]);
-            }
+            run_spec_once();
             last_spec = esp_timer_get_time() / 1000LL;
         }
 
