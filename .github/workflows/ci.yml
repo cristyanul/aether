@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  host-tests:
+    name: Host unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run pure-logic tests
+        run: ./test/run_host_tests.sh
+
+  firmware-build:
+    name: Build firmware (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    container: espressif/idf:release-v5.4
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32, esp32s3, esp32c3, esp32c6, esp32c5]
+    steps:
+      - uses: actions/checkout@v4
+      - name: idf.py build
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          PREVIEW=""
+          if [ "${{ matrix.target }}" = "esp32c5" ]; then PREVIEW="--preview"; fi
+          idf.py $PREVIEW set-target ${{ matrix.target }}
+          idf.py build

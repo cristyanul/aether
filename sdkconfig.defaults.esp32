@@ -1,0 +1,10 @@
+# ESP32 (classic Xtensa, BT 4.2) overrides — merged on top of sdkconfig.defaults
+# when the target is esp32.
+#
+# No BLE-5 extended advertising on 4.2 silicon: decoys_ble.c uses its legacy
+# single-advertiser path (rotated at max rate). Console on UART0 (the DevKit's
+# USB-UART bridge). 4 MB flash with the OTA-capable custom partition table.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"

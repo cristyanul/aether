@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Aether Control</title>
+    <link rel="stylesheet" href="app.css">
+</head>
+<body>
+    <div class="background-mesh"></div>
+    <div class="container">
+        <header>
+            <h1>AETHER</h1>
+            <div class="status-badge" id="conn-status">Connected</div>
+        </header>
+
+        <div class="posture-bar" role="group" aria-label="Operating Posture">
+            <button type="button" class="posture-btn" data-posture="0">Silent Sensor</button>
+            <button type="button" class="posture-btn" data-posture="1">Reactive Cloak</button>
+            <button type="button" class="posture-btn" data-posture="2">Privacy Cloak</button>
+            <button type="button" class="posture-btn" data-posture="3">Full Crowd</button>
+        </div>
+
+        <div id="swarm-key-warning" role="alert" style="display:none; margin-bottom:1rem; padding:.75rem 1rem;
+            border:1px solid #f59e0b; border-radius:8px; background:rgba(245,158,11,0.12); color:#fbbf24; font-size:.9rem;">
+            ⚠ Swarm is enabled with the built-in <strong>default fleet key</strong> — it is public (in the firmware
+            source), so anyone can impersonate your fleet. Set a unique <strong>Swarm Fleet Key</strong> below.
+        </div>
+
+        <div class="dashboard-grid">
+            <div class="card controls">
+                <h2>Configuration</h2>
+                <form id="config-form">
+                    
+                    <div class="control-group">
+                        <label class="toggle">
+                            <input type="checkbox" id="ble_enabled">
+                            <span class="slider"></span>
+                        </label>
+                        <span class="label-text">BLE Decoys</span>
+                    </div>
+
+                    <div class="control-group">
+                        <label class="toggle">
+                            <input type="checkbox" id="ieee154_enabled">
+                            <span class="slider"></span>
+                        </label>
+                        <span class="label-text">Zigbee (802.15.4) Decoys</span>
+                    </div>
+
+                    <div class="control-group">
+                        <label class="toggle">
+                            <input type="checkbox" id="thread_enabled">
+                            <span class="slider"></span>
+                        </label>
+                        <span class="label-text">Thread / Matter Home (needs 802.15.4)</span>
+                    </div>
+
+                    <div class="control-group">
+                        <label class="toggle">
+                            <input type="checkbox" id="wifi_enabled">
+                            <span class="slider"></span>
+                        </label>
+                        <span class="label-text">Wi-Fi Decoys</span>
+                    </div>
+
+                    <div class="control-group">
+                        <label class="toggle">
+                            <input type="checkbox" id="awdl_enabled">
+                            <span class="slider"></span>
+                        </label>
+                        <span class="label-text">Apple AWDL / AirDrop (needs Wi-Fi)</span>
+                    </div>
+
+                    <div class="control-group">
+                        <label class="toggle">
+                            <input type="checkbox" id="profiles_enabled">
+                            <span class="slider"></span>
+                        </label>
+                        <span class="label-text">Dynamic Profiles (Breathing)</span>
+                    </div>
+
+                    <div class="control-group">
+                        <label class="toggle">
+                            <input type="checkbox" id="swarm_enabled">
+                            <span class="slider"></span>
+                        </label>
+                        <span class="label-text">ESP-NOW Swarm Mode</span>
+                    </div>
+
+                    <div class="control-group">
+                        <label class="toggle">
+                            <input type="checkbox" id="jam_detect_enabled">
+                            <span class="slider"></span>
+                        </label>
+                        <span class="label-text">Passive Jam Detection</span>
+                    </div>
+                    <div class="control-group">
+                        <label class="toggle">
+                            <input type="checkbox" id="sentinel_enabled">
+                            <span class="slider"></span>
+                        </label>
+                        <span class="label-text">S3 SDR Sentinel (UART)</span>
+                    </div>
+                    <div class="control-group">
+                        <label class="toggle">
+                            <input type="checkbox" id="airtime_adaptive">
+                            <span class="slider"></span>
+                        </label>
+                        <span class="label-text">Adaptive RF Coexistence</span>
+                    </div>
+                    <div class="advanced-configs" style="margin-top: 2rem; border-top: 1px solid rgba(255,255,255,0.1); padding-top: 1rem;">
+                        <h3 style="margin-bottom: 1rem; color: #a1a1aa; font-size: 0.9rem;">BLE Advanced</h3>
+                        <div class="input-group">
+                            <label>Adv Interval (ms)</label>
+                            <input type="number" id="ble_adv_ms" min="20" max="10000">
+                        </div>
+                        <div class="input-group">
+                            <label>Name Prob (%)</label>
+                            <input type="number" id="ble_name_prob" min="0" max="100">
+                        </div>
+                        <div class="input-group">
+                            <label>Mfg Prob (%)</label>
+                            <input type="number" id="ble_mfg_prob" min="0" max="100">
+                        </div>
+                        <div class="input-group">
+                            <label>Refresh Rate (ms)</label>
+                            <input type="number" id="ble_refresh_ms" min="100" max="60000">
+                        </div>
+
+                        <h3 style="margin-top: 1rem; margin-bottom: 1rem; color: #a1a1aa; font-size: 0.9rem;">802.15.4 Advanced</h3>
+                        <div class="input-group">
+                            <label>Channel Mask</label>
+                            <input type="number" id="ieee154_chan_mask" min="1">
+                        </div>
+                        <div class="input-group">
+                            <label>Beacon Interval (ms)</label>
+                            <input type="number" id="ieee154_beacon_ms" min="20" max="10000">
+                        </div>
+                        <div class="control-group" style="margin-bottom: 1rem;">
+                            <label class="toggle">
+                                <input type="checkbox" id="ieee154_respond">
+                                <span class="slider"></span>
+                            </label>
+                            <span class="label-text">Respond to Active Scans</span>
+                        </div>
+
+                        <h3 style="margin-top: 1rem; margin-bottom: 1rem; color: #a1a1aa; font-size: 0.9rem;">Wi-Fi Advanced</h3>
+                        <div class="input-group">
+                            <label>Probe Interval (ms)</label>
+                            <input type="number" id="wifi_interval_ms" min="10" max="10000">
+                        </div>
+
+                        <h3 style="margin-top: 1rem; margin-bottom: 1rem; color: #a1a1aa; font-size: 0.9rem;">System</h3>
+                        <div class="input-group">
+                            <label>SoftAP Name (SSID)</label>
+                            <input type="text" id="softap_ssid" maxlength="32">
+                        </div>
+                        <div class="input-group">
+                            <label>SoftAP Password</label>
+                            <input type="password" id="softap_pass" maxlength="64" placeholder="leave blank to keep current">
+                        </div>
+                        <div class="input-group">
+                            <label>Swarm Fleet Key (32 hex chars)</label>
+                            <input type="password" id="swarm_key" maxlength="32" pattern="[0-9a-fA-F]{32}" placeholder="leave blank to keep current">
+                        </div>
+                        <div class="control-group" style="margin-top:1rem;">
+                            <label class="toggle">
+                                <input type="checkbox" id="alert_enabled">
+                                <span class="slider"></span>
+                            </label>
+                            <span class="label-text">Remote alerting (POST on follower / jam)</span>
+                        </div>
+                        <div class="input-group">
+                            <label>Alert webhook URL (ntfy / Slack / any)</label>
+                            <input type="text" id="alert_webhook" maxlength="127" placeholder="https://ntfy.sh/your-topic">
+                        </div>
+                    </div>
+
+                    <button type="submit" class="btn primary" style="margin-top: 1.5rem;">Save Configuration</button>
+                </form>
+            </div>
+
+            <div class="card live-stats">
+                <h2>System Health</h2>
+                <div class="stat-row"><span>Uptime</span><span class="stat-value" id="stat-uptime">0s</span></div>
+                <div class="stat-row"><span>Free Heap</span><span class="stat-value" id="stat-heap">0 KB</span></div>
+                <div class="stat-row"><span>BLE decoys</span><span class="stat-value" id="stat-ble">0/s</span></div>
+                <div class="stat-row"><span>Zigbee decoys</span><span class="stat-value" id="stat-154">0/s</span></div>
+                <div class="stat-row"><span>Thread frames</span><span class="stat-value" id="stat-thread">0/s</span></div>
+                <div class="stat-row"><span>Wi-Fi probes</span><span class="stat-value" id="stat-wifi">0/s</span></div>
+                <div class="stat-row"><span>AWDL (AirDrop)</span><span class="stat-value" id="stat-awdl">0/s</span></div>
+                <div class="stat-row"><span>RF Jam Detect</span><span id="jam-status" class="jam-status-clear">Clear</span></div>
+                <div class="stat-row"><span>RF Mode</span><span class="stat-value" id="stat-airtime">normal</span></div>
+
+                <h3 style="margin-top: 2rem; margin-bottom: 0.75rem; color: #a1a1aa; font-size: 0.9rem;">Firmware Update (OTA)</h3>
+                <div class="input-group">
+                    <input type="file" id="fw-file" accept=".bin">
+                </div>
+                <button id="btn-ota" class="btn" style="margin-top: 0.5rem;">Upload &amp; Reboot</button>
+                <p id="ota-status" style="margin-top: 0.75rem; color: #a1a1aa; font-size: 0.85rem;"></p>
+
+                <button id="btn-reboot" class="btn danger" style="margin-top: 2rem;">Reboot Device</button>
+            </div>
+
+            <div class="card radar-card">
+                <h2>Threat Radar <span id="threat-badge" class="badge-zero">0</span></h2>
+                <div id="kind-alerts" class="kind-alerts" style="display:none;"></div>
+                <div class="radar-wrap">
+                    <svg id="radar" viewBox="0 0 200 200" class="radar-svg"></svg>
+                </div>
+                <p class="radar-caption">Distance = signal strength · direction is not measured</p>
+                <div id="blip-detail" class="blip-detail" style="display:none;"></div>
+                <button id="btn-safe" class="btn" style="margin-top:1rem;">I'm safe — learn surroundings</button>
+                <details class="trusted-box">
+                    <summary>Trusted devices (<span id="trusted-count">0</span>)</summary>
+                    <ul id="trusted-list" class="trusted-list"></ul>
+                </details>
+                <details class="trusted-box">
+                    <summary>Threat journal (<span id="log-count">0</span>)</summary>
+                    <table id="log-table" class="log-table"></table>
+                    <button id="btn-log-csv" class="btn" style="margin-top:.6rem;">Download CSV</button>
+                </details>
+                <details class="trusted-box">
+                    <summary>Jam history (<span id="jam-log-count">0</span>)</summary>
+                    <table id="jam-log-table" class="log-table"></table>
+                </details>
+                <details class="trusted-box">
+                    <summary>Event timeline (<span id="event-log-count">0</span>)</summary>
+                    <table id="event-log-table" class="log-table"></table>
+                </details>
+            </div>
+
+            <div class="card sentinel-card">
+                <h2>S3 SDR Sentinel <span id="sentinel-badge" class="badge-zero">offline</span></h2>
+                <div class="stat-row"><span>Crystal Calib</span><span class="stat-value" id="sent-xtal">—</span></div>
+                <div class="stat-row"><span>LTE Ready</span><span class="stat-value" id="sent-lte">no</span></div>
+                <div class="stat-row"><span>Rx / CRC Err</span><span class="stat-value" id="sent-frames">0 / 0</span></div>
+                <div style="margin-top:0.75rem;">
+                    <div style="font-size:0.8rem;color:#a1a1aa;margin-bottom:0.25rem;" id="sent-spec-label">Wideband RF Spectrum (waiting for S3…)</div>
+                    <div id="spec-bars" class="spec-bars"></div>
+                    <svg id="sent-sparkline" viewBox="0 0 160 44" class="sparkline-svg" style="display:none;"></svg>
+                </div>
+                <div style="display:flex;gap:0.5rem;margin-top:0.75rem;flex-wrap:wrap;">
+                    <button id="btn-sent-scan" class="btn" type="button">Scan LTE Now</button>
+                    <button id="btn-sent-spec" class="btn" type="button">Sweep RF</button>
+                    <button id="btn-sent-safe" class="btn" type="button">Mark Safe</button>
+                </div>
+                <p id="sent-cmd-status" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;min-height:1em;"></p>
+                <details class="trusted-box" open style="margin-top:0.5rem;">
+                    <summary>LTE Cells / Stingray Guard (<span id="sent-cell-count">0</span>)</summary>
+                    <table id="sent-cell-table" class="log-table"></table>
+                </details>
+            </div>
+
+            <div class="card world-card">
+                <h2>World of Tech &amp; Airspace</h2>
+                <div id="evil-twin-banner" class="evil-banner" style="display:none;"></div>
+                <div class="cat-pills">
+                    <span class="cat-pill">Drones/VTX <strong id="wc-drones">0</strong></span>
+                    <span class="cat-pill">Cameras <strong id="wc-cameras">0</strong></span>
+                    <span class="cat-pill">Smart Home <strong id="wc-smarthome">0</strong></span>
+                    <span class="cat-pill">Trackers <strong id="wc-trackers">0</strong></span>
+                    <span class="cat-pill">Personal <strong id="wc-personal">0</strong></span>
+                    <span class="cat-pill">Wi-Fi APs <strong id="wc-aps">0</strong></span>
+                </div>
+                <details class="trusted-box" open style="margin-top:0.75rem;">
+                    <summary>Airspace: Drones &amp; VTX (<span id="drone-count">0</span>)</summary>
+                    <table id="drone-table" class="log-table"></table>
+                </details>
+            </div>
+        </div>
+    </div>
+    <script src="app.js"></script>
+</body>
+</html>

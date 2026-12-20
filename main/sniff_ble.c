@@ -1,0 +1,99 @@
+#include "sniff_ble.h"
+#include "detector.h"
+#include "tracker_id.h"
+#include "config.h"
+#include "fingerprint.h"
+#include "world_sensor.h"
+#include "esp_log.h"
+#include "host/ble_gap.h"
+#include "host/ble_hs.h"
+#include <string.h>
+
+static const char *TAG = "aether-snble";
+
+static int gap_event(struct ble_gap_event *event, void *arg)
+{
+    const ble_addr_t *addr;
+    int8_t rssi;
+    const uint8_t *data;
+    uint8_t len;
+#if defined(CONFIG_BT_NIMBLE_EXT_ADV)
+    // Extended-advertising builds deliver scan results as EXT_DISC events.
+    if (event->type != BLE_GAP_EVENT_EXT_DISC) return 0;
+    const struct ble_gap_ext_disc_desc *d = &event->ext_disc;
+#else
+    if (event->type != BLE_GAP_EVENT_DISC) return 0;
+    const struct ble_gap_disc_desc *d = &event->disc;
+#endif
+    addr = &d->addr;
+    rssi = d->rssi;
+    data = d->data;
+    len  = d->length_data;
+
+    // Passive World-of-Tech & BLE RemoteID drone sensing (always on).
+    if (len > 0 && data) {
+        world_sensor_on_ble(addr->val, rssi, data, len);
+    }
+
+    if (!config_get()->detect_enabled) return 0;  // detection toggled off — drop
+
+    dc_sighting_t s = {0};
+    s.radio = DC_RADIO_BLE;
+    memcpy(s.id, addr->val, 6);
+    s.rssi = rssi;
+    s.channel = 37;
+    if (len > 0 && data) {
+        uint8_t tid = tracker_identify(data, len);
+        s.tracker_kind = tid & TRK_KIND_MASK;
+        s.separated    = (tid & TRK_F_SEPARATED) ? 1 : 0;
+        s.fp = fp_ble(data, len);
+    }
+    detector_report_sighting(&s);
+    return 0;
+}
+
+void sniff_ble_start(void)
+{
+    // Scan with the controller's PUBLIC address (always present) so we don't
+    // depend on a host random address being configured.
+    int rc;
+#if defined(CONFIG_BT_NIMBLE_EXT_ADV)
+    // The decoy runs the controller in extended-advertising mode, so the legacy
+    // ble_gap_disc() is rejected (HCI 0x12, Invalid Command Parameters). Use the
+    // extended scan API instead.
+    struct ble_gap_ext_disc_params uncoded = {
+        .itvl    = 0x00A0,    // 100 ms scan interval (0.625 ms units)
+        .window  = 0x0060,    // 60 ms scan window
+        .passive = 1,         // listen only, no scan requests
+    };
+    struct ble_gap_ext_disc_params coded = {
+        .itvl    = 0x00A0,    // 100 ms scan interval
+        .window  = 0x0040,    // 40 ms scan window (BLE 5 Long-Range Coded PHY for RemoteID)
+        .passive = 1,
+    };
+    rc = ble_gap_ext_disc(BLE_OWN_ADDR_PUBLIC,
+                          0,     // duration: forever
+                          0,     // period: continuous
+                          0,     // filter_duplicates: off (want repeats)
+                          0,     // filter_policy: no whitelist
+                          0,     // limited: no
+                          &uncoded, &coded, gap_event, NULL);
+    if (rc == 0) {
+        ESP_LOGW(TAG, "BLE observer scan started (passive, uncoded + Coded PHY)");
+        return;
+    }
+    ESP_LOGW(TAG, "BLE Coded PHY scan rc=%d — falling back to uncoded only", rc);
+    rc = ble_gap_ext_disc(BLE_OWN_ADDR_PUBLIC,
+                          0, 0, 0, 0, 0,
+                          &uncoded, NULL, gap_event, NULL);
+#else
+    struct ble_gap_disc_params p = {0};
+    p.passive = 1;
+    p.itvl = 0x00A0;
+    p.window = 0x0030;
+    p.filter_duplicates = 0;
+    rc = ble_gap_disc(BLE_OWN_ADDR_PUBLIC, BLE_HS_FOREVER, &p, gap_event, NULL);
+#endif
+    if (rc != 0) ESP_LOGE(TAG, "BLE observer scan start failed rc=%d", rc);
+    else ESP_LOGW(TAG, "BLE observer scan started (passive)");
+}

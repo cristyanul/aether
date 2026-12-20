@@ -1,0 +1,106 @@
+// sentinel_proto.h — Pure-C line-delimited ASCII wire protocol for pairing
+// Aether (ESP32-C6) with an ESP32-S3 SDR Sentinel over UART.
+//
+// Zero FreeRTOS / esp_* dependencies so it compiles and tests on the host.
+//
+// Frame format:
+//   $<PAYLOAD>*<XXXX>\n
+// where <XXXX> is uppercase/lowercase 4-hex-digit CRC-16/CCITT-FALSE over <PAYLOAD>
+// (poly 0x1021, init 0xFFFF). On RX, leading '$' is optional and '*<XXXX>' is
+// optional for easy bench debugging — if '*' is present, CRC MUST match.
+// On TX, '$' and '*<XXXX>\n' are always emitted.
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SENTINEL_SPEC_MAX_BINS 16
+
+typedef enum {
+    SENT_MSG_NONE = 0,
+    SENT_MSG_HB,
+    SENT_MSG_CELL,
+    SENT_MSG_SPEC,
+    SENT_MSG_CFO,
+    SENT_MSG_VTX,
+} sentinel_msg_kind_t;
+
+// HB,<uptime_s>,<mode>,<xtal_ppb>,<temp_c>,<lte_ready>
+typedef struct {
+    uint32_t uptime_s;
+    uint8_t  mode;
+    int32_t  xtal_ppb;
+    int8_t   temp_c;
+    bool     lte_ready;
+} sentinel_hb_t;
+
+// CELL,<mhz_x10>,<band>,<pci>,<plmn>,<tac>,<cell_id>,<sig_x10>,<snr_x10>,<width>
+typedef struct {
+    uint16_t mhz_x10;
+    uint8_t  band;
+    uint16_t pci;
+    uint32_t plmn;
+    uint16_t tac;
+    uint32_t cell_id;
+    int16_t  sig_db_x10;
+    int16_t  snr_db_x10;
+    uint8_t  width_mhz;
+} sentinel_cell_t;
+
+// SPEC,<center_mhz>,<bw_mhz>,<peak_dbm>,<floor_dbm>,<b0>:<b1>:...
+typedef struct {
+    uint16_t center_mhz;
+    uint8_t  bw_mhz;
+    int8_t   peak_dbm;
+    int8_t   floor_dbm;
+    uint8_t  nbins;
+    int8_t   bins[SENTINEL_SPEC_MAX_BINS];
+} sentinel_spec_t;
+
+// CFO,<radio>,<aa:bb:cc:dd:ee:ff>,<cfo_hz>,<rssi>,<ch>
+typedef struct {
+    uint8_t radio;     // 0 = BLE, 1 = Wi-Fi (matches dc_radio_t)
+    uint8_t mac[6];
+    int32_t cfo_hz;
+    int8_t  rssi;
+    uint8_t channel;
+} sentinel_cfo_t;
+
+// VTX,<mhz>,<bw_mhz>,<peak_dbm>,<kind>
+typedef struct {
+    uint16_t mhz;
+    uint8_t  bw_mhz;
+    int8_t   peak_dbm;
+    uint8_t  kind;     // 1=analog, 2=digital, 3=RC/FHSS
+} sentinel_vtx_t;
+
+typedef struct {
+    sentinel_msg_kind_t kind;
+    union {
+        sentinel_hb_t   hb;
+        sentinel_cell_t cell;
+        sentinel_spec_t spec;
+        sentinel_cfo_t  cfo;
+        sentinel_vtx_t  vtx;
+    } d;
+} sentinel_msg_t;
+
+// CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF).
+uint16_t sentinel_crc16(const uint8_t *data, size_t len);
+
+// Parse one NUL-terminated line from the S3 Sentinel. Returns true on success.
+bool sentinel_parse_line(const char *line, sentinel_msg_t *out);
+
+// Format a command frame "$CMD,<cmd>[,<arg>]*<XXXX>\n" into buf.
+// Returns the number of bytes written (excluding NUL), or -1 on error/truncation.
+// Sanitizes '\r', '\n', and '*' from cmd/arg so they cannot break framing.
+int sentinel_format_cmd(char *buf, size_t n, const char *cmd, const char *arg);
+
+#ifdef __cplusplus
+}
+#endif

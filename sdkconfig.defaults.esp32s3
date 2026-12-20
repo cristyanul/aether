@@ -1,0 +1,13 @@
+# ESP32-S3 (BLE 5.0, native USB-Serial-JTAG) overrides — merged on top of
+# sdkconfig.defaults when the target is esp32s3.
+#
+# Enable extended advertising with several concurrent instances so the BLE flood
+# runs genuinely-simultaneous decoys (each its own MAC), configured as LEGACY
+# PDUs in firmware so legacy scanners still see them. Console on native USB-JTAG.
+# 4 MB flash with the OTA-capable custom partition table.
+CONFIG_BT_NIMBLE_EXT_ADV=y
+CONFIG_BT_NIMBLE_MAX_EXT_ADV_INSTANCES=4
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"

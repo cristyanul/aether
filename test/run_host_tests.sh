@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Compile and run all pure-logic host unit tests. No ESP-IDF required — the
+# modules under test (jam_core, detect_core, decoys_awdl, decoys_thread,
+# tracker_id) are deliberately free of FreeRTOS / esp_* so they build on a plain
+# host compiler. Exits non-zero if any suite fails to build or fails a check.
+#
+#   ./test/run_host_tests.sh            # uses cc
+#   CC=gcc ./test/run_host_tests.sh     # override the compiler
+set -u
+
+cd "$(dirname "$0")/.."
+
+CC="${CC:-cc}"
+CFLAGS="-Wall -Wextra -Werror -std=c11 -Imain"
+OUT="$(mktemp -d)"
+trap 'rm -rf "$OUT"' EXIT
+
+fail=0
+run() {
+    name="$1"; shift
+    if ! $CC $CFLAGS "$@" -lm -o "$OUT/$name" 2>"$OUT/$name.log"; then
+        echo "BUILD FAIL: $name"
+        cat "$OUT/$name.log"
+        fail=1
+        return
+    fi
+    if "$OUT/$name" >"$OUT/$name.out" 2>&1; then
+        echo "PASS: $name  ($(tail -1 "$OUT/$name.out"))"
+    else
+        echo "FAIL: $name"
+        cat "$OUT/$name.out"
+        fail=1
+    fi
+}
+
+run awdl    test/awdl_build_test.c   main/decoys_awdl.c
+run thread  test/thread_build_test.c main/decoys_thread.c
+run tracker test/tracker_id_test.c   main/tracker_id.c
+run detect  test/detect_core_test.c  main/detect_core.c
+run jam     test/jam_core_test.c     main/jam_core.c
+run evlog   test/event_log_test.c    main/event_log.c
+run fprint  test/fingerprint_test.c  main/fingerprint.c
+run persona test/persona_test.c      main/persona.c
+run swplan  test/swarm_plan_test.c   main/swarm_plan.c
+run chanpl  test/chan_plan_test.c    main/chan_plan.c
+run locate  test/locate_test.c       main/locate.c
+run alert   test/alert_core_test.c   main/alert_core.c
+run sentpr  test/sentinel_proto_test.c main/sentinel_proto.c
+run ltegrd  test/lte_guard_test.c    main/lte_guard.c main/sentinel_proto.c
+run airarb  test/airtime_arb_test.c  main/airtime_arb.c
+run drone   test/drone_detect_test.c main/drone_detect.c main/sentinel_proto.c
+run tech    test/tech_sensor_test.c  main/tech_sensor.c main/tracker_id.c
+
+echo
+if [ "$fail" -ne 0 ]; then
+    echo "SOME HOST TESTS FAILED"
+    exit 1
+fi
+echo "ALL HOST TESTS PASSED"

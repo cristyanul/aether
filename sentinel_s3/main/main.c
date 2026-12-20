@@ -1,0 +1,378 @@
+// sentinel_s3 — Dual-Core ESP32-S3 SDR Sentinel for Aether (ESP32-C6).
+//
+// Integrates:
+//   1. NoModem receive-only LTE cell scanner (PSS/SSS/PBCH/MIB/SIB1 + xtal cal)
+//      — zero TX code linked (enforced at build time by no_tx.cmake).
+//   2. Raw-I/Q 40 MS/s 128-pt Hann FFT 2.4 GHz spectrum analyzer + VTX/FHSS detector
+//      + out-of-band 2375 / 2505 MHz FPV checks.
+//
+// Wiring to ESP32-C6 Aether (UART1, 115200 8N1):
+//   Seeed XIAO ESP32S3 D6 / TX (GPIO43) -> C6 RX (GPIO17)
+//   Seeed XIAO ESP32S3 D7 / RX (GPIO44) -> C6 TX (GPIO16)
+//   GND                                 -> C6 GND
+//   5V                                  -> C6 5V (power ONLY ONE board via USB-C!)
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "driver/temperature_sensor.h"
+#include "driver/uart.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "nvs_flash.h"
+
+#include <esp_sdr/esp_sdr.h>
+
+#include "board_xtal.h"
+#include "scan.h"
+#include "sdr_os.h"
+#include "sdr_spec.h"
+#include "sentinel_proto.h"
+
+static const char *TAG = "sentinel-s3";
+
+#define LINK_UART_NUM       UART_NUM_1
+#define LINK_TX_GPIO        43   // Seeed XIAO ESP32S3 D6 (TX)
+#define LINK_RX_GPIO        44   // Seeed XIAO ESP32S3 D7 (RX)
+#define LINK_BAUD           115200
+#define LINK_RX_BUF_SZ      1024
+
+#define HB_PERIOD_MS        2000
+#define SPEC_PERIOD_MS      3000
+#define LTE_PERIOD_MS       180000
+
+// Primary EU/Romania LTE FDD downlink bands (B3 1800, B1 2100, B7 2600)
+static const int32_t s_eu_lte_ranges[][2] = {
+    { 1840000, 1880000 },
+    { 2110000, 2200000 },
+    { 2620000, 2690000 },
+};
+
+static SemaphoreHandle_t           s_tx_mtx = NULL;
+static temperature_sensor_handle_t s_tsens  = NULL;
+
+static volatile bool    s_spec_now  = false;
+static volatile bool    s_lte_now   = false;
+static volatile bool    s_lte_ready = false;
+static volatile uint8_t s_mode      = 1;     // 1 = spec only, 2 = LTE + raw-IQ spec
+static volatile int32_t s_xtal_ppb  = 0;
+static bool             s_xtal_stored = false;
+static struct cell      s_cells[SCAN_CELLS_MAX];
+
+static void emit_frame(const char *payload)
+{
+    uint16_t crc = sentinel_crc16((const uint8_t *)payload, strlen(payload));
+    char line[256];
+    int len = snprintf(line, sizeof(line), "$%s*%04X\n", payload, (unsigned)crc);
+    if (len <= 0 || (size_t)len >= sizeof(line)) return;
+
+    if (s_tx_mtx && xSemaphoreTake(s_tx_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        uart_write_bytes(LINK_UART_NUM, line, (size_t)len);
+        fwrite(line, 1, (size_t)len, stdout);
+        fflush(stdout);
+        xSemaphoreGive(s_tx_mtx);
+    } else if (!s_tx_mtx) {
+        uart_write_bytes(LINK_UART_NUM, line, (size_t)len);
+        fwrite(line, 1, (size_t)len, stdout);
+        fflush(stdout);
+    }
+}
+
+static int8_t read_temp_c(void)
+{
+    float t = 35.0f;
+    if (s_tsens && temperature_sensor_get_celsius(s_tsens, &t) == ESP_OK) {
+        if (t < -40.0f) t = -40.0f;
+        if (t > 125.0f) t = 125.0f;
+        return (int8_t)t;
+    }
+    return 0;
+}
+
+static void send_hb(void)
+{
+    uint32_t up_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+    int8_t temp_c = read_temp_c();
+    char payload[96];
+    snprintf(payload, sizeof(payload), "HB,%lu,%u,%ld,%d,%u",
+             (unsigned long)up_s,
+             (unsigned)s_mode,
+             (long)s_xtal_ppb,
+             (int)temp_c,
+             s_lte_ready ? 1u : 0u);
+    emit_frame(payload);
+}
+
+static uint8_t nprb_to_mhz(int nprb)
+{
+    switch (nprb) {
+        case 6:   return 1;
+        case 15:  return 3;
+        case 25:  return 5;
+        case 50:  return 10;
+        case 75:  return 15;
+        case 100: return 20;
+        default:  return 0;
+    }
+}
+
+static void emit_cell(const struct cell *c)
+{
+    uint32_t mhz_x10 = (c->khz > 0) ? (uint32_t)(c->khz / 100) : 0;
+    uint32_t plmn = 0;
+    uint32_t tac = 0;
+    uint32_t cid = 0;
+    if (c->sib1 && c->si.nplmn > 0) {
+        int mult = (c->si.plmn[0].mnc_digits == 3) ? 1000 : 100;
+        plmn = (uint32_t)(c->si.plmn[0].mcc * mult + c->si.plmn[0].mnc);
+        tac = (uint32_t)c->si.tac;
+        cid = (uint32_t)c->si.cell_id;
+    }
+    int sig_x10 = (int)lroundf(c->signal_db * 10.0f);
+    int snr_x10 = (int)lroundf(c->snr_db * 10.0f);
+    uint8_t bw  = nprb_to_mhz(c->nprb);
+
+    char payload[160];
+    snprintf(payload, sizeof(payload), "CELL,%lu,%u,%u,%lu,%lu,%lu,%d,%d,%u",
+             (unsigned long)mhz_x10,
+             (unsigned)(c->band > 0 ? c->band : 0),
+             (unsigned)(c->pci > 0 ? c->pci : 0),
+             (unsigned long)plmn,
+             (unsigned long)tac,
+             (unsigned long)cid,
+             sig_x10,
+             snr_x10,
+             (unsigned)bw);
+    emit_frame(payload);
+}
+
+static void emit_spec(const sentinel_spec_t *sp)
+{
+    char payload[192];
+    int o = snprintf(payload, sizeof(payload), "SPEC,%u,%u,%d,%d,",
+                     (unsigned)sp->center_mhz,
+                     (unsigned)sp->bw_mhz,
+                     (int)sp->peak_dbm,
+                     (int)sp->floor_dbm);
+    for (int i = 0; i < sp->nbins && o < (int)sizeof(payload) - 8; i++) {
+        o += snprintf(payload + o, sizeof(payload) - (size_t)o, "%s%d",
+                      i ? ":" : "", (int)sp->bins[i]);
+    }
+    emit_frame(payload);
+}
+
+static void emit_vtx(const sentinel_vtx_t *v)
+{
+    char payload[96];
+    snprintf(payload, sizeof(payload), "VTX,%u,%u,%d,%u",
+             (unsigned)v->mhz,
+             (unsigned)v->bw_mhz,
+             (int)v->peak_dbm,
+             (unsigned)v->kind);
+    emit_frame(payload);
+}
+
+static void run_lte_scan(void)
+{
+    if (!s_lte_ready) return;
+    // Restore fixed LPF/gain expected by NoModem's scan_run() after sdr_spec_sweep().
+    (void)esp_sdr_rx_set_lpf(0);
+    (void)esp_sdr_rx_set_gain(40);
+    int shifts = s_xtal_stored ? 3 : CS_SHIFTS_WIDE;
+    int nranges = (int)(sizeof(s_eu_lte_ranges) / sizeof(s_eu_lte_ranges[0]));
+
+    ESP_LOGI(TAG, "Starting receive-only LTE scan (B3/B1/B7, shifts=%d)...", shifts);
+    int n = scan_run(s_eu_lte_ranges, nranges, shifts, s_cells, SCAN_CELLS_MAX);
+    ESP_LOGI(TAG, "LTE scan complete: %d cell(s) found", n);
+
+    for (int i = 0; i < n; i++) {
+        emit_cell(&s_cells[i]);
+    }
+
+    int32_t ppb = 0;
+    int which = -1;
+    if (n > 0 && scan_xtal_measure(s_cells, n, &ppb, &which) == 0) {
+        if (labs(ppb) <= SCAN_XTAL_MAX_PPB) {
+            int32_t stored = 0;
+            bool have = (board_xtal_load(&stored) == 0);
+            if (!have || labs(stored - ppb) > 1000) {
+                s_xtal_stored = (board_xtal_store(ppb) == 0);
+            } else {
+                ppb = stored;
+            }
+            s_xtal_ppb = ppb;
+            (void)esp_sdr_set_freq_corr_ppb(ppb);
+            ESP_LOGI(TAG, "Crystal calibrated: %ld ppb", (long)ppb);
+        }
+    }
+}
+
+static void handle_cmd_line(const char *line)
+{
+    while (*line == ' ' || *line == '\t' || *line == '\r' || *line == '\n') line++;
+    if (*line == '$') line++;
+
+    char buf[256];
+    strncpy(buf, line, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+
+    char *star = strrchr(buf, '*');
+    if (star) {
+        if (strlen(star + 1) != 4) return;
+        unsigned got = 0;
+        if (sscanf(star + 1, "%4X", &got) != 1) return;
+        *star = '\0';
+        uint16_t exp = sentinel_crc16((const uint8_t *)buf, (size_t)(star - buf));
+        if ((uint16_t)got != exp) return;
+    }
+
+    if (strncmp(buf, "CMD,SCAN_SPEC", 13) == 0) {
+        s_spec_now = true;
+    } else if (strncmp(buf, "CMD,SCAN_LTE", 12) == 0) {
+        s_lte_now = true;
+    } else if (strncmp(buf, "CMD,SAFE", 8) == 0) {
+        ESP_LOGI(TAG, "SAFE window sync received from C6");
+    } else if (strncmp(buf, "CMD,ALERT,", 10) == 0) {
+        ESP_LOGW(TAG, "ALERT relay from C6: %s", buf + 10);
+    }
+}
+
+static void rx_task(void *arg)
+{
+    (void)arg;
+    char line[256];
+    size_t pos = 0;
+    uint8_t chunk[64];
+
+    for (;;) {
+        int n = uart_read_bytes(LINK_UART_NUM, chunk, sizeof(chunk), pdMS_TO_TICKS(100));
+        if (n <= 0) continue;
+        for (int i = 0; i < n; i++) {
+            char c = (char)chunk[i];
+            if (c == '\n' || c == '\r') {
+                if (pos > 0) {
+                    line[pos] = '\0';
+                    handle_cmd_line(line);
+                    pos = 0;
+                }
+            } else if (pos + 1 < sizeof(line)) {
+                line[pos++] = c;
+            } else {
+                pos = 0;
+            }
+        }
+    }
+}
+
+static void hb_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        send_hb();
+        vTaskDelay(pdMS_TO_TICKS(HB_PERIOD_MS));
+    }
+}
+
+static void sdr_task(void *arg)
+{
+    (void)arg;
+
+    int32_t ppb = 0;
+    s_xtal_stored = (board_xtal_load(&ppb) == 0);
+    if (s_xtal_stored) s_xtal_ppb = ppb;
+
+    int rc = esp_sdr_set_freq_corr_ppb(ppb);
+    if (rc == 0) rc = esp_sdr_init();
+    if (rc == 0) rc = esp_sdr_rx_set_lpf(0);
+    if (rc == 0) rc = esp_sdr_rx_set_gain(40);
+    if (rc == 0) rc = scan_init();
+
+    if (rc == 0) {
+        s_lte_ready = true;
+        s_mode = 2;
+        ESP_LOGI(TAG, "NoModem receive-only LTE + raw-IQ SDR ready (xtal=%ld ppb, stored=%d)",
+                 (long)ppb, (int)s_xtal_stored);
+    } else {
+        s_lte_ready = false;
+        s_mode = 1;
+        ESP_LOGE(TAG, "SDR/LTE init failed (rc=%d)", rc);
+    }
+
+    int64_t last_spec = 0;
+    int64_t last_lte  = 0;
+
+    if (s_lte_ready) {
+        run_lte_scan();
+        last_lte = esp_timer_get_time() / 1000LL;
+    }
+
+    for (;;) {
+        int64_t now = esp_timer_get_time() / 1000LL;
+
+        if (s_lte_now || (s_lte_ready && (now - last_lte >= LTE_PERIOD_MS))) {
+            s_lte_now = false;
+            run_lte_scan();
+            last_lte = esp_timer_get_time() / 1000LL;
+        }
+
+        if (s_spec_now || (esp_sdr_ready && (now - last_spec >= SPEC_PERIOD_MS))) {
+            s_spec_now = false;
+            sentinel_spec_t sp;
+            sentinel_vtx_t vtx[2];
+            int nvtx = 0;
+            if (sdr_spec_sweep(&sp, vtx, 2, &nvtx) == 0) {
+                emit_spec(&sp);
+                for (int i = 0; i < nvtx; i++) emit_vtx(&vtx[i]);
+            }
+            last_spec = esp_timer_get_time() / 1000LL;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
+void app_main(void)
+{
+    sdr_os_init();
+
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+
+    s_tx_mtx = xSemaphoreCreateMutex();
+
+    temperature_sensor_config_t tcfg = TEMPERATURE_SENSOR_CONFIG_DEFAULT(10, 80);
+    if (temperature_sensor_install(&tcfg, &s_tsens) == ESP_OK) {
+        temperature_sensor_enable(s_tsens);
+    }
+
+    uart_config_t ucfg = {
+        .baud_rate  = LINK_BAUD,
+        .data_bits  = UART_DATA_8_BITS,
+        .parity     = UART_PARITY_DISABLE,
+        .stop_bits  = UART_STOP_BITS_1,
+        .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    ESP_ERROR_CHECK(uart_driver_install(LINK_UART_NUM, LINK_RX_BUF_SZ, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(LINK_UART_NUM, &ucfg));
+    ESP_ERROR_CHECK(uart_set_pin(LINK_UART_NUM, LINK_TX_GPIO, LINK_RX_GPIO,
+                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+
+    ESP_LOGI(TAG, "S3 SDR Sentinel starting (UART1 TX=%d RX=%d @ %d -> C6)",
+             LINK_TX_GPIO, LINK_RX_GPIO, LINK_BAUD);
+
+    xTaskCreatePinnedToCore(rx_task, "sent_rx", 4096, NULL, 5, NULL, 0);
+    xTaskCreatePinnedToCore(hb_task, "sent_hb", 4096, NULL, 4, NULL, 0);
+    xTaskCreatePinnedToCore(sdr_task, "sent_sdr", 16384, NULL, 4, NULL, 1);
+}

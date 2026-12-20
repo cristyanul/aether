@@ -1,0 +1,604 @@
+document.addEventListener('DOMContentLoaded', () => {
+    // Serialized polling so only ONE HTTP request hits the C6's single-threaded
+    // httpd worker at a time (prevents socket exhaustion / partial loads).
+    (async function pollLoop() {
+        await fetchConfig();
+        let tick = 0;
+        for (;;) {
+            await fetchStatus();
+            await fetchRadar();
+            await fetchWorld();
+            if (tick % 2 === 0) await fetchSentinel();
+            if (tick % 3 === 0) {
+                await fetchEvents();
+                await fetchThreatLog();
+                await fetchJamLog();
+            }
+            tick++;
+            await new Promise(r => setTimeout(r, 2000));
+        }
+    })();
+    document.querySelectorAll('.posture-btn').forEach(btn => {
+        btn.addEventListener('click', () => setPosture(parseInt(btn.dataset.posture, 10)));
+    });
+    document.getElementById('btn-sent-scan')?.addEventListener('click', () => sendSentinelCmd('SCAN_LTE'));
+    document.getElementById('btn-sent-spec')?.addEventListener('click', () => sendSentinelCmd('SCAN_SPEC'));
+    document.getElementById('btn-sent-safe')?.addEventListener('click', () => sendSentinelCmd('SAFE'));
+    document.getElementById('btn-log-csv')?.addEventListener('click', downloadLogCsv);
+    document.getElementById('btn-safe').addEventListener('click', async (e) => {
+        const b = e.target;
+        await fetch('/api/safe', { method: 'POST' });
+        const orig = b.textContent;
+        b.textContent = 'Learning ~3 min…';
+        setTimeout(() => { b.textContent = orig; }, 4000);
+    });
+
+    document.getElementById('config-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const payload = {
+            ble_enabled: document.getElementById('ble_enabled').checked,
+            ieee154_enabled: document.getElementById('ieee154_enabled').checked,
+            wifi_enabled: document.getElementById('wifi_enabled').checked,
+            profiles_enabled: document.getElementById('profiles_enabled').checked,
+            swarm_enabled: document.getElementById('swarm_enabled').checked,
+            thread_enabled: document.getElementById('thread_enabled').checked,
+            awdl_enabled: document.getElementById('awdl_enabled').checked,
+            jam_detect_enabled: document.getElementById('jam_detect_enabled').checked,
+            sentinel_enabled: document.getElementById('sentinel_enabled').checked,
+            airtime_adaptive: document.getElementById('airtime_adaptive').checked,
+            ieee154_respond: document.getElementById('ieee154_respond').checked,
+            ble_adv_ms: parseInt(document.getElementById('ble_adv_ms').value),
+            ble_name_prob: parseInt(document.getElementById('ble_name_prob').value),
+            ble_mfg_prob: parseInt(document.getElementById('ble_mfg_prob').value),
+            ble_refresh_ms: parseInt(document.getElementById('ble_refresh_ms').value),
+            ieee154_chan_mask: parseInt(document.getElementById('ieee154_chan_mask').value),
+            ieee154_beacon_ms: parseInt(document.getElementById('ieee154_beacon_ms').value),
+            wifi_interval_ms: parseInt(document.getElementById('wifi_interval_ms').value),
+            alert_enabled: document.getElementById('alert_enabled').checked,
+            alert_webhook: document.getElementById('alert_webhook').value,
+            softap_ssid: document.getElementById('softap_ssid').value,
+            softap_pass: document.getElementById('softap_pass').value,
+            swarm_key: document.getElementById('swarm_key').value
+        };
+        const btn = document.querySelector('.btn.primary');
+        const origText = btn.innerText;
+        btn.innerText = 'Saving...';
+        
+        try {
+            const res = await fetch('/api/config', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (res.ok) {
+                btn.innerText = 'Saved!';
+                setTimeout(() => btn.innerText = origText, 2000);
+            }
+        } catch (err) {
+            alert('Failed to save config');
+            btn.innerText = origText;
+        }
+    });
+
+    document.getElementById('btn-reboot').addEventListener('click', async () => {
+        if (confirm("Reboot the device? The UI will go offline.")) {
+            await fetch('/api/reboot', {method: 'POST'});
+            document.getElementById('conn-status').className = 'status-badge offline';
+            document.getElementById('conn-status').innerText = 'Rebooting...';
+        }
+    });
+
+    document.getElementById('btn-ota').addEventListener('click', () => {
+        const file = document.getElementById('fw-file').files[0];
+        const status = document.getElementById('ota-status');
+        if (!file) {
+            status.innerText = 'Pick a .bin file first.';
+            return;
+        }
+        if (!confirm('Flash ' + file.name + ' and reboot into it?')) return;
+        const btn = document.getElementById('btn-ota');
+        btn.disabled = true;
+
+        // XMLHttpRequest (not fetch) so we get real upload-progress events.
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/ota');
+        xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable) {
+                const pct = Math.round((e.loaded / e.total) * 100);
+                status.innerText = 'Uploading... ' + pct + '% (' + (e.loaded / 1024).toFixed(0) + ' KB)';
+            }
+        };
+        xhr.onload = () => {
+            status.innerText = xhr.responseText || 'Done.';
+            btn.disabled = false;
+        };
+        xhr.onerror = () => {
+            // On success the device reboots and aborts the request mid-response,
+            // which surfaces here as a network error — that's the expected path.
+            status.innerText = 'Upload finished; device is rebooting into new firmware.';
+            btn.disabled = false;
+        };
+        status.innerText = 'Uploading ' + file.name + ' (' + (file.size / 1024).toFixed(0) + ' KB)...';
+        xhr.send(file);
+    });
+});
+
+async function fetchConfig() {
+    try {
+        const res = await fetch('/api/config');
+        const cfg = await res.json();
+        document.getElementById('ble_enabled').checked = cfg.ble_enabled;
+        document.getElementById('ieee154_enabled').checked = cfg.ieee154_enabled;
+        document.getElementById('wifi_enabled').checked = cfg.wifi_enabled;
+        document.getElementById('profiles_enabled').checked = cfg.profiles_enabled;
+        document.getElementById('swarm_enabled').checked = cfg.swarm_enabled;
+        document.getElementById('thread_enabled').checked = cfg.thread_enabled;
+        document.getElementById('awdl_enabled').checked = cfg.awdl_enabled;
+        document.getElementById('ieee154_respond').checked = cfg.ieee154_respond;
+        document.getElementById('jam_detect_enabled').checked = cfg.jam_detect_enabled;
+        document.getElementById('sentinel_enabled').checked = cfg.sentinel_enabled !== false;
+        document.getElementById('airtime_adaptive').checked = cfg.airtime_adaptive !== false;
+        document.getElementById('alert_enabled').checked = cfg.alert_enabled;
+        document.getElementById('alert_webhook').value = cfg.alert_webhook || '';
+
+        document.getElementById('ble_adv_ms').value = cfg.ble_adv_ms;
+        document.getElementById('ble_name_prob').value = cfg.ble_name_prob;
+        document.getElementById('ble_mfg_prob').value = cfg.ble_mfg_prob;
+        document.getElementById('ble_refresh_ms').value = cfg.ble_refresh_ms;
+        document.getElementById('ieee154_chan_mask').value = cfg.ieee154_chan_mask;
+        document.getElementById('ieee154_beacon_ms').value = cfg.ieee154_beacon_ms;
+        document.getElementById('wifi_interval_ms').value = cfg.wifi_interval_ms;
+        document.getElementById('softap_ssid').value = cfg.softap_ssid;
+        document.getElementById('softap_pass').value = cfg.softap_pass;
+        document.getElementById('swarm_key').value = '';   // never returned by the device (redacted)
+        applyCaps(cfg.caps || {});
+    } catch (e) {
+        console.error(e);
+    }
+}
+
+// Grey out and annotate controls the running chip's radios can't support, using
+// the capability map the device reports in /api/config. "Show, disabled, with
+// reason" — honest about the hardware.
+function applyCaps(caps) {
+    const chip = caps.chip || 'this chip';
+    const gate154 = !!caps.ieee154;
+    ['ieee154_enabled', 'thread_enabled', 'ieee154_respond',
+     'ieee154_chan_mask', 'ieee154_beacon_ms'].forEach(function (id) {
+        gateControl(id, gate154, chip);
+    });
+}
+
+function gateControl(id, supported, chip) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.disabled = !supported;
+    const row = el.closest('.control-group') || el.closest('.input-group') || el.parentElement;
+    if (row) row.classList.toggle('unsupported', !supported);
+    const noteId = id + '-cap-note';
+    let note = document.getElementById(noteId);
+    if (!supported && !note && row) {
+        note = document.createElement('span');
+        note.id = noteId;
+        note.className = 'cap-note';
+        note.textContent = 'not supported on ' + chip;
+        row.appendChild(note);
+    } else if (supported && note) {
+        note.remove();
+    }
+}
+
+async function fetchStatus() {
+    try {
+        const res = await fetch('/api/status');
+        const st = await res.json();
+        document.getElementById('stat-uptime').innerText = st.uptime + 's';
+        document.getElementById('stat-heap').innerText = (st.free_heap / 1024).toFixed(1) + ' KB';
+        document.getElementById('stat-ble').innerText = (st.ble_rate ?? 0) + '/s';
+        document.getElementById('stat-154').innerText = (st.ieee154_rate ?? 0) + '/s';
+        document.getElementById('stat-thread').innerText = (st.thread_rate ?? 0) + '/s';
+        document.getElementById('stat-wifi').innerText = (st.wifi_rate ?? 0) + '/s';
+        document.getElementById('stat-awdl').innerText = (st.awdl_rate ?? 0) + '/s';
+        const airEl = document.getElementById('stat-airtime');
+        if (airEl) airEl.innerText = st.airtime_mode || 'normal';
+        if (typeof st.posture === 'number') highlightPosture(st.posture);
+        const badge = document.getElementById('threat-badge');
+        const n = st.threats || 0;
+        badge.textContent = n;
+        badge.className = n > 0 ? 'badge-alert' : 'badge-zero';
+        const jamEl = document.getElementById('jam-status');
+        if (jamEl) {
+            if (st.jam_active) {
+                // band 1 = Wi-Fi MGMT flood (protocol-specific); band 2 = the ED energy
+                // meter, which sees ANY 2.4 GHz carrier (BT / Wi-Fi / Zigbee) — so it's
+                // labelled generically rather than "802.15.4".
+                const bandName = st.jam_band === 3 ? 'Wi-Fi + 2.4 GHz RF' : st.jam_band === 2 ? '2.4 GHz RF' : 'Wi-Fi';
+                // the 2.4 GHz RF (ED energy) band reports dBm; a Wi-Fi attack reports a frame-flood rate.
+                const intensity = [];
+                if (st.jam_band & 2) intensity.push((st.jam_peak ?? '?') + ' dBm');
+                if (st.jam_band & 1) intensity.push((st.jam_rate ?? 0) + '/s');
+                jamEl.textContent = 'JAMMED · ' + bandName + ' · ' + intensity.join(' · ') + ' · ' + (st.jam_dur ?? 0) + 's';
+                jamEl.className = 'jam-status-alert';
+            } else {
+                jamEl.textContent = 'Clear';
+                jamEl.className = 'jam-status-clear';
+            }
+        }
+        const warn = document.getElementById('swarm-key-warning');
+        if (warn) warn.style.display = st.swarm_default_key ? '' : 'none';
+        document.getElementById('conn-status').className = 'status-badge';
+        document.getElementById('conn-status').innerText = 'Connected';
+    } catch (e) {
+        document.getElementById('conn-status').className = 'status-badge offline';
+        document.getElementById('conn-status').innerText = 'Disconnected';
+    }
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function fmtMac(hex) {
+    return (hex.match(/.{2}/g) || []).join(':').toUpperCase();
+}
+function rssiToRadius(rssi) {                  // -40 (close) -> 15, -90 (far) -> 88
+    const v = Math.max(-90, Math.min(-40, rssi));
+    return 15 + ((-40 - v) / 50) * 73;
+}
+function idToAngle(hex) {                       // stable, decorative (no real bearing)
+    let h = 0;
+    for (let i = 0; i < hex.length; i++) h = (h * 31 + hex.charCodeAt(i)) & 0xffff;
+    return (h % 360) * Math.PI / 180;
+}
+// Build the static radar chrome (rings, sweep, center) exactly once, so the
+// sweep animates continuously and isn't restarted on every poll.
+function ensureRadarChrome(svg) {
+    if (svg.querySelector('.radar-ring')) return;
+    [88, 63, 38].forEach(r => {
+        const c = document.createElementNS(SVG_NS, 'circle');
+        c.setAttribute('cx', 100); c.setAttribute('cy', 100); c.setAttribute('r', r);
+        c.setAttribute('class', 'radar-ring');
+        svg.appendChild(c);
+    });
+    const sweep = document.createElementNS(SVG_NS, 'line');
+    sweep.setAttribute('x1', 100); sweep.setAttribute('y1', 100);
+    sweep.setAttribute('x2', 100); sweep.setAttribute('y2', 12);
+    sweep.setAttribute('class', 'radar-sweep');
+    svg.appendChild(sweep);
+    const you = document.createElementNS(SVG_NS, 'circle');
+    you.setAttribute('cx', 100); you.setAttribute('cy', 100); you.setAttribute('r', 3);
+    you.setAttribute('class', 'radar-you');
+    svg.appendChild(you);
+}
+function drawRadar(devices) {
+    const svg = document.getElementById('radar');
+    ensureRadarChrome(svg);
+    // Update blips in place (keyed by id) so they glide via CSS transition and
+    // the persistent sweep/chrome keeps animating.
+    const seen = {};
+    devices.forEach(d => {
+        seen[d.id] = true;
+        const rad = rssiToRadius(d.rssi), ang = idToAngle(d.id);
+        const cx = (100 + rad * Math.cos(ang)).toFixed(1);
+        const cy = (100 + rad * Math.sin(ang)).toFixed(1);
+        let b = svg.querySelector('.blip[data-id="' + d.id + '"]');
+        if (!b) {
+            b = document.createElementNS(SVG_NS, 'circle');
+            b.setAttribute('data-id', d.id);
+            b.setAttribute('r', 5);
+            b.appendChild(document.createElementNS(SVG_NS, 'title'));
+            b.addEventListener('click', () => showBlip(b._dev));
+            svg.appendChild(b);
+        }
+        b._dev = d;
+        b.setAttribute('cx', cx);
+        b.setAttribute('cy', cy);
+        b.setAttribute('class', 'blip ' +
+            (d.cat === 'threat' ? 'blip-threat' : d.cat === 'peer' ? 'blip-peer' : 'blip-trusted'));
+        b.firstChild.textContent = fmtMac(d.id) + ' · ' + d.rssi + ' dBm';
+    });
+    // Drop blips for devices that are no longer present.
+    svg.querySelectorAll('.blip').forEach(b => { if (!seen[b.getAttribute('data-id')]) b.remove(); });
+}
+function showBlip(d) {
+    const el = document.getElementById('blip-detail');
+    const isPeer = d.cat === 'peer';
+    const isThreat = d.cat === 'threat' || isPeer;
+    el.style.display = 'block';
+    // Coarse RSSI range estimate (no bearing — distance = signal strength only).
+    const dist = (d.dist_dm != null) ? ' · ~' + (d.dist_dm / 10).toFixed(1) + ' m' : '';
+    el.innerHTML = '<div class="bd-mac">' + fmtMac(d.id) + '</div>' +
+        '<div class="bd-meta">' + d.rssi + ' dBm' + dist + ' · ' + d.kind + ' · ' + d.radio.toUpperCase() +
+        (isPeer ? ' · reported by another node' :
+         d.cat === 'threat' ? ' · ' + d.minutes + ' min · ' + d.scenes + ' scenes' : '') + '</div>';
+    const btn = document.createElement('button');
+    btn.className = 'btn' + (isThreat ? ' danger' : '');
+    btn.textContent = isThreat ? 'Trust (ignore)' : 'Untrust';
+    btn.onclick = () => setAllow(d.id, isThreat);   // threat/peer -> trust; trusted -> untrust
+    el.appendChild(btn);
+}
+async function setAllow(id, on) {
+    await fetch('/api/allow', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: id, on: on }) });
+    document.getElementById('blip-detail').style.display = 'none';
+    fetchRadar();
+}
+async function fetchRadar() {
+    try {
+        const res = await fetch('/api/radar');
+        const data = await res.json();
+        const devices = data.devices || [];
+        drawRadar(devices);
+        const rssiByMac = {};
+        devices.forEach(d => { if (d.cat === 'trusted') rssiByMac[d.id] = d.rssi; });
+        const trusted = data.trusted || [];
+        const ul = document.getElementById('trusted-list');
+        ul.innerHTML = '';
+        trusted.forEach(id => {
+            const li = document.createElement('li');
+            const present = rssiByMac[id] !== undefined;
+            const span = document.createElement('span');
+            span.innerHTML = '<code>' + fmtMac(id) + '</code> <span class="meta">' +
+                (present ? rssiByMac[id] + ' dBm' : 'out of range') + '</span>';
+            const rm = document.createElement('button');
+            rm.className = 'rm'; rm.textContent = '✕';
+            rm.onclick = () => setAllow(id, false);
+            li.appendChild(span); li.appendChild(rm);
+            ul.appendChild(li);
+        });
+        document.getElementById('trusted-count').textContent = trusted.length;
+        renderKindAlerts(data.kinds || []);
+    } catch (e) { /* offline */ }
+}
+
+// Persistent threat journal (relative timestamps: boot counter + minutes-since-boot,
+// since the device has no RTC).
+let lastLog = [];
+async function fetchThreatLog() {
+    try {
+        const res = await fetch('/api/threatlog');
+        const data = await res.json();
+        lastLog = data.log || [];
+        document.getElementById('log-count').textContent = lastLog.length;
+        const tbl = document.getElementById('log-table');
+        if (!tbl) return;
+        let html = '<tr><th>when</th><th>kind</th><th>MAC</th><th>dBm</th><th>min</th><th>sc</th></tr>';
+        lastLog.forEach(e => {
+            html += '<tr><td>b' + e.boot + '+' + e.uptime_min + 'm</td><td>' + e.kind +
+                '</td><td><code>' + fmtMac(e.id) + '</code></td><td>' + e.rssi +
+                '</td><td>' + e.minutes + '</td><td>' + e.scenes + '</td></tr>';
+        });
+        tbl.innerHTML = html;
+    } catch (e) { /* offline */ }
+}
+// Jam episode journal (relative timestamps: boot counter + minutes-since-boot,
+// since the device has no RTC).
+async function fetchJamLog() {
+    try {
+        const res = await fetch('/api/jamlog');
+        const data = await res.json();
+        const log = data.log || [];
+        document.getElementById('jam-log-count').textContent = log.length;
+        const tbl = document.getElementById('jam-log-table');
+        if (!tbl) return;
+        let html = '<tr><th>when</th><th>band</th><th>intensity</th><th>dur</th></tr>';
+        if (log.length === 0) {
+            html += '<tr><td colspan="4" style="color:#a1a1aa;">No jamming episodes recorded.</td></tr>';
+        }
+        log.forEach(e => {
+            const band = e.band === 3 ? 'Wi-Fi + 2.4 GHz RF' : e.band === 2 ? '2.4 GHz RF' : 'Wi-Fi';
+            const intensity = [];
+            if (e.band & 2) intensity.push(e.peak + ' dBm');
+            if (e.band & 1) intensity.push((e.rate ?? 0) + '/s');
+            html += '<tr><td>b' + e.boot + '+' + e.uptime_min + 'm</td><td>' + band +
+                '</td><td>' + intensity.join(' · ') + '</td><td>' + e.dur + 's</td></tr>';
+        });
+        tbl.innerHTML = html;
+    } catch (e) { /* offline */ }
+}
+
+// Unified forensic timeline: jam episodes, confirmed followers, kind-level tracker
+// alerts and boots, newest-first. Relative timestamps (boot counter + minutes).
+async function fetchEvents() {
+    try {
+        const res = await fetch('/api/events');
+        const data = await res.json();
+        const log = data.log || [];
+        document.getElementById('event-log-count').textContent = log.length;
+        const tbl = document.getElementById('event-log-table');
+        if (!tbl) return;
+        let html = '<tr><th>when</th><th>event</th><th>detail</th></tr>';
+        if (log.length === 0) {
+            html += '<tr><td colspan="3" style="color:#a1a1aa;">No events recorded.</td></tr>';
+        }
+        log.forEach(e => {
+            let label = e.kind, detail = '';
+            if (e.kind === 'jam') {
+                label = 'RF jam';
+                const band = (e.band & 4) ? 'SDR Wideband' : e.band === 3 ? 'Wi-Fi + 2.4 GHz RF' : e.band === 2 ? '2.4 GHz RF' : 'Wi-Fi';
+                const intensity = [];
+                if (e.band & 6) intensity.push(e.peak + ' dBm');
+                if (e.band & 1) intensity.push((e.rate ?? 0) + '/s');
+                detail = band + (intensity.length ? ' · ' + intensity.join(' · ') : '') + ' · ' + e.dur + 's';
+            } else if (e.kind === 'follower') {
+                label = 'Follower';
+                detail = (e.radio === 1 ? 'Wi-Fi' : 'BLE') + ' · ' + e.tracker +
+                    ' · ' + e.rssi + ' dBm · ' + e.minutes + ' min';
+            } else if (e.kind === 'kind_alert') {
+                label = 'Tracker alert';
+                detail = e.tracker + ' · ' + e.present + ' present, ' + e.baseline + ' expected';
+            } else if (e.kind === 'cell_anomaly') {
+                label = 'LTE anomaly';
+                detail = 'B' + e.band + ' PCI ' + e.pci + ' · ' + ((e.sig_x10 || 0) / 10).toFixed(1) + ' dB · f=0x' + (e.flags || 0).toString(16);
+            } else if (e.kind === 'drone') {
+                label = 'Drone / VTX';
+                detail = (e.src || 'RF') + ' · ' + (e.freq || 0) + ' MHz · ' + e.rssi + ' dBm';
+            } else if (e.kind === 'rogue_ap') {
+                label = 'Evil Twin';
+                detail = "'" + (e.ssid || '') + "' · ch " + e.ch + ' · ' + e.rssi + ' dBm';
+            } else if (e.kind === 'boot') {
+                label = 'Boot';
+                detail = 'device started';
+            }
+            html += '<tr><td>b' + e.boot + '+' + e.uptime_min + 'm</td><td>' + label +
+                '</td><td>' + detail + '</td></tr>';
+        });
+        tbl.innerHTML = html;
+    } catch (e) { /* offline */ }
+}
+
+function downloadLogCsv() {
+    const rows = [['boot', 'uptime_min', 'kind', 'mac', 'rssi', 'minutes', 'scenes']];
+    lastLog.forEach(e => rows.push([e.boot, e.uptime_min, e.kind, fmtMac(e.id), e.rssi, e.minutes, e.scenes]));
+    const csv = rows.map(r => r.join(',')).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'aether-threats.csv';
+    a.click();
+    URL.revokeObjectURL(a.href);
+}
+
+// Kind-level tracker alerts: a commercial tracker (AirTag/SmartTag/Tile) rotates
+// its MAC, so it's detected at the kind level — "N present vs your baseline".
+function renderKindAlerts(kinds) {
+    const box = document.getElementById('kind-alerts');
+    if (!box) return;
+    if (!kinds.length) { box.style.display = 'none'; box.innerHTML = ''; return; }
+    box.style.display = '';
+    box.innerHTML = kinds.map(k => {
+        const extra = Math.max(0, (k.present || 0) - (k.baseline || 0));
+        return '⚠ <strong>' + k.kind + '</strong> tracker following you — ' +
+            k.present + ' present, ' + k.baseline + ' expected' +
+            ' (' + extra + ' unexplained, survived ' + k.scenes + ' moves)';
+    }).join('<br>');
+}
+
+async function sendSentinelCmd(cmd) {
+    const st = document.getElementById('sent-cmd-status');
+    if (st) st.textContent = 'Sending ' + cmd + '…';
+    try {
+        const res = await fetch('/api/sentinel/cmd', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cmd })
+        });
+        if (st) st.textContent = res.ok ? ('Sent ' + cmd + ' to S3') : ('Error ' + res.status);
+    } catch (e) {
+        if (st) st.textContent = 'Offline — could not send ' + cmd;
+    }
+}
+
+function drawSparkline(spec) {
+    const bars = document.getElementById('spec-bars');
+    const lbl = document.getElementById('sent-spec-label');
+    if (!lbl) return;
+    if (!spec || !spec.bins || !spec.bins.length) {
+        lbl.textContent = 'Wideband RF Spectrum (waiting for S3…)';
+        if (bars) bars.innerHTML = '';
+        return;
+    }
+    lbl.textContent = spec.center_mhz + ' MHz (' + spec.bw_mhz + ' MHz) · peak ' + spec.peak_dbm + ' dBm · floor ' + spec.floor_dbm + ' dBm';
+    if (!bars) return;
+    const bins = spec.bins;
+    const step = (spec.bw_mhz || 80) / bins.length;
+    const f0 = (spec.center_mhz || 2440) - (spec.bw_mhz || 80) / 2;
+    bars.innerHTML = bins.map((dbm, i) => {
+        const norm = Math.max(0, Math.min(1, (dbm + 100) / 80));
+        const pct = Math.max(4, Math.round(norm * 100));
+        const color = dbm >= -60 ? '#ef4444' : dbm >= -76 ? '#f59e0b' : '#22c55e';
+        const f = Math.round(f0 + i * step);
+        return '<div class="spec-bar" title="' + f + ' MHz: ' + dbm + ' dBm" style="height:' + pct + '%;background:' + color + ';"></div>';
+    }).join('');
+}
+
+async function fetchSentinel() {
+    try {
+        const res = await fetch('/api/sentinel');
+        const d = await res.json();
+        const badge = document.getElementById('sentinel-badge');
+        if (badge) {
+            badge.textContent = d.connected ? (d.lte_anomaly ? 'ANOMALY' : 'online') : 'offline';
+            badge.className = d.lte_anomaly ? 'badge-alert' : 'badge-zero';
+        }
+        const xtal = document.getElementById('sent-xtal');
+        if (xtal) xtal.textContent = d.connected ? (d.xtal_ppb + ' ppb') : '—';
+        const lte = document.getElementById('sent-lte');
+        if (lte) lte.textContent = d.lte_ready ? 'yes' : 'no';
+        const fr = document.getElementById('sent-frames');
+        if (fr) fr.textContent = (d.rx_frames || 0) + ' / ' + (d.crc_errors || 0);
+        drawSparkline(d.spec);
+        const cells = d.cells || [];
+        const cc = document.getElementById('sent-cell-count');
+        if (cc) cc.textContent = cells.length;
+        const tbl = document.getElementById('sent-cell-table');
+        if (tbl) {
+            let html = '<tr><th>band</th><th>MHz</th><th>PCI</th><th>PLMN</th><th>TAC</th><th>sig</th><th>SNR</th><th>state</th></tr>';
+            if (!cells.length) {
+                html += '<tr><td colspan="8" style="color:#a1a1aa;">No LTE cells reported yet.</td></tr>';
+            }
+            cells.forEach(c => {
+                const st = c.anom ? '<span style="color:#f87171;">ANOM 0x' + c.anom.toString(16) + '</span>' : 'ok';
+                const mhz = (c.mhz != null) ? c.mhz.toFixed(1) : '—';
+                const snr = (c.snr != null) ? c.snr.toFixed(1) : '—';
+                html += '<tr><td>B' + c.band + '</td><td>' + mhz + '</td><td>' + c.pci + '</td><td>' + (c.plmn || '—') + '</td><td>' + c.tac + '</td><td>' + c.sig.toFixed(1) + '</td><td>' + snr + '</td><td>' + st + '</td></tr>';
+            });
+            tbl.innerHTML = html;
+        }
+    } catch (e) { /* offline */ }
+}
+
+function highlightPosture(p) {
+    document.querySelectorAll('.posture-btn').forEach(btn => {
+        btn.classList.toggle('active', parseInt(btn.dataset.posture, 10) === p);
+    });
+}
+
+async function setPosture(p) {
+    highlightPosture(p);
+    try {
+        await fetch('/api/posture', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ posture: p })
+        });
+    } catch (e) { /* offline */ }
+}
+
+async function fetchWorld() {
+    try {
+        const res = await fetch('/api/world');
+        const d = await res.json();
+        const s = d.summary || {};
+        const drones = d.drones || [];
+        document.getElementById('wc-drones').textContent = Math.max(s.drones || 0, drones.length);
+        document.getElementById('wc-cameras').textContent = s.cameras || 0;
+        document.getElementById('wc-smarthome').textContent = s.smarthome || 0;
+        document.getElementById('wc-trackers').textContent = s.trackers || 0;
+        document.getElementById('wc-personal').textContent = s.personal || 0;
+        document.getElementById('wc-aps').textContent = s.aps || 0;
+
+        const eb = document.getElementById('evil-twin-banner');
+        if (eb) {
+            if (s.evil_twins > 0) {
+                eb.style.display = '';
+                eb.textContent = '⚠ Evil-Twin AP detected: ' + s.evil_twins + ' open spoof(s) (latest: "' + (s.last_evil_ssid || '') + '")';
+            } else {
+                eb.style.display = 'none';
+            }
+        }
+
+        const dc = document.getElementById('drone-count');
+        if (dc) dc.textContent = drones.length;
+        const tbl = document.getElementById('drone-table');
+        if (tbl) {
+            let html = '<tr><th>src</th><th>id / label</th><th>freq</th><th>rssi</th><th>loc</th></tr>';
+            if (!drones.length) {
+                html += '<tr><td colspan="5" style="color:#a1a1aa;">Airspace clear.</td></tr>';
+            }
+            drones.forEach(dr => {
+                const loc = dr.has_loc ? (dr.lat.toFixed(4) + ',' + dr.lon.toFixed(4) + ' ' + dr.alt + 'm') : '—';
+                html += '<tr><td>' + dr.src + '</td><td>' + dr.label + '</td><td>' + dr.freq + '</td><td>' + dr.rssi + '</td><td>' + loc + '</td></tr>';
+            });
+            tbl.innerHTML = html;
+        }
+    } catch (e) { /* offline */ }
+}

@@ -1,0 +1,12 @@
+build/
+sdkconfig
+sdkconfig.old
+*.bin
+*.elf
+*.map
+managed_components/
+dependencies.lock
+.cache/
+.superpowers/
+docs/superpowers/
+sentinel_s3/vendor/

@@ -1,0 +1,12 @@
+# sentinel_s3: settings on top of vendor/NoModem/components/lte_netif/sdkconfig.lte
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+# Safe DIO mode for XIAO ESP32S3 and WROOM boards
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+# CONFIG_ESPTOOLPY_FLASHMODE_QIO is not set
+# Receive-only decoders for any cell (run-time REG tables, 4-port MIB)
+CONFIG_LTE_PHY_ANY_CELL=y
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y

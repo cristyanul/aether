@@ -1,0 +1,74 @@
+menu "Aether board"
+
+choice AETHER_STATUS_LED_KIND
+    prompt "Status LED type"
+    default AETHER_STATUS_LED_WS2812 if IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32C5
+    default AETHER_STATUS_LED_NONE
+    help
+        How the onboard status LED is driven: an addressable WS2812 (RGB), a
+        plain on/off GPIO LED, or none. The classic ESP32 DevKit has no onboard
+        addressable LED, so it defaults to None; set a GPIO here to use one.
+
+config AETHER_STATUS_LED_WS2812
+    bool "WS2812 (addressable RGB)"
+config AETHER_STATUS_LED_PLAIN
+    bool "Plain GPIO (on/off)"
+config AETHER_STATUS_LED_NONE
+    bool "None"
+endchoice
+
+config AETHER_STATUS_LED_GPIO
+    int "Status LED GPIO"
+    depends on !AETHER_STATUS_LED_NONE
+    default 48 if IDF_TARGET_ESP32S3
+    default 27 if IDF_TARGET_ESP32C5
+    default 8
+    help
+        GPIO the status LED is wired to. Defaults target the common reference
+        DevKits (C6/C3 SuperMini = 8, S3 DevKitC = 48, C5 DevKit = 27 — confirm
+        against your board).
+
+config AETHER_BOOT_BUTTON_GPIO
+    int "BOOT button GPIO"
+    default 9 if IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C3
+    default 0
+    help
+        GPIO of the BOOT button that toggles maintenance mode (C6/C3 SuperMini =
+        9; most DevKits = 0).
+
+endmenu
+
+menu "Aether S3 Sentinel UART"
+
+config AETHER_SENTINEL_UART_PORT
+    int "Sentinel UART port number"
+    default 1
+    range 1 2
+    help
+        Hardware UART port used to communicate with a paired ESP32-S3 SDR Sentinel.
+
+config AETHER_SENTINEL_UART_TX_GPIO
+    int "Sentinel UART TX GPIO"
+    default 16 if IDF_TARGET_ESP32C6
+    default 4 if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C5
+    default 17
+    help
+        TX pin connected to the paired S3 Sentinel RX pin.
+
+config AETHER_SENTINEL_UART_RX_GPIO
+    int "Sentinel UART RX GPIO"
+    default 17 if IDF_TARGET_ESP32C6
+    default 5 if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C5
+    default 18 if IDF_TARGET_ESP32S3
+    default 16
+    help
+        RX pin connected to the paired S3 Sentinel TX pin.
+
+config AETHER_SENTINEL_UART_BAUD
+    int "Sentinel UART baud rate"
+    default 115200
+    range 9600 2000000
+    help
+        Baud rate for the C6 <-> S3 Sentinel ASCII CRC-16 link.
+
+endmenu

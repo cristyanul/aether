@@ -1,0 +1,112 @@
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "sentinel_proto.h"
+
+static void make_framed(char *dst, size_t n, const char *payload)
+{
+    uint16_t crc = sentinel_crc16((const uint8_t *)payload, strlen(payload));
+    snprintf(dst, n, "$%s*%04X\r\n", payload, (unsigned)crc);
+}
+
+int main(void)
+{
+    char frame[256];
+    sentinel_msg_t m;
+
+    // 1. CRC-16/CCITT-FALSE known test vector ("123456789" -> 0x29B1)
+    assert(sentinel_crc16((const uint8_t *)"123456789", 9) == 0x29B1u);
+
+    // 2. Heartbeat with valid CRC
+    make_framed(frame, sizeof(frame), "HB,123,2,-9617,41,1");
+    assert(sentinel_parse_line(frame, &m));
+    assert(m.kind == SENT_MSG_HB);
+    assert(m.d.hb.uptime_s == 123);
+    assert(m.d.hb.mode == 2);
+    assert(m.d.hb.xtal_ppb == -9617);
+    assert(m.d.hb.temp_c == 41);
+    assert(m.d.hb.lte_ready == true);
+
+    // 3. Reject bad CRC
+    assert(!sentinel_parse_line("$HB,123,2,-9617,41,1*0000\n", &m));
+
+    // 4. Reject truncated CRC
+    assert(!sentinel_parse_line("$HB,123,2,-9617,41,1*29\n", &m));
+
+    // 5. Debug line without CRC or '$'
+    assert(sentinel_parse_line("HB,45,0,0,30,0\n", &m));
+    assert(m.kind == SENT_MSG_HB && m.d.hb.uptime_s == 45 && !m.d.hb.lte_ready);
+
+    // 6. CELL message
+    make_framed(frame, sizeof(frame), "CELL,21400,1,37,22601,4321,26113,-478,96,10");
+    assert(sentinel_parse_line(frame, &m));
+    assert(m.kind == SENT_MSG_CELL);
+    assert(m.d.cell.mhz_x10 == 21400);
+    assert(m.d.cell.band == 1);
+    assert(m.d.cell.pci == 37);
+    assert(m.d.cell.plmn == 22601);
+    assert(m.d.cell.tac == 4321);
+    assert(m.d.cell.cell_id == 26113);
+    assert(m.d.cell.sig_db_x10 == -478);
+    assert(m.d.cell.snr_db_x10 == 96);
+    assert(m.d.cell.width_mhz == 10);
+
+    // Out-of-range PCI rejected (> 503)
+    assert(!sentinel_parse_line("CELL,21400,1,504,22601,4321,26113,-478,96,10", &m));
+
+    // 7. SPEC message with bins
+    make_framed(frame, sizeof(frame), "SPEC,2437,20,-42,-95,-95:-90:-70:-42:-68:-92");
+    assert(sentinel_parse_line(frame, &m));
+    assert(m.kind == SENT_MSG_SPEC);
+    assert(m.d.spec.center_mhz == 2437);
+    assert(m.d.spec.bw_mhz == 20);
+    assert(m.d.spec.peak_dbm == -42);
+    assert(m.d.spec.floor_dbm == -95);
+    assert(m.d.spec.nbins == 6);
+    assert(m.d.spec.bins[3] == -42);
+    assert(m.d.spec.bins[5] == -92);
+
+    // 8. CFO message
+    make_framed(frame, sizeof(frame), "CFO,1,aa:bb:cc:dd:ee:ff,-1250,-55,6");
+    assert(sentinel_parse_line(frame, &m));
+    assert(m.kind == SENT_MSG_CFO);
+    assert(m.d.cfo.radio == 1);
+    assert(m.d.cfo.mac[0] == 0xAA && m.d.cfo.mac[5] == 0xFF);
+    assert(m.d.cfo.cfo_hz == -1250);
+    assert(m.d.cfo.rssi == -55);
+    assert(m.d.cfo.channel == 6);
+
+    // Bad MAC rejected
+    assert(!sentinel_parse_line("CFO,1,aa:bb:cc:dd:ee:gg,0,-55,6", &m));
+
+    // 8b. VTX message
+    make_framed(frame, sizeof(frame), "VTX,5800,20,-48,1");
+    assert(sentinel_parse_line(frame, &m));
+    assert(m.kind == SENT_MSG_VTX);
+    assert(m.d.vtx.mhz == 5800 && m.d.vtx.bw_mhz == 20 && m.d.vtx.peak_dbm == -48 && m.d.vtx.kind == 1);
+
+    // 9. Unknown message type & empty line
+    assert(!sentinel_parse_line("", &m));
+    assert(!sentinel_parse_line("FOO,1,2", &m));
+
+    // 10. Command formatting + CRC verification
+    char cmd[128];
+    int len = sentinel_format_cmd(cmd, sizeof(cmd), "SCAN_LTE", NULL);
+    assert(len > 0 && strcmp(cmd, "$CMD,SCAN_LTE*") != 0);
+    assert(cmd[0] == '$' && cmd[len - 1] == '\n');
+    char *star = strrchr(cmd, '*');
+    assert(star != NULL);
+    uint16_t exp = sentinel_crc16((const uint8_t *)(cmd + 1), (size_t)(star - (cmd + 1)));
+    unsigned got = 0;
+    assert(sscanf(star + 1, "%4X", &got) == 1 && got == exp);
+
+    // Sanitize newline / '*' in arg
+    len = sentinel_format_cmd(cmd, sizeof(cmd), "ALERT", "jam\r\n*evil");
+    assert(len > 0);
+    assert(strchr(cmd, '\r') == NULL);
+    // Exactly one '*' before CRC
+    assert(strchr(cmd, '*') == strrchr(cmd, '*'));
+
+    printf("OK\n");
+    return 0;
+}

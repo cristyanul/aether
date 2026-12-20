@@ -1,0 +1,134 @@
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "drone_detect.h"
+
+static void put_le_i32(uint8_t *p, int32_t v)
+{
+    uint32_t u = (uint32_t)v;
+    p[0] = (uint8_t)(u & 0xFF);
+    p[1] = (uint8_t)((u >> 8) & 0xFF);
+    p[2] = (uint8_t)((u >> 16) & 0xFF);
+    p[3] = (uint8_t)((u >> 24) & 0xFF);
+}
+
+static void put_le_u16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+}
+
+int main(void)
+{
+    drone_state_t s;
+    drone_init(&s);
+    uint8_t mac[6] = { 0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x03 };
+
+    // 1. BLE ASTM F3411 Basic ID
+    uint8_t ble_basic[31] = {0};
+    ble_basic[0] = 30; // len
+    ble_basic[1] = 0x16;
+    ble_basic[2] = 0xFA; ble_basic[3] = 0xFF;
+    ble_basic[4] = 0x0D; // app code
+    ble_basic[5] = 1;    // msg counter
+    ble_basic[6] = 0x00; // Basic ID (type 0)
+    memcpy(&ble_basic[8], "UAS-12345", 9);
+    assert(drone_ingest_ble(&s, mac, -58, ble_basic, sizeof(ble_basic), 1000));
+    // Repeat is NOT a rising edge
+    assert(!drone_ingest_ble(&s, mac, -55, ble_basic, sizeof(ble_basic), 2000));
+
+    // 2. BLE ASTM F3411 Location/Vector on same MAC
+    uint8_t ble_loc[31] = {0};
+    ble_loc[0] = 30;
+    ble_loc[1] = 0x16;
+    ble_loc[2] = 0xFA; ble_loc[3] = 0xFF;
+    ble_loc[4] = 0x0D;
+    ble_loc[5] = 2;
+    ble_loc[6] = 0x10; // Location (type 1)
+    put_le_i32(&ble_loc[11], 457537200); // 45.75372 deg (Timisoara)
+    put_le_i32(&ble_loc[15], 212257100); // 21.22571 deg
+    put_le_u16(&ble_loc[21], 2240);      // (2240/2)-1000 = 120 m
+    assert(!drone_ingest_ble(&s, mac, -52, ble_loc, sizeof(ble_loc), 3000));
+
+    drone_rec_t out[8];
+    int n = drone_get_active(&s, out, 8, 4000);
+    assert(n == 1);
+    assert(strcmp(out[0].label, "UAS-12345") == 0);
+    assert(out[0].has_loc);
+    assert(out[0].lat_e7 == 457537200);
+    assert(out[0].lon_e7 == 212257100);
+    assert(out[0].alt_m == 120);
+
+    // 3. Wi-Fi Beacon DJI OUI/SSID detection
+    uint8_t dji_mac[6] = { 0x60, 0x60, 0x1F, 0x11, 0x22, 0x33 };
+    uint8_t ies[] = { 0x00, 9, 'D','J','I','-','M','A','V','I','C' };
+    assert(drone_ingest_wifi(&s, dji_mac, -65, 6, ies, sizeof(ies), 5000));
+
+    // 4. Wi-Fi Beacon RemoteID vendor IE (FA:0B:BC)
+    uint8_t rid_mac[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+    uint8_t rid_ie[32] = {0};
+    rid_ie[0] = 0xDD; rid_ie[1] = 30;
+    rid_ie[2] = 0xFA; rid_ie[3] = 0x0B; rid_ie[4] = 0xBC; rid_ie[5] = 0x0D;
+    rid_ie[6] = 1;
+    rid_ie[7] = 0x00;
+    memcpy(&rid_ie[9], "RID-WIFI-9", 10);
+    assert(drone_ingest_wifi(&s, rid_mac, -60, 11, rid_ie, sizeof(rid_ie), 6000));
+
+    // 5. SDR SPEC flat-top 5.8 GHz VTX carrier detection
+    sentinel_spec_t sp = {
+        .center_mhz = 5800, .bw_mhz = 20, .peak_dbm = -50, .floor_dbm = -95,
+        .nbins = 8,
+        .bins = { -90, -55, -52, -50, -51, -54, -56, -92 }
+    };
+    assert(drone_ingest_spec(&s, &sp, 7000));
+    assert(drone_get_active(&s, out, 8, 8000) == 4);
+
+    // 6. Direct VTX ingest
+    assert(drone_ingest_vtx(&s, 5740, 16, -48, 2, 9000));
+    assert(drone_any_active(&s, 10000));
+
+    // 7. OpenDroneID Message Pack (0xF) containing Basic ID (0x0) + Location (0x1)
+    uint8_t pack_adv[3 + 3 + 1 + 3 + 50] = {0};
+    // Build a Wi-Fi NAN Action frame carrying Message Pack
+    uint8_t nan_body[6 + 3 + 2 + 3 + 50] = {0};
+    nan_body[0] = 0x04; nan_body[1] = 0x09; // Public Action
+    nan_body[2] = 0x50; nan_body[3] = 0x6F; nan_body[4] = 0x9A; nan_body[5] = 0x13; // NAN SDF
+    nan_body[6] = 0x03; // Service Descriptor attr
+    uint16_t alen = (uint16_t)(2 + 3 + 50);
+    put_le_u16(&nan_body[7], alen);
+    nan_body[9]  = 0x0D; // OpenDroneID app code
+    nan_body[10] = 0x01; // msg counter
+    nan_body[11] = 0xF0; // Message Pack (type 0xF)
+    nan_body[12] = 25;   // single msg size
+    nan_body[13] = 2;    // msg count
+    // Msg 0: Basic ID
+    nan_body[14] = 0x00;
+    memcpy(&nan_body[16], "NAN-DRONE-7", 11);
+    // Msg 1: Location
+    nan_body[39] = 0x10;
+    put_le_i32(&nan_body[44], 457500000);
+    put_le_i32(&nan_body[48], 212300000);
+    put_le_u16(&nan_body[54], 2160); // 80 m
+    (void)pack_adv;
+    uint8_t nan_mac[6] = { 0x99, 0x88, 0x77, 0x66, 0x55, 0x44 };
+    assert(drone_ingest_wifi_nan(&s, nan_mac, -70, 6, nan_body, sizeof(nan_body), 10500));
+    int n_nan = drone_get_active(&s, out, 8, 10600);
+    bool found_nan = false;
+    for (int i = 0; i < n_nan; i++) {
+        if (out[i].src == DRONE_SRC_WIFI_NAN) {
+            assert(strcmp(out[i].label, "NAN-DRONE-7") == 0);
+            assert(out[i].has_loc);
+            assert(out[i].lat_e7 == 457500000);
+            assert(out[i].lon_e7 == 212300000);
+            assert(out[i].alt_m == 80);
+            found_nan = true;
+        }
+    }
+    assert(found_nan);
+
+    // 8. Staleness expiry (> 120s)
+    assert(!drone_any_active(&s, 10500 + 130000));
+
+    printf("OK\n");
+    return 0;
+}
