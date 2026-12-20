@@ -226,17 +226,16 @@ static void task_154(void *arg)
             }
             esp_ieee802154_set_promiscuous(true);
 #if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
-            // Raise TX/RX priority so our occasional beacons win the rare coex
-            // arbitration against BLE / Wi-Fi. BLE advertising is <10% airtime
-            // and keeps its own scheduled slots, so its rate is unaffected.
+            // Keep 802.15.4 polite (LOW priority) so Wi-Fi promiscuous beacon RX
+            // and BLE passive scanning win airtime on the single 2.4 GHz radio.
             esp_ieee802154_coex_config_t coex = {
                 .idle    = IEEE802154_IDLE,
-                .txrx    = IEEE802154_HIGH,
-                .txrx_at = IEEE802154_HIGH,
+                .txrx    = IEEE802154_LOW,
+                .txrx_at = IEEE802154_LOW,
             };
             esp_ieee802154_set_coex_config(coex);
 #endif
-            esp_ieee802154_set_rx_when_idle(true);
+            esp_ieee802154_set_rx_when_idle(false);
             ESP_LOGW(TAG, "802.15.4 sensor/decoy radio starting (promisc RX + ED, respond=%d)", cfg->ieee154_respond);
             t0 = esp_log_timestamp();
             radio_up = true;
@@ -252,8 +251,9 @@ static void task_154(void *arg)
                                                       sentinel_lte_anomaly(),
                                                       world_sensor_drone_active());
         if (!ab.allow_tx || ab.pause_nonessential_tx) {
-            // Silent Sensor / jam pause: skip ALL 802.15.4 decoy TX; hop ch 11..26
-            // with promiscuous RX to discover real Zigbee/Thread/Matter PANs + ED.
+            // Silent Sensor / jam pause: skip ALL 802.15.4 decoy TX; take a polite
+            // 40 ms promiscuous RX slice per channel, then sleep 460 ms so Wi-Fi
+            // and BLE get >90% of the shared 2.4 GHz radio.
             s_rate = 0;
             s_thread_rate = 0;
             static uint8_t s_rx_ch = 11;
@@ -262,7 +262,7 @@ static void task_154(void *arg)
             s_rx_ch = (s_rx_ch >= 26) ? 11 : (uint8_t)(s_rx_ch + 1);
             esp_ieee802154_set_channel(last_ch);
             esp_ieee802154_receive();
-            vTaskDelay(pdMS_TO_TICKS(120));
+            vTaskDelay(pdMS_TO_TICKS(40));
             drain_rx_pans();
             if (cfg->jam_detect_enabled) {
                 uint32_t nowt = esp_log_timestamp();
@@ -274,6 +274,8 @@ static void task_154(void *arg)
                     }
                 }
             }
+            esp_ieee802154_sleep();
+            vTaskDelay(pdMS_TO_TICKS(460));
             continue;
         }
 

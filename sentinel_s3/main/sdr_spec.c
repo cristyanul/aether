@@ -83,8 +83,9 @@ static int8_t pwr_to_dbm(float pwr)
     return (int8_t)lroundf(db);
 }
 
-// Capture NUM_BURSTS at center_mhz (40 MS/s), compute averaged & peak FFT power (fftshifted).
-static int capture_center_psd(uint32_t center_mhz, float avg_psd[FFT_N], float max_psd[FFT_N])
+// Capture NUM_BURSTS at center_mhz (40 MS/s), compute averaged, min & peak FFT power (fftshifted).
+static int capture_center_psd(uint32_t center_mhz, float avg_psd[FFT_N],
+                              float min_psd[FFT_N], float max_psd[FFT_N])
 {
     esp_sdr_fofs_khz = 0;
     if (esp_sdr_set_freq(center_mhz) != 0) return -1;
@@ -94,6 +95,7 @@ static int capture_center_psd(uint32_t center_mhz, float avg_psd[FFT_N], float m
 
     for (int i = 0; i < FFT_N; i++) {
         avg_psd[i] = 0.0f;
+        min_psd[i] = 1e30f;
         max_psd[i] = 0.0f;
     }
 
@@ -130,6 +132,7 @@ static int capture_center_psd(uint32_t center_mhz, float avg_psd[FFT_N], float m
             int s = (i + FFT_N / 2) & (FFT_N - 1);
             float p = re[i] * re[i] + im[i] * im[i];
             avg_psd[s] += p;
+            if (p < min_psd[s]) min_psd[s] = p;
             if (p > max_psd[s]) max_psd[s] = p;
         }
         got++;
@@ -141,9 +144,11 @@ static int capture_center_psd(uint32_t center_mhz, float avg_psd[FFT_N], float m
     // Suppress LO leakage at DC +-1 by interpolating from neighbors
     int dc = FFT_N / 2;
     float edge = 0.5f * (avg_psd[dc - 2] + avg_psd[dc + 2]);
+    float edge_min = 0.5f * (min_psd[dc - 2] + min_psd[dc + 2]);
     float edge_max = 0.5f * (max_psd[dc - 2] + max_psd[dc + 2]);
     for (int k = -1; k <= 1; k++) {
         avg_psd[dc + k] = edge;
+        min_psd[dc + k] = edge_min;
         max_psd[dc + k] = edge_max;
     }
     return 0;
@@ -170,16 +175,17 @@ int sdr_spec_sweep(sentinel_spec_t *spec,
     if (vtx_count) *vtx_count = 0;
 
     float bin_avg[SPEC_BINS] = {0};
+    float bin_min[SPEC_BINS] = {0};
     float bin_max[SPEC_BINS] = {0};
     int   bin_cnt[SPEC_BINS] = {0};
 
     // Three overlapping 40 MS/s captures covering 2400..2480 MHz cleanly (±16 MHz useful each)
     static const uint32_t centers[3] = { 2415, 2442, 2468 };
-    float avg_psd[FFT_N], max_psd[FFT_N];
+    float avg_psd[FFT_N], min_psd[FFT_N], max_psd[FFT_N];
     int ok_centers = 0;
 
     for (int c = 0; c < 3; c++) {
-        if (capture_center_psd(centers[c], avg_psd, max_psd) != 0) continue;
+        if (capture_center_psd(centers[c], avg_psd, min_psd, max_psd) != 0) continue;
         ok_centers++;
         float f_start = (float)centers[c] - 20.0f;
         float df = 40.0f / (float)FFT_N;
@@ -191,6 +197,7 @@ int sdr_spec_sweep(sentinel_spec_t *spec,
             int bi = (int)((f - 2400.0f) / 5.0f);
             if (bi < 0 || bi >= SPEC_BINS) continue;
             bin_avg[bi] += avg_psd[i];
+            bin_min[bi] += min_psd[i];
             if (max_psd[i] > bin_max[bi]) bin_max[bi] = max_psd[i];
             bin_cnt[bi]++;
         }
@@ -211,10 +218,17 @@ int sdr_spec_sweep(sentinel_spec_t *spec,
     spec->floor_dbm = sorted[SPEC_BINS / 4]; // 25th percentile floor
 
     int found = 0;
-    // Detect wideband flat-top VTX / digital video (>= 3 contiguous bins >= 14 dB over floor)
+    // Detect continuous wideband flat-top VTX / digital video:
+    // >= 3 contiguous bins (>= 15 MHz) with avg >= floor + 20 dB AND min >= floor + 14 dB
+    // (rejects bursty indoor Wi-Fi traffic while keeping real continuous FPV VTX).
     int run_start = -1, run_len = 0;
     for (int i = 0; i <= SPEC_BINS; i++) {
-        bool hot = (i < SPEC_BINS) && ((int)spec->bins[i] - (int)spec->floor_dbm >= 14);
+        bool hot = false;
+        if (i < SPEC_BINS && bin_cnt[i] > 0) {
+            int8_t min_dbm = pwr_to_dbm(bin_min[i] / (float)bin_cnt[i]);
+            hot = ((int)spec->bins[i] - (int)spec->floor_dbm >= 20) &&
+                  ((int)min_dbm - (int)spec->floor_dbm >= 14);
+        }
         if (hot) {
             if (run_start < 0) run_start = i;
             run_len++;
@@ -235,24 +249,34 @@ int sdr_spec_sweep(sentinel_spec_t *spec,
         }
     }
 
-    // Detect FHSS / RC burst transient (high max-vs-avg ratio) if no wideband hit filled slot
+    // Detect multi-hop FHSS / RC bursts: require >= 3 distinct non-adjacent 5 MHz bins
+    // with high peak-to-mean ratio (>= 24x) and >= floor + 26 dB (avoids single Wi-Fi/BLE packets).
     if (vtx_out && found < vtx_max) {
+        int hop_bins = 0;
+        int last_hop = -2;
         int best_bi = -1;
-        float best_ratio = 0.0f;
+        int8_t best_peak_dbm = -98;
         for (int i = 0; i < SPEC_BINS; i++) {
             if (bin_cnt[i] == 0) continue;
             float avg = bin_avg[i] / (float)bin_cnt[i];
             if (avg < 1.0f) continue;
             float ratio = bin_max[i] / avg;
-            if (ratio > best_ratio && pwr_to_dbm(bin_max[i]) >= spec->floor_dbm + 18) {
-                best_ratio = ratio;
-                best_bi = i;
+            int8_t mdbm = pwr_to_dbm(bin_max[i]);
+            if (ratio >= 24.0f && mdbm >= spec->floor_dbm + 26) {
+                if (i - last_hop >= 2) {
+                    hop_bins++;
+                    last_hop = i;
+                }
+                if (mdbm > best_peak_dbm) {
+                    best_peak_dbm = mdbm;
+                    best_bi = i;
+                }
             }
         }
-        if (best_bi >= 0 && best_ratio >= 8.0f) {
+        if (hop_bins >= 3 && best_bi >= 0) {
             vtx_out[found].mhz      = (uint16_t)(2402 + best_bi * 5);
             vtx_out[found].bw_mhz   = 5;
-            vtx_out[found].peak_dbm = pwr_to_dbm(bin_max[best_bi]);
+            vtx_out[found].peak_dbm = best_peak_dbm;
             vtx_out[found].kind     = 3; // 3=RC/FHSS
             found++;
         }
@@ -261,7 +285,7 @@ int sdr_spec_sweep(sentinel_spec_t *spec,
     // Out-of-band FPV spot checks: 2375 MHz (2.3 GHz) and 2505 MHz (2.5 GHz)
     static const uint32_t oob[2] = { 2375, 2505 };
     for (int k = 0; k < 2 && vtx_out && found < vtx_max; k++) {
-        if (capture_center_psd(oob[k], avg_psd, max_psd) != 0) continue;
+        if (capture_center_psd(oob[k], avg_psd, min_psd, max_psd) != 0) continue;
         float psum = 0.0f;
         int pcnt = 0;
         for (int i = FFT_N / 4; i < (3 * FFT_N) / 4; i++) {
@@ -269,7 +293,7 @@ int sdr_spec_sweep(sentinel_spec_t *spec,
             pcnt++;
         }
         int8_t dbm = pwr_to_dbm(pcnt ? psum / (float)pcnt : 0.0f);
-        if (dbm >= spec->floor_dbm + 16 && dbm >= -72) {
+        if (dbm >= spec->floor_dbm + 20 && dbm >= -65) {
             vtx_out[found].mhz      = (uint16_t)oob[k];
             vtx_out[found].bw_mhz   = 20;
             vtx_out[found].peak_dbm = dbm;

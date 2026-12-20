@@ -412,8 +412,11 @@ static void sdr_task(void *arg)
     int64_t last_cfo  = 0;
     int64_t last_lte  = 0;
 
-    // Light up the spectrum bars immediately on boot before the longer LTE sweep.
+    // Light up the spectrum bars immediately on boot (twice, 1.5 s apart)
+    // so the C6 catches $SPEC even when booting simultaneously with the S3.
     if (esp_sdr_ready) {
+        run_spec_once();
+        vTaskDelay(pdMS_TO_TICKS(1500));
         run_spec_once();
         last_spec = esp_timer_get_time() / 1000LL;
     }

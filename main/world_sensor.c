@@ -18,8 +18,20 @@ static const char *TAG = "aether-world";
 static SemaphoreHandle_t s_lock;
 static drone_state_t     s_drones;
 static tech_state_t      s_tech;
+static bool              s_frozen = false;
+static uint32_t          s_frozen_ms = 0;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+void world_sensor_set_frozen(bool frozen)
+{
+    if (!s_lock) { s_frozen = frozen; return; }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (frozen && !s_frozen) s_frozen_ms = now_ms();
+        s_frozen = frozen;
+        xSemaphoreGive(s_lock);
+    }
+}
 
 void world_sensor_start(void)
 {
@@ -210,7 +222,7 @@ void world_sensor_get_summary(tech_summary_t *out)
     memset(out, 0, sizeof(*out));
     if (!s_lock) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        tech_get_summary(&s_tech, out, now_ms());
+        tech_get_summary(&s_tech, out, s_frozen ? s_frozen_ms : now_ms());
         xSemaphoreGive(s_lock);
     }
 }
@@ -220,7 +232,7 @@ int world_sensor_get_drones(drone_rec_t *out, int max)
     if (!s_lock || !out || max <= 0) return 0;
     int n = 0;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        n = drone_get_active(&s_drones, out, max, now_ms());
+        n = drone_get_active(&s_drones, out, max, s_frozen ? s_frozen_ms : now_ms());
         xSemaphoreGive(s_lock);
     }
     return n;

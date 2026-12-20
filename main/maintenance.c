@@ -1040,6 +1040,7 @@ void webui_start(void)
     littlefs_mount_once();
 
     // Give the SoftAP uncontested RF on the C6's single 2.4 GHz radio.
+    world_sensor_set_frozen(true);
     decoys_wifi_set_paused(true);
     decoys_154_set_paused(true);
     sniff_ble_stop();
@@ -1091,4 +1092,5 @@ void webui_stop(void)
     decoys_wifi_set_paused(false);
     decoys_154_set_paused(false);
     sniff_ble_start();
+    world_sensor_set_frozen(false);
 }

@@ -32,6 +32,7 @@ void world_sensor_on_matter(void);
 void world_sensor_get_summary(tech_summary_t *out);
 int  world_sensor_get_drones(drone_rec_t *out, int max);
 bool world_sensor_drone_active(void);
+void world_sensor_set_frozen(bool frozen);
 
 #ifdef __cplusplus
 }

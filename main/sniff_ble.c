@@ -63,12 +63,12 @@ void sniff_ble_start(void)
     // extended scan API instead.
     struct ble_gap_ext_disc_params uncoded = {
         .itvl    = 0x00A0,    // 100 ms scan interval (0.625 ms units)
-        .window  = 0x0040,    // 40 ms scan window (leaves RF headroom for Wi-Fi/SoftAP)
+        .window  = 0x0028,    // 25 ms scan window (40% total BLE duty w/ Coded PHY)
         .passive = 1,         // listen only, no scan requests
     };
     struct ble_gap_ext_disc_params coded = {
         .itvl    = 0x00A0,    // 100 ms scan interval
-        .window  = 0x0030,    // 30 ms scan window (BLE 5 Long-Range Coded PHY for RemoteID)
+        .window  = 0x0018,    // 15 ms scan window (BLE 5 Long-Range Coded PHY for RemoteID)
         .passive = 1,
     };
     rc = ble_gap_ext_disc(BLE_OWN_ADDR_PUBLIC,
