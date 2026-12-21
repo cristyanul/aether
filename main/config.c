@@ -97,6 +97,7 @@ void config_set_defaults(aether_cfg_t *c)
     c->detect_enabled     = true;
     c->jam_detect_enabled = true;
     c->sentinel_enabled   = true;
+    c->s3_ism_tx_enabled  = true;
     c->airtime_adaptive   = true;
     c->posture            = 0;   // POSTURE_SILENT_SENSOR by default
     c->lte_region         = 0;   // EU (B3/B1/B7)
@@ -169,6 +170,7 @@ static void config_load_keys(nvs_handle_t h)
     n = sizeof(s_cfg.alert_webhook);
     nvs_get_str(h, "alrt_url", s_cfg.alert_webhook, &n);
     load_bool(h, "sent_en", &s_cfg.sentinel_enabled);
+    load_bool(h, "s3_tx",   &s_cfg.s3_ism_tx_enabled);
     load_bool(h, "air_adp", &s_cfg.airtime_adaptive);
     nvs_get_u8(h, "posture", &s_cfg.posture);
     nvs_get_u8(h, "lte_reg", &s_cfg.lte_region);
@@ -293,6 +295,7 @@ esp_err_t config_save(void)
     nvs_set_u8 (h, "alrt_en",  s_cfg.alert_enabled);
     nvs_set_str(h, "alrt_url", s_cfg.alert_webhook);
     nvs_set_u8 (h, "sent_en",  s_cfg.sentinel_enabled);
+    nvs_set_u8 (h, "s3_tx",    s_cfg.s3_ism_tx_enabled);
     nvs_set_u8 (h, "air_adp",  s_cfg.airtime_adaptive);
     nvs_set_u8 (h, "posture",  s_cfg.posture);
     nvs_set_u8 (h, "lte_reg",  s_cfg.lte_region);

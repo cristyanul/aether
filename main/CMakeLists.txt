@@ -29,6 +29,7 @@ idf_component_register(
         "sniff_wifi.c"
         "sniff_ble.c"
         "sentinel_proto.c"
+        "sdr_tx_core.c"
         "lte_guard.c"
         "airtime_arb.c"
         "sentinel_uart.c"

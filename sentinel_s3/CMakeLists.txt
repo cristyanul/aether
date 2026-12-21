@@ -10,7 +10,7 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_build_set_property(MINIMAL_BUILD ON)
 project(sentinel_s3)
 
-# Receive-only enforcement: fail the build if any esp_sdr TX/DAC symbol is linked.
+# ISM-only TX enforcement: allow guarded 2.4 GHz ISM TX, forbid any LTE uplink TX symbol.
 add_custom_command(TARGET ${CMAKE_PROJECT_NAME}.elf POST_BUILD
   COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} -DELF=$<TARGET_FILE:${CMAKE_PROJECT_NAME}.elf>
-          -P ${CMAKE_CURRENT_LIST_DIR}/vendor/NoModem/apps/cell_scan/no_tx.cmake)
+          -P ${CMAKE_CURRENT_LIST_DIR}/ism_tx_only.cmake)

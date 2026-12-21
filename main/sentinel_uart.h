@@ -11,11 +11,21 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "lte_guard.h"
+#include "sdr_tx_core.h"
 #include "sentinel_proto.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef struct {
+    bool     running;
+    bool     passed;
+    bool     rf_ok;
+    bool     rid_ok;
+    int8_t   rssi;
+    uint32_t latency_ms;
+} sentinel_selftest_t;
 
 typedef struct {
     bool     connected;
@@ -27,6 +37,13 @@ typedef struct {
     uint32_t uptime_s;
     uint32_t rx_frames;
     uint32_t crc_errors;
+    uint8_t  tx_caps;
+    uint32_t tx_pkts;
+    uint32_t tx_cfo_cnt;
+    uint32_t tx_css_cnt;
+    uint32_t tx_bistatic_cnt;
+    bistatic_snap_t     bistatic;
+    sentinel_selftest_t selftest;
 } sentinel_status_t;
 
 void sentinel_uart_start(void);
@@ -39,6 +56,12 @@ void sentinel_begin_safe(void);
 void sentinel_on_scene_change(void);
 bool sentinel_send_cmd(const char *cmd, const char *arg);
 bool sentinel_relay_alert(const char *msg);
+void sentinel_sync_posture(uint8_t posture, bool allow_tx, bool s3_tx_en);
+bool sentinel_trigger_bistatic(uint8_t ch, uint8_t gain);
+bool sentinel_trigger_selftest(void);
+bool sentinel_trigger_css_test(void);
+void sentinel_on_bistatic_pilot(uint16_t seq, uint8_t gain, int8_t rssi);
+bool sentinel_on_selftest_rid(int8_t rssi);
 
 #ifdef __cplusplus
 }

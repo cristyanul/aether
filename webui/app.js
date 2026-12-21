@@ -65,6 +65,9 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn-sent-scan')?.addEventListener('click', () => sendSentinelCmd('SCAN_LTE'));
     document.getElementById('btn-sent-spec')?.addEventListener('click', () => sendSentinelCmd('SCAN_SPEC'));
     document.getElementById('btn-sent-safe')?.addEventListener('click', () => sendSentinelCmd('SAFE'));
+    document.getElementById('btn-sent-bistatic')?.addEventListener('click', () => sendSentinelCmd('BISTATIC'));
+    document.getElementById('btn-sent-selftest')?.addEventListener('click', () => sendSentinelCmd('SELFTEST'));
+    document.getElementById('btn-sent-css')?.addEventListener('click', () => sendSentinelCmd('CSS_TEST'));
     document.getElementById('btn-log-csv')?.addEventListener('click', downloadLogCsv);
     document.getElementById('btn-events-csv')?.addEventListener('click', downloadEventsCsv);
     document.getElementById('btn-export-geojson')?.addEventListener('click', exportGeoJson);
@@ -91,6 +94,7 @@ document.addEventListener('DOMContentLoaded', () => {
             awdl_enabled: document.getElementById('awdl_enabled').checked,
             jam_detect_enabled: document.getElementById('jam_detect_enabled').checked,
             sentinel_enabled: document.getElementById('sentinel_enabled').checked,
+            s3_ism_tx_enabled: document.getElementById('s3_ism_tx_enabled')?.checked !== false,
             airtime_adaptive: document.getElementById('airtime_adaptive').checked,
             companion_ble_enabled: document.getElementById('companion_ble_enabled')?.checked || false,
             sentry_mode: document.getElementById('sentry_mode')?.checked || false,
@@ -186,6 +190,8 @@ async function fetchConfig() {
         document.getElementById('ieee154_respond').checked = cfg.ieee154_respond;
         document.getElementById('jam_detect_enabled').checked = cfg.jam_detect_enabled;
         document.getElementById('sentinel_enabled').checked = cfg.sentinel_enabled !== false;
+        const s3tx = document.getElementById('s3_ism_tx_enabled');
+        if (s3tx) s3tx.checked = cfg.s3_ism_tx_enabled !== false;
         document.getElementById('airtime_adaptive').checked = cfg.airtime_adaptive !== false;
         const cb = document.getElementById('companion_ble_enabled');
         if (cb) cb.checked = !!cfg.companion_ble_enabled;
@@ -715,8 +721,19 @@ async function fetchSentinel() {
         const d = await res.json();
         const badge = document.getElementById('sentinel-badge');
         if (badge) {
-            badge.textContent = d.connected ? (d.lte_anomaly ? 'ANOMALY' : 'online') : 'offline';
-            badge.className = d.lte_anomaly ? 'badge-alert' : 'badge-zero';
+            if (!d.connected) {
+                badge.textContent = 'offline';
+                badge.className = 'badge-zero';
+            } else if (d.lte_anomaly) {
+                badge.textContent = 'ANOMALY';
+                badge.className = 'badge-alert';
+            } else if (d.tx_caps) {
+                badge.textContent = 'ISM TX armed';
+                badge.className = 'badge-zero';
+            } else {
+                badge.textContent = 'RX-only';
+                badge.className = 'badge-zero';
+            }
         }
         const xtal = document.getElementById('sent-xtal');
         if (xtal) xtal.textContent = d.connected ? (d.xtal_ppb + ' ppb') : '—';
@@ -724,6 +741,27 @@ async function fetchSentinel() {
         if (lte) lte.textContent = d.lte_ready ? 'yes' : 'no';
         const fr = document.getElementById('sent-frames');
         if (fr) fr.textContent = (d.rx_frames || 0) + ' / ' + (d.crc_errors || 0);
+        const bi = document.getElementById('sent-bistatic');
+        if (bi && d.bistatic) {
+            const b = d.bistatic;
+            if (b.rx > 0) {
+                const base = (b.base_x10 / 10).toFixed(1);
+                const dlt = (b.delta_x10 / 10).toFixed(1);
+                bi.textContent = b.rssi + ' dBm (base ' + base + ', Δ' + dlt + ' dB, ' + b.prr + '%)' + (b.motion ? ' · MOTION' : '');
+            } else {
+                bi.textContent = b.tx > 0 ? ('waiting (' + b.tx + ' sent)') : 'idle';
+            }
+        }
+        const stEl = document.getElementById('sent-selftest');
+        if (stEl && d.selftest) {
+            const s = d.selftest;
+            if (s.running) stEl.textContent = 'running…';
+            else if (s.passed) stEl.textContent = 'PASS (' + s.rssi + ' dBm, ' + s.latency_ms + ' ms)';
+            else if (s.rf_ok || s.rid_ok) stEl.textContent = 'PARTIAL (RF:' + (s.rf_ok?'ok':'no') + ' RID:' + (s.rid_ok?'ok':'no') + ')';
+            else stEl.textContent = '—';
+        }
+        const txEl = document.getElementById('sent-tx-counts');
+        if (txEl) txEl.textContent = (d.tx_cfo || 0) + ' / ' + (d.tx_css || 0) + ' / ' + (d.tx_bistatic || 0);
         drawSparkline(d.spec);
         drawWaterfall(d.spec);
         const cells = d.cells || [];

@@ -207,6 +207,7 @@ static esp_err_t api_config_get(httpd_req_t *req) {
     cJSON_AddBoolToObject(root, "alert_enabled", c.alert_enabled);
     cJSON_AddStringToObject(root, "alert_webhook", c.alert_webhook);
     cJSON_AddBoolToObject(root, "sentinel_enabled", c.sentinel_enabled);
+    cJSON_AddBoolToObject(root, "s3_ism_tx_enabled", c.s3_ism_tx_enabled);
     cJSON_AddBoolToObject(root, "airtime_adaptive", c.airtime_adaptive);
     cJSON_AddBoolToObject(root, "companion_ble_enabled", c.companion_ble_enabled);
     cJSON_AddBoolToObject(root, "sentry_mode", c.sentry_mode);
@@ -253,6 +254,7 @@ static esp_err_t api_config_post(httpd_req_t *req) {
     c.jam_detect_enabled = cjson_get_bool(root, "jam_detect_enabled", c.jam_detect_enabled);
     c.alert_enabled      = cjson_get_bool(root, "alert_enabled", c.alert_enabled);
     c.sentinel_enabled   = cjson_get_bool(root, "sentinel_enabled", c.sentinel_enabled);
+    c.s3_ism_tx_enabled  = cjson_get_bool(root, "s3_ism_tx_enabled", c.s3_ism_tx_enabled);
     c.airtime_adaptive   = cjson_get_bool(root, "airtime_adaptive", c.airtime_adaptive);
     c.companion_ble_enabled = cjson_get_bool(root, "companion_ble_enabled", c.companion_ble_enabled);
     c.sentry_mode           = cjson_get_bool(root, "sentry_mode", c.sentry_mode);
@@ -745,10 +747,22 @@ static esp_err_t api_sentinel_get(httpd_req_t *req) {
     int o = snprintf(buf, sizeof(buf),
         "{\"connected\":%s,\"lte_ready\":%s,\"lte_anomaly\":%s,"
         "\"mode\":%u,\"xtal_ppb\":%ld,\"temp_c\":%d,\"uptime_s\":%lu,"
-        "\"rx_frames\":%lu,\"crc_errors\":%lu,\"spec\":",
+        "\"rx_frames\":%lu,\"crc_errors\":%lu,"
+        "\"tx_caps\":%u,\"tx_pkts\":%lu,\"tx_cfo\":%lu,\"tx_css\":%lu,\"tx_bistatic\":%lu,"
+        "\"bistatic\":{\"tx\":%lu,\"rx\":%lu,\"rssi\":%d,\"base_x10\":%d,\"delta_x10\":%d,\"prr\":%u,\"motion\":%s},"
+        "\"selftest\":{\"running\":%s,\"passed\":%s,\"rf_ok\":%s,\"rid_ok\":%s,\"rssi\":%d,\"latency_ms\":%lu},\"spec\":",
         ss.connected?"true":"false", ss.lte_ready?"true":"false", ss.lte_anomaly?"true":"false",
         (unsigned)ss.mode, (long)ss.xtal_ppb, (int)ss.temp_c, (unsigned long)ss.uptime_s,
-        (unsigned long)ss.rx_frames, (unsigned long)ss.crc_errors);
+        (unsigned long)ss.rx_frames, (unsigned long)ss.crc_errors,
+        (unsigned)ss.tx_caps, (unsigned long)ss.tx_pkts,
+        (unsigned long)ss.tx_cfo_cnt, (unsigned long)ss.tx_css_cnt, (unsigned long)ss.tx_bistatic_cnt,
+        (unsigned long)ss.bistatic.tx_count, (unsigned long)ss.bistatic.rx_count,
+        (int)ss.bistatic.last_rssi, (int)ss.bistatic.baseline_rssi_x10,
+        (int)ss.bistatic.delta_db_x10, (unsigned)ss.bistatic.prr_pct,
+        ss.bistatic.motion_detected?"true":"false",
+        ss.selftest.running?"true":"false", ss.selftest.passed?"true":"false",
+        ss.selftest.rf_ok?"true":"false", ss.selftest.rid_ok?"true":"false",
+        (int)ss.selftest.rssi, (unsigned long)ss.selftest.latency_ms);
     if (has_spec) {
         o += snprintf(buf + o, sizeof(buf) - o,
             "{\"center_mhz\":%u,\"bw_mhz\":%u,\"peak_dbm\":%d,\"floor_dbm\":%d,\"bins\":[",
@@ -787,14 +801,20 @@ static esp_err_t api_sentinel_cmd_post(httpd_req_t *req) {
     const char *cmd = cmd_it->valuestring;
     bool allowed = (strcmp(cmd, "SCAN_LTE") == 0) ||
                    (strcmp(cmd, "SCAN_SPEC") == 0) ||
-                   (strcmp(cmd, "SAFE") == 0);
+                   (strcmp(cmd, "SAFE") == 0) ||
+                   (strcmp(cmd, "BISTATIC") == 0) ||
+                   (strcmp(cmd, "SELFTEST") == 0) ||
+                   (strcmp(cmd, "CSS_TEST") == 0);
     if (!allowed) {
         cJSON_Delete(root);
         httpd_resp_set_status(req, "400 Bad Request");
         return httpd_resp_sendstr(req, "{\"status\":\"unsupported cmd\"}");
     }
-    if (strcmp(cmd, "SAFE") == 0) sentinel_begin_safe();
-    else sentinel_send_cmd(cmd, NULL);
+    if (strcmp(cmd, "SAFE") == 0)          sentinel_begin_safe();
+    else if (strcmp(cmd, "BISTATIC") == 0) sentinel_trigger_bistatic(37, 3);
+    else if (strcmp(cmd, "SELFTEST") == 0) sentinel_trigger_selftest();
+    else if (strcmp(cmd, "CSS_TEST") == 0) sentinel_trigger_css_test();
+    else                                   sentinel_send_cmd(cmd, NULL);
     cJSON_Delete(root);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, "{\"status\":\"sent\"}");
@@ -930,12 +950,14 @@ static void ws_push_task(void *arg) {
         char msg[512];
         int o = snprintf(msg, sizeof(msg),
             "{\"type\":\"tick\",\"threats\":%lu,\"drones\":%u,\"jam\":%u,"
-            "\"sent\":%u,\"lte_anom\":%u,\"spec\":",
+            "\"sent\":%u,\"lte_anom\":%u,\"tx_caps\":%u,\"motion\":%u,\"spec\":",
             (unsigned long)detector_threat_count(),
             (unsigned)world_sensor_drone_active(),
             (unsigned)jam_detect_alert(),
             (unsigned)ss.connected,
-            (unsigned)ss.lte_anomaly);
+            (unsigned)ss.lte_anomaly,
+            (unsigned)ss.tx_caps,
+            (unsigned)ss.bistatic.motion_detected);
         if (has_spec) {
             o += snprintf(msg + o, sizeof(msg) - o,
                 "{\"center_mhz\":%u,\"bw_mhz\":%u,\"peak_dbm\":%d,\"floor_dbm\":%d,\"bins\":[",

@@ -83,20 +83,26 @@ static int split_csv(char *s, char *tok[], int max_tok)
 
 static bool parse_hb(char *tok[], int ntok, sentinel_msg_t *out)
 {
-    if (ntok != 6) return false;
-    uint32_t uptime = 0, mode = 0, ready = 0;
+    if (ntok != 6 && ntok != 8) return false;
+    uint32_t uptime = 0, mode = 0, ready = 0, tx_caps = 0, tx_pkts = 0;
     int32_t xtal = 0, temp = 0;
     if (!parse_u32_range(tok[1], 0, 0xFFFFFFFFu, &uptime)) return false;
     if (!parse_u32_range(tok[2], 0, 255, &mode)) return false;
     if (!parse_i32_range(tok[3], -500000, 500000, &xtal)) return false;
     if (!parse_i32_range(tok[4], -60, 125, &temp)) return false;
     if (!parse_u32_range(tok[5], 0, 1, &ready)) return false;
+    if (ntok == 8) {
+        if (!parse_u32_range(tok[6], 0, 255, &tx_caps)) return false;
+        if (!parse_u32_range(tok[7], 0, 0xFFFFFFFFu, &tx_pkts)) return false;
+    }
     out->kind = SENT_MSG_HB;
     out->d.hb.uptime_s  = uptime;
     out->d.hb.mode      = (uint8_t)mode;
     out->d.hb.xtal_ppb  = xtal;
     out->d.hb.temp_c    = (int8_t)temp;
     out->d.hb.lte_ready = (ready != 0);
+    out->d.hb.tx_caps   = (uint8_t)tx_caps;
+    out->d.hb.tx_pkts   = tx_pkts;
     return true;
 }
 
@@ -198,6 +204,23 @@ static bool parse_vtx(char *tok[], int ntok, sentinel_msg_t *out)
     return true;
 }
 
+static bool parse_tx(char *tok[], int ntok, sentinel_msg_t *out)
+{
+    if (ntok != 5) return false;
+    uint32_t kind = 0, mhz = 0, gain = 0;
+    int32_t cfo = 0;
+    if (!parse_u32_range(tok[1], 1, 15, &kind)) return false;
+    if (!parse_u32_range(tok[2], 2400, 2500, &mhz)) return false;
+    if (!parse_u32_range(tok[3], 0, 17, &gain)) return false;
+    if (!parse_i32_range(tok[4], -100000, 100000, &cfo)) return false;
+    out->kind = SENT_MSG_TX;
+    out->d.tx.kind   = (uint8_t)kind;
+    out->d.tx.mhz    = (uint16_t)mhz;
+    out->d.tx.gain   = (uint8_t)gain;
+    out->d.tx.cfo_hz = cfo;
+    return true;
+}
+
 bool sentinel_parse_line(const char *line, sentinel_msg_t *out)
 {
     if (!line || !out) return false;
@@ -242,6 +265,7 @@ bool sentinel_parse_line(const char *line, sentinel_msg_t *out)
     if (strcmp(tok[0], "SPEC") == 0) return parse_spec(tok, ntok, out);
     if (strcmp(tok[0], "CFO") == 0)  return parse_cfo(tok, ntok, out);
     if (strcmp(tok[0], "VTX") == 0)  return parse_vtx(tok, ntok, out);
+    if (strcmp(tok[0], "TX") == 0)   return parse_tx(tok, ntok, out);
     return false;
 }
 

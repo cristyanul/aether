@@ -34,6 +34,8 @@
 #include "scan.h"
 #include "sdr_os.h"
 #include "sdr_spec.h"
+#include "sdr_tx.h"
+#include "sdr_tx_core.h"
 #include "sentinel_proto.h"
 
 static const char *TAG = "sentinel-s3";
@@ -48,6 +50,9 @@ static const char *TAG = "sentinel-s3";
 #define SPEC_PERIOD_MS      3000
 #define CFO_PERIOD_MS       10000
 #define LTE_PERIOD_MS       180000
+#define DECOY_PERIOD_MS     1500
+
+#define S3_TX_CAPS_MASK (SENT_TX_CAP_ISM | SENT_TX_CAP_CFO | SENT_TX_CAP_CSS | SENT_TX_CAP_BISTATIC)
 
 // Regional LTE FDD downlink band profiles (0=EU, 1=NA, 2=APAC)
 static const int32_t s_eu_lte_ranges[][2] = {
@@ -101,13 +106,27 @@ static const char *region_name(uint8_t r)
 static SemaphoreHandle_t           s_tx_mtx = NULL;
 static temperature_sensor_handle_t s_tsens  = NULL;
 
-static volatile bool    s_spec_now  = false;
-static volatile bool    s_lte_now   = false;
-static volatile bool    s_lte_ready = false;
-static volatile uint8_t s_mode      = 1;     // 1 = spec only, 2 = LTE + raw-IQ spec
-static volatile int32_t s_xtal_ppb  = 0;
-static bool             s_xtal_stored = false;
-static struct cell      s_cells[SCAN_CELLS_MAX];
+static volatile bool     s_spec_now     = false;
+static volatile bool     s_lte_now      = false;
+static volatile bool     s_lte_ready    = false;
+static volatile uint8_t  s_mode         = 1;     // 1 = spec only, 2 = LTE + raw-IQ spec
+static volatile int32_t  s_xtal_ppb     = 0;
+static bool              s_xtal_stored  = false;
+static struct cell       s_cells[SCAN_CELLS_MAX];
+
+// Symbiosis ISM TX state synced from C6
+static volatile uint8_t  s_posture      = 0;
+static volatile bool     s_allow_tx     = false;
+static volatile bool     s_ism_tx_en    = true;
+static volatile uint32_t s_tx_pkts      = 0;
+static volatile bool     s_bistatic_now = false;
+static volatile uint8_t  s_bistatic_ch  = 37;
+static volatile uint8_t  s_bistatic_g   = 3;
+static volatile bool     s_selftest_now = false;
+static volatile bool     s_css_now      = false;
+static volatile uint16_t s_css_code     = 0;
+static volatile uint8_t  s_css_kind     = 1;
+static volatile uint16_t s_tx_seq       = 1;
 
 static void emit_frame(const char *payload)
 {
@@ -143,14 +162,34 @@ static void send_hb(void)
 {
     uint32_t up_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
     int8_t temp_c = read_temp_c();
-    char payload[96];
-    snprintf(payload, sizeof(payload), "HB,%lu,%u,%ld,%d,%u",
+    uint8_t caps = (esp_sdr_ready && s_ism_tx_en) ? S3_TX_CAPS_MASK : 0u;
+    char payload[128];
+    snprintf(payload, sizeof(payload), "HB,%lu,%u,%ld,%d,%u,%u,%lu",
              (unsigned long)up_s,
              (unsigned)s_mode,
              (long)s_xtal_ppb,
              (int)temp_c,
-             s_lte_ready ? 1u : 0u);
+             s_lte_ready ? 1u : 0u,
+             (unsigned)caps,
+             (unsigned long)s_tx_pkts);
     emit_frame(payload);
+}
+
+static void emit_tx_evt(uint8_t kind, uint16_t mhz, uint8_t gain, int32_t cfo_hz)
+{
+    char payload[96];
+    snprintf(payload, sizeof(payload), "TX,%u,%u,%u,%ld",
+             (unsigned)kind, (unsigned)mhz, (unsigned)gain, (long)cfo_hz);
+    emit_frame(payload);
+}
+
+static uint16_t hash_alert_code(const char *s)
+{
+    uint16_t h = 0x5A3Cu;
+    while (s && *s) {
+        h = (uint16_t)((h << 5) ^ (h >> 2) ^ (uint8_t)(*s++));
+    }
+    return h;
 }
 
 static uint8_t nprb_to_mhz(int nprb)
@@ -342,8 +381,35 @@ static void handle_cmd_line(const char *line)
         }
     } else if (strncmp(buf, "CMD,SAFE", 8) == 0) {
         ESP_LOGI(TAG, "SAFE window sync received from C6");
+    } else if (strncmp(buf, "CMD,POSTURE,", 12) == 0) {
+        int p = 0, allow = 0, en = 0;
+        if (sscanf(buf + 12, "%d,%d,%d", &p, &allow, &en) == 3) {
+            s_posture   = (uint8_t)(p >= 0 && p <= 3 ? p : 0);
+            s_allow_tx  = (allow != 0);
+            s_ism_tx_en = (en != 0);
+        }
+    } else if (strncmp(buf, "CMD,BISTATIC", 12) == 0) {
+        int ch = 37, g = 3;
+        if (buf[12] == ',') {
+            (void)sscanf(buf + 13, "%d,%d", &ch, &g);
+        }
+        if (ch != 37 && ch != 38 && ch != 39) ch = 37;
+        if (g < 0) g = 0;
+        if (g > 10) g = 10;
+        s_bistatic_ch  = (uint8_t)ch;
+        s_bistatic_g   = (uint8_t)g;
+        s_bistatic_now = true;
+    } else if (strncmp(buf, "CMD,SELFTEST", 12) == 0) {
+        s_selftest_now = true;
+    } else if (strncmp(buf, "CMD,CSS_TEST", 12) == 0) {
+        s_css_kind = 1;
+        s_css_code = 0xCAFEu;
+        s_css_now  = true;
     } else if (strncmp(buf, "CMD,ALERT,", 10) == 0) {
         ESP_LOGW(TAG, "ALERT relay from C6: %s", buf + 10);
+        s_css_kind = 2;
+        s_css_code = hash_alert_code(buf + 10);
+        s_css_now  = true;
     }
 }
 
@@ -408,9 +474,19 @@ static void sdr_task(void *arg)
         ESP_LOGE(TAG, "SDR/LTE init failed (rc=%d)", rc);
     }
 
-    int64_t last_spec = 0;
-    int64_t last_cfo  = 0;
-    int64_t last_lte  = 0;
+    int64_t last_spec  = 0;
+    int64_t last_cfo   = 0;
+    int64_t last_lte   = 0;
+    int64_t last_decoy = 0;
+    uint8_t decoy_idx  = 0;
+
+    static const int32_t k_decoy_cfos[8] = {
+        -18000, -12500, -6800, -2100, 2400, 7200, 13100, 18200
+    };
+    static const uint16_t k_decoy_cids[8] = {
+        0x004C, 0x0075, 0x00E0, 0x0006, 0x000F, 0x0059, 0x0157, 0x02E5
+    };
+    static const uint8_t k_ble_chs[3] = { 37, 38, 39 };
 
     // Light up the spectrum bars immediately on boot (twice, 1.5 s apart)
     // so the C6 catches $SPEC even when booting simultaneously with the S3.
@@ -446,6 +522,47 @@ static void sdr_task(void *arg)
             int nc = sdr_cfo_sniff(s_xtal_ppb, cfos, 3);
             for (int i = 0; i < nc; i++) emit_cfo(&cfos[i]);
             last_cfo = esp_timer_get_time() / 1000LL;
+        }
+
+        if (esp_sdr_ready && s_selftest_now) {
+            s_selftest_now = false;
+            if (sdr_tx_send_selftest_burst(s_tx_seq++) == 0) {
+                s_tx_pkts += 4u;
+                emit_tx_evt(SDR_TX_KIND_SELFTEST, 2402u, 0u, 0);
+            }
+        }
+
+        if (esp_sdr_ready && s_bistatic_now) {
+            s_bistatic_now = false;
+            uint8_t ch = s_bistatic_ch;
+            uint8_t g  = s_bistatic_g;
+            if (sdr_tx_send_bistatic_burst(ch, s_tx_seq, g) == 0) {
+                s_tx_seq += 3u;
+                s_tx_pkts += 3u;
+                emit_tx_evt(SDR_TX_KIND_BISTATIC, (uint16_t)sdr_tx_ble_ch_to_mhz(ch), g, 0);
+            }
+        }
+
+        if (esp_sdr_ready && s_css_now && s_ism_tx_en) {
+            s_css_now = false;
+            if (sdr_tx_send_css_alert(s_css_kind, 2u, s_css_code, 4u) == 0) {
+                s_tx_pkts++;
+                emit_tx_evt(SDR_TX_KIND_CSS_ALERT, (uint16_t)SDR_CSS_CENTER_MHZ, 4u, 0);
+            }
+        }
+
+        if (esp_sdr_ready && s_ism_tx_en && s_allow_tx &&
+            (now - last_decoy >= DECOY_PERIOD_MS)) {
+            uint8_t idx = decoy_idx & 7u;
+            uint8_t ch  = k_ble_chs[decoy_idx % 3u];
+            uint8_t mac[6] = { 0xC6, 0x0A, 0xE7, 0x10, 0x00, (uint8_t)(0x10u + idx) };
+            int32_t cfo = k_decoy_cfos[idx];
+            if (sdr_tx_send_cfo_decoy(ch, mac, cfo, k_decoy_cids[idx], 3u) == 0) {
+                s_tx_pkts++;
+                emit_tx_evt(SDR_TX_KIND_CFO_DECOY, (uint16_t)sdr_tx_ble_ch_to_mhz(ch), 3u, cfo);
+            }
+            decoy_idx++;
+            last_decoy = esp_timer_get_time() / 1000LL;
         }
 
         vTaskDelay(pdMS_TO_TICKS(100));

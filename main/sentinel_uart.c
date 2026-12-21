@@ -41,6 +41,20 @@ static bool              s_region_synced;
 static uint32_t          s_rx_frames;
 static uint32_t          s_crc_errors;
 
+// Symbiosis state: ISM TX counters, bistatic RF sense, closed-loop self-test, posture sync
+static uint32_t          s_tx_cfo_cnt;
+static uint32_t          s_tx_css_cnt;
+static uint32_t          s_tx_bistatic_cnt;
+static bistatic_state_t  s_bistatic;
+static sentinel_selftest_t s_selftest;
+static uint32_t          s_selftest_start_ms;
+static bool              s_posture_synced;
+static uint8_t           s_last_posture;
+static bool              s_last_allow_tx;
+static bool              s_last_s3_tx_en;
+
+#define SELFTEST_TIMEOUT_MS 5000u
+
 static void lte_save_baseline_unlocked(void)
 {
     lte_baseline_rec_t recs[LTE_MAX_CELLS];
@@ -91,6 +105,17 @@ void sentinel_get_status(sentinel_status_t *out)
         out->uptime_s    = s_hb.uptime_s;
         out->rx_frames   = s_rx_frames;
         out->crc_errors  = s_crc_errors;
+        out->tx_caps     = s_hb.tx_caps;
+        out->tx_pkts     = s_hb.tx_pkts;
+        out->tx_cfo_cnt  = s_tx_cfo_cnt;
+        out->tx_css_cnt  = s_tx_css_cnt;
+        out->tx_bistatic_cnt = s_tx_bistatic_cnt;
+        bistatic_get_snapshot(&s_bistatic, &out->bistatic);
+        if (s_selftest.running && (uint32_t)(t - s_selftest_start_ms) > SELFTEST_TIMEOUT_MS) {
+            s_selftest.running = false;
+            s_selftest.passed  = s_selftest.rf_ok && s_selftest.rid_ok;
+        }
+        out->selftest    = s_selftest;
         xSemaphoreGive(s_lock);
     }
 }
@@ -133,10 +158,105 @@ bool sentinel_can_relay_alert(void)
     if (!s_lock || !config_get()->sentinel_enabled) return false;
     bool ok = false;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
-        ok = is_connected_unlocked(now_ms()) && s_hb.lte_ready;
+        bool css_ok = (s_hb.tx_caps & SENT_TX_CAP_CSS) != 0;
+        ok = is_connected_unlocked(now_ms()) && (s_hb.lte_ready || css_ok);
         xSemaphoreGive(s_lock);
     }
     return ok;
+}
+
+void sentinel_sync_posture(uint8_t posture, bool allow_tx, bool s3_tx_en)
+{
+    if (!s_lock) return;
+    bool send = false;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (!s_posture_synced ||
+            s_last_posture != posture ||
+            s_last_allow_tx != allow_tx ||
+            s_last_s3_tx_en != s3_tx_en) {
+            s_posture_synced = true;
+            s_last_posture   = posture;
+            s_last_allow_tx  = allow_tx;
+            s_last_s3_tx_en  = s3_tx_en;
+            send = true;
+        }
+        xSemaphoreGive(s_lock);
+    }
+    if (send) {
+        char arg[16];
+        snprintf(arg, sizeof(arg), "%u,%u,%u",
+                 (unsigned)(posture <= 3 ? posture : 0),
+                 allow_tx ? 1u : 0u,
+                 s3_tx_en ? 1u : 0u);
+        sentinel_send_cmd("POSTURE", arg);
+    }
+}
+
+bool sentinel_trigger_bistatic(uint8_t ch, uint8_t gain)
+{
+    if (ch != 37 && ch != 38 && ch != 39) ch = 37;
+    if (gain > 10) gain = 10;
+    char arg[16];
+    snprintf(arg, sizeof(arg), "%u,%u", (unsigned)ch, (unsigned)gain);
+    return sentinel_send_cmd("BISTATIC", arg);
+}
+
+bool sentinel_trigger_selftest(void)
+{
+    if (!s_lock) return false;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        memset(&s_selftest, 0, sizeof(s_selftest));
+        s_selftest.running  = true;
+        s_selftest_start_ms = now_ms();
+        xSemaphoreGive(s_lock);
+    }
+    return sentinel_send_cmd("SELFTEST", NULL);
+}
+
+bool sentinel_trigger_css_test(void)
+{
+    return sentinel_send_cmd("CSS_TEST", NULL);
+}
+
+void sentinel_on_bistatic_pilot(uint16_t seq, uint8_t gain, int8_t rssi)
+{
+    (void)gain;
+    if (!s_lock) return;
+    uint32_t t = now_ms();
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
+        bistatic_on_rx(&s_bistatic, seq, rssi, t);
+        if (s_selftest.running) {
+            s_selftest.rf_ok = true;
+            s_selftest.rssi  = rssi;
+            s_selftest.latency_ms = (uint32_t)(t - s_selftest_start_ms);
+            if (s_selftest.rf_ok && s_selftest.rid_ok) {
+                s_selftest.running = false;
+                s_selftest.passed  = true;
+            }
+        }
+        xSemaphoreGive(s_lock);
+    }
+}
+
+bool sentinel_on_selftest_rid(int8_t rssi)
+{
+    if (!s_lock) return false;
+    bool consumed = false;
+    uint32_t t = now_ms();
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
+        if (s_selftest.running || (uint32_t)(t - s_selftest_start_ms) <= SELFTEST_TIMEOUT_MS) {
+            s_selftest.rid_ok = true;
+            if (!s_selftest.rf_ok || rssi > s_selftest.rssi) s_selftest.rssi = rssi;
+            s_selftest.latency_ms = (uint32_t)(t - s_selftest_start_ms);
+            if (s_selftest.rf_ok && s_selftest.rid_ok) {
+                s_selftest.running = false;
+                s_selftest.passed  = true;
+            }
+            consumed = true;
+        }
+        xSemaphoreGive(s_lock);
+    }
+    return consumed;
 }
 
 bool sentinel_send_cmd(const char *cmd, const char *arg)
@@ -199,6 +319,7 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
                 s_hb = m->d.hb;
                 if (!s_region_synced) {
                     s_region_synced = true;
+                    s_posture_synced = false;
                     send_region = true;
                 }
                 break;
@@ -220,6 +341,16 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
                 break;
             case SENT_MSG_CFO:
             case SENT_MSG_VTX:
+                break;
+            case SENT_MSG_TX:
+                if (m->d.tx.kind == SDR_TX_KIND_CFO_DECOY) s_tx_cfo_cnt++;
+                else if (m->d.tx.kind == SDR_TX_KIND_CSS_ALERT) s_tx_css_cnt++;
+                else if (m->d.tx.kind == SDR_TX_KIND_BISTATIC) {
+                    s_tx_bistatic_cnt++;
+                    bistatic_on_tx(&s_bistatic, t);
+                    bistatic_on_tx(&s_bistatic, t);
+                    bistatic_on_tx(&s_bistatic, t);
+                }
                 break;
             default:
                 break;
@@ -325,6 +456,7 @@ void sentinel_uart_start(void)
     s_lock = xSemaphoreCreateMutex();
     if (!s_lock) { ESP_LOGE(TAG, "alloc failed"); return; }
     lte_init(&s_lte);
+    bistatic_init(&s_bistatic);
     int loaded = lte_load_baseline_unlocked(now_ms());
     if (loaded > 0) {
         ESP_LOGI(TAG, "Loaded %d persisted LTE baseline cell(s) from NVS", loaded);

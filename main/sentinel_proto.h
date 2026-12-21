@@ -21,6 +21,12 @@ extern "C" {
 
 #define SENTINEL_SPEC_MAX_BINS 16
 
+// TX capability bitmask carried in extended HB frames.
+#define SENT_TX_CAP_ISM       (1u << 0)
+#define SENT_TX_CAP_CFO       (1u << 1)
+#define SENT_TX_CAP_CSS       (1u << 2)
+#define SENT_TX_CAP_BISTATIC  (1u << 3)
+
 typedef enum {
     SENT_MSG_NONE = 0,
     SENT_MSG_HB,
@@ -28,15 +34,18 @@ typedef enum {
     SENT_MSG_SPEC,
     SENT_MSG_CFO,
     SENT_MSG_VTX,
+    SENT_MSG_TX,
 } sentinel_msg_kind_t;
 
-// HB,<uptime_s>,<mode>,<xtal_ppb>,<temp_c>,<lte_ready>
+// HB,<uptime_s>,<mode>,<xtal_ppb>,<temp_c>,<lte_ready>[,<tx_caps>,<tx_pkts>]
 typedef struct {
     uint32_t uptime_s;
     uint8_t  mode;
     int32_t  xtal_ppb;
     int8_t   temp_c;
     bool     lte_ready;
+    uint8_t  tx_caps;
+    uint32_t tx_pkts;
 } sentinel_hb_t;
 
 // CELL,<mhz_x10>,<band>,<pci>,<plmn>,<tac>,<cell_id>,<sig_x10>,<snr_x10>,<width>
@@ -79,14 +88,23 @@ typedef struct {
     uint8_t  kind;     // 1=analog, 2=digital, 3=RC/FHSS
 } sentinel_vtx_t;
 
+// TX,<kind>,<mhz>,<gain>,<cfo_hz>
+typedef struct {
+    uint8_t  kind;     // 1=CFO_DECOY, 2=CSS_ALERT, 3=BISTATIC, 4=SELFTEST
+    uint16_t mhz;
+    uint8_t  gain;
+    int32_t  cfo_hz;
+} sentinel_tx_evt_t;
+
 typedef struct {
     sentinel_msg_kind_t kind;
     union {
-        sentinel_hb_t   hb;
-        sentinel_cell_t cell;
-        sentinel_spec_t spec;
-        sentinel_cfo_t  cfo;
-        sentinel_vtx_t  vtx;
+        sentinel_hb_t     hb;
+        sentinel_cell_t   cell;
+        sentinel_spec_t   spec;
+        sentinel_cfo_t    cfo;
+        sentinel_vtx_t    vtx;
+        sentinel_tx_evt_t tx;
     } d;
 } sentinel_msg_t;
 

@@ -104,6 +104,13 @@
                     </div>
                     <div class="control-group">
                         <label class="toggle">
+                            <input type="checkbox" id="s3_ism_tx_enabled">
+                            <span class="slider"></span>
+                        </label>
+                        <span class="label-text">S3 2.4 GHz ISM TX (Symbiosis)</span>
+                    </div>
+                    <div class="control-group">
+                        <label class="toggle">
                             <input type="checkbox" id="airtime_adaptive">
                             <span class="slider"></span>
                         </label>
@@ -264,10 +271,13 @@
             </div>
 
             <div class="card sentinel-card">
-                <h2>S3 SDR Sentinel <span id="sentinel-badge" class="badge-zero">offline</span></h2>
+                <h2>Aether RF Symbiosis (C6 ↔ S3) <span id="sentinel-badge" class="badge-zero">offline</span></h2>
                 <div class="stat-row"><span>Crystal Calib</span><span class="stat-value" id="sent-xtal">—</span></div>
-                <div class="stat-row"><span>LTE Ready</span><span class="stat-value" id="sent-lte">no</span></div>
+                <div class="stat-row"><span>LTE Ready (RX-only)</span><span class="stat-value" id="sent-lte">no</span></div>
                 <div class="stat-row"><span>Rx / CRC Err</span><span class="stat-value" id="sent-frames">0 / 0</span></div>
+                <div class="stat-row"><span>Bistatic RF Sense</span><span class="stat-value" id="sent-bistatic">—</span></div>
+                <div class="stat-row"><span>Closed-Loop Self-Test</span><span class="stat-value" id="sent-selftest">—</span></div>
+                <div class="stat-row"><span>S3 ISM TX (CFO / CSS / Bi)</span><span class="stat-value" id="sent-tx-counts">0 / 0 / 0</span></div>
                 <div style="margin-top:0.75rem;">
                     <div style="font-size:0.8rem;color:#a1a1aa;margin-bottom:0.25rem;" id="sent-spec-label">Wideband RF Spectrum (waiting for S3…)</div>
                     <div id="spec-bars" class="spec-bars"></div>
@@ -278,6 +288,9 @@
                     <button id="btn-sent-scan" class="btn" type="button">Scan LTE Now</button>
                     <button id="btn-sent-spec" class="btn" type="button">Sweep RF</button>
                     <button id="btn-sent-safe" class="btn" type="button">Mark Safe</button>
+                    <button id="btn-sent-bistatic" class="btn" type="button">Bistatic Ping</button>
+                    <button id="btn-sent-selftest" class="btn" type="button">RF Self-Test</button>
+                    <button id="btn-sent-css" class="btn" type="button">CSS Alert</button>
                 </div>
                 <p id="sent-cmd-status" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;min-height:1em;"></p>
                 <details class="trusted-box" open style="margin-top:0.5rem;">

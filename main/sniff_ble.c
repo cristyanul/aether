@@ -3,6 +3,8 @@
 #include "tracker_id.h"
 #include "config.h"
 #include "fingerprint.h"
+#include "sdr_tx_core.h"
+#include "sentinel_uart.h"
 #include "world_sensor.h"
 #include "esp_log.h"
 #include "host/ble_gap.h"
@@ -30,8 +32,17 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     data = d->data;
     len  = d->length_data;
 
-    // Passive World-of-Tech & BLE RemoteID drone sensing (always on).
+    // Intercept S3↔C6 symbiosis frames before polluting follower/world/drone tables.
     if (len > 0 && data) {
+        uint16_t b_seq = 0;
+        uint8_t  b_gain = 0, b_flags = 0;
+        if (sdr_tx_parse_bistatic_ad(data, len, &b_seq, &b_gain, &b_flags)) {
+            sentinel_on_bistatic_pilot(b_seq, b_gain, rssi);
+            return 0;
+        }
+        if (sdr_tx_is_selftest_rid(data, len)) {
+            if (sentinel_on_selftest_rid(rssi)) return 0;
+        }
         world_sensor_on_ble(addr->val, rssi, data, len);
     }
 

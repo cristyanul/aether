@@ -52,6 +52,7 @@ run drone   test/drone_detect_test.c main/drone_detect.c main/sentinel_proto.c
 run tech    test/tech_sensor_test.c  main/tech_sensor.c main/tracker_id.c
 run cfocore test/cfo_core_test.c     main/cfo_core.c
 run pcaprng test/pcap_ring_test.c    main/pcap_ring.c
+run sdrtx   test/sdr_tx_core_test.c  main/sdr_tx_core.c main/cfo_core.c
 
 echo
 if [ "$fail" -ne 0 ]; then

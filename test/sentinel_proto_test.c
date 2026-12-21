@@ -85,6 +85,18 @@ int main(void)
     assert(m.kind == SENT_MSG_VTX);
     assert(m.d.vtx.mhz == 5800 && m.d.vtx.bw_mhz == 20 && m.d.vtx.peak_dbm == -48 && m.d.vtx.kind == 1);
 
+    // 8c. Extended HB with TX caps & TX packet counter
+    make_framed(frame, sizeof(frame), "HB,200,2,500,39,1,15,42");
+    assert(sentinel_parse_line(frame, &m));
+    assert(m.kind == SENT_MSG_HB);
+    assert(m.d.hb.tx_caps == 15 && m.d.hb.tx_pkts == 42);
+
+    // 8d. TX event message
+    make_framed(frame, sizeof(frame), "TX,1,2402,3,-12500");
+    assert(sentinel_parse_line(frame, &m));
+    assert(m.kind == SENT_MSG_TX);
+    assert(m.d.tx.kind == 1 && m.d.tx.mhz == 2402 && m.d.tx.gain == 3 && m.d.tx.cfo_hz == -12500);
+
     // 9. Unknown message type & empty line
     assert(!sentinel_parse_line("", &m));
     assert(!sentinel_parse_line("FOO,1,2", &m));
