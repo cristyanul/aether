@@ -21,7 +21,8 @@ extern "C" {
 
 typedef struct {
     uint8_t  mac[6];      // most significant byte first
-    int32_t  cfo_hz;      // transmitter minus receiver LO, before any LO correction
+    int32_t  cfo_hz;      // transmitter minus receiver LO, before any LO correction; taken at the middle
+                          // of the symbols used, which matters when the carrier drifts
     uint16_t sigma_hz;    // 1-sigma error predicted from the fit residual and length
     int8_t   rssi_dbm;
     uint8_t  channel;     // 37, 38 or 39
@@ -54,8 +55,8 @@ typedef struct {
 void cfo_agg_init(cfo_agg_t *a);
 // Inverse-variance average per MAC. Returns true and fills *out when this device should be reported:
 // its first hit, then at most once per 5000 ms. When full, the device seen longest ago is replaced.
-// A crystal offset is a fraction of the carrier, so in *out cfo_hz and sigma_hz refer to CFO_REF_MHZ,
-// so values from different channels compare directly.
+// A crystal offset is a fraction of the carrier, so cfo_hz and sigma_hz in *out are scaled to
+// CFO_REF_MHZ. That makes values heard on different channels directly comparable.
 bool cfo_agg_add(cfo_agg_t *a, const cfo_hit_t *h, uint32_t now_ms, cfo_hit_t *out);
 
 #ifdef __cplusplus

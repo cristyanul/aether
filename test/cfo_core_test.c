@@ -24,6 +24,7 @@ typedef struct {
     int     nbits;
     uint8_t mac[6];      // most significant byte first
     double  cfo, h, t0;  // Hz, modulation index, start of the first symbol in seconds
+    double  rate, mid;   // linear drift in Hz/s; cfo is the offset `mid` seconds after t0
     double  cum[MAX_BITS + 1];
 } pkt_t;
 
@@ -64,6 +65,7 @@ static void make_packet(pkt_t *p, uint8_t ch, int data_len)
     for (int i = 0; i < k; i++) p->cum[i + 1] = p->cum[i] + (p->bit[i] ? 1 : -1);
     p->cfo = (urand() * 2 - 1) * 100e3;
     p->h = 0.45 + 0.1 * urand();
+    p->rate = p->mid = 0;
 }
 
 // Integral of the BT 0.5 Gaussian-filtered unit symbol pulse, from minus infinity to x symbols.
@@ -89,7 +91,8 @@ static void add_packet(double *re, double *im, size_t n, double fs, const pkt_t 
         int first = m >= 2 ? m - 2 : 0;
         double a = p->cum[first];
         for (int k = first; k <= m + 2 && k < p->nbits; k++) a += (p->bit[k] ? 1 : -1) * pulse_int(x - k);
-        double ph = PI * p->h * a + 2 * PI * (p->cfo + off_hz) * t + ph0;
+        double tm = t - p->t0 - p->mid;
+        double ph = PI * p->h * a + 2 * PI * (p->cfo + off_hz) * t + PI * p->rate * tm * tm + ph0;
         re[s] += amp * cos(ph);
         im[s] += amp * sin(ph);
     }
@@ -119,13 +122,13 @@ static cfo_work_t *s_work;
 
 static void clear(void) { memset(s_re, 0, sizeof(s_re)); memset(s_im, 0, sizeof(s_im)); }
 
-// Frequency Cramer-Rao bound of this packet, seen in a window of n samples at 4 MS/s, with phase,
-// frequency, modulation index and symbol timing all unknown.
+// Cramer-Rao bound of this packet's offset at p->mid, seen in a window of n samples at 4 MS/s, with
+// phase, frequency, modulation index, symbol timing and linear drift all unknown.
 static double packet_bound_hz(const pkt_t *p, size_t n, double snr_db)
 {
     const double sg = sqrt(log(2.0)) / (2 * PI * 0.5);
-    double m[4][5] = { { 0 } };              // Fisher matrix, and the unit vector of the frequency
-    m[1][4] = 1;
+    double m[5][6] = { { 0 } };              // Fisher matrix, and the unit vector of the frequency
+    m[1][5] = 1;
     for (size_t s = 0; s < n; s++) {
         double t = s / 4.0, x = t - p->t0 * 1e6;            // us, symbols
         if (x < 0 || x >= p->nbits) continue;
@@ -136,19 +139,20 @@ static double packet_bound_hz(const pkt_t *p, size_t n, double snr_db)
             data += a * pulse_int(x - k);
             slope += a * 0.5 * (erf((x - k) / (sqrt(2.0) * sg)) - erf((x - k - 1) / (sqrt(2.0) * sg)));
         }
-        // derivatives of the phase by: phase, frequency (MHz), index, timing (symbols)
-        double d[4] = { 1, 2 * PI * t, PI * data, -PI * p->h * slope };
-        for (int i = 0; i < 4; i++)
-            for (int j = 0; j < 4; j++) m[i][j] += d[i] * d[j] * pow(10, snr_db / 10) / 2;   // A^2 / var
+        // derivatives of the phase by: phase, frequency (MHz), index, timing (symbols), drift (MHz/us)
+        double tm = x - p->mid * 1e6;
+        double d[5] = { 1, 2 * PI * tm, PI * data, -PI * p->h * slope, PI * tm * tm };
+        for (int i = 0; i < 5; i++)
+            for (int j = 0; j < 5; j++) m[i][j] += d[i] * d[j] * pow(10, snr_db / 10) / 2;   // A^2 / var
     }
-    for (int i = 0; i < 4; i++) {            // Gauss-Jordan; the matrix is positive definite
-        for (int r = 0; r < 4; r++) {
+    for (int i = 0; i < 5; i++) {            // Gauss-Jordan; the matrix is positive definite
+        for (int r = 0; r < 5; r++) {
             if (r == i) continue;
             double f = m[r][i] / m[i][i];
-            for (int j = i; j < 5; j++) m[r][j] -= f * m[i][j];
+            for (int j = i; j < 6; j++) m[r][j] -= f * m[i][j];
         }
     }
-    return sqrt(m[1][4] / m[1][1]) * 1e6;
+    return sqrt(m[1][5] / m[1][1]) * 1e6;
 }
 
 // Tone of known phase pattern: n samples at 1 MS/s. Not the bound for these packets: their modulation
@@ -160,9 +164,12 @@ static double bound_known_index_hz(double snr_db, double n)
 }
 
 // One packet at a random place in a 4 MS/s window. cut: the window ends right after the address.
-static size_t one_window(pkt_t *p, int data_len, double snr, bool cut)
+// drift: the carrier moves linearly, by up to this many Hz in the 376 us of the longest packet.
+static size_t one_window(pkt_t *p, int data_len, double snr, bool cut, double drift)
 {
     make_packet(p, 37, data_len);
+    p->mid = (cut ? 104 : p->nbits) / 2.0 * 1e-6;     // middle of the symbols the receiver uses
+    if (drift > 0) p->rate = (urand() * 2 - 1) * drift / 376e-6;
     double start = 1000 + 4 * urand();      // samples
     p->t0 = start / 4e6;
     size_t n = cut ? (size_t)ceil(start + 104 * 4) : (size_t)ceil(start + p->nbits * 4) + 200;
@@ -175,13 +182,13 @@ static size_t one_window(pkt_t *p, int data_len, double snr, bool cut)
 }
 
 static void stat_case(int trials, int data_len, double snr, bool cut, int sym,
-                      int min_found, double max_ratio)
+                      int min_found, double max_ratio, double drift)
 {
     int found = 0;
     double se = 0, sn = 0, sb = 0, sr = 0;
     for (int i = 0; i < trials; i++) {
         pkt_t p;
-        size_t n = one_window(&p, data_len, snr, cut);
+        size_t n = one_window(&p, data_len, snr, cut, drift);
         cfo_hit_t h[4];
         int nh = cfo_scan_ble(s_iq, n, 37, h, 4, s_work);
         for (int k = 0; k < nh; k++) assert(memcmp(h[k].mac, p.mac, 6) == 0);   // never a wrong MAC
@@ -198,8 +205,8 @@ static void stat_case(int trials, int data_len, double snr, bool cut, int sym,
     }
     double rmse = sqrt(se / found), norm = sqrt(sn / found);
     double bound = sqrt(sb / found), ratio = sqrt(sr / found);    // ratio: RMS of error / own bound
-    printf("cfo: snr=%.0f n=%d rmse=%.1f bound_known_index=%.1f bound=%.1f ratio=%.2f found=%d/%d err/sigma=%.2f\n",
-           snr, sym, rmse, bound_known_index_hz(snr, sym), bound, ratio, found, trials, norm);
+    printf("cfo: snr=%.0f n=%d rmse=%.1f bound_known_index=%.1f bound=%.1f ratio=%.2f found=%d/%d err/sigma=%.2f"
+           " drift=%.0f\n", snr, sym, rmse, bound_known_index_hz(snr, sym), bound, ratio, found, trials, norm, drift);
     assert(found >= min_found);
     assert(ratio <= max_ratio);
     assert(norm >= 0.5 && norm <= 2.0);
@@ -234,6 +241,87 @@ static void test_bad_crc_dropped(void)
     quantise(s_re, s_im, 3000, s_iq, 32768);
     cfo_hit_t h[4];
     assert(cfo_scan_ble(s_iq, 3000, 37, h, 4, s_work) == 0);
+}
+
+// A few samples short of the whole PDU: no CRC to check, so the header and address path takes it.
+static void test_just_short(void)
+{
+    int found = 0;
+    for (int i = 0; i < 100; i++) {
+        pkt_t p;
+        make_packet(&p, 37, i % 32);
+        double start = 1000 + 4 * urand();
+        p.t0 = start / 4e6;
+        size_t n = (size_t)ceil(start + p.nbits * 4) - 4;
+        clear();
+        add_packet(s_re, s_im, n, 4e6, &p, 0, 2000);
+        add_noise(s_re, s_im, n, 4e6, 2000, 20);
+        quantise(s_re, s_im, n, s_iq, 32768);
+        cfo_hit_t h[4];
+        int nh = cfo_scan_ble(s_iq, n, 37, h, 4, s_work);
+        for (int k = 0; k < nh; k++) assert(!h[k].crc_ok && memcmp(h[k].mac, p.mac, 6) == 0);
+        found += nh == 1;
+    }
+    printf("cfo: 4 samples short, found=%d/100\n", found);
+    assert(found >= 98);
+}
+
+// Scans exactly n samples of a buffer of that size, so a sanitiser sees any read past it.
+static int scan_exact(size_t n, const pkt_t *p)
+{
+    int16_t *iq = malloc(n ? n * 2 * sizeof(*iq) : 1);
+    assert(iq != NULL);
+    memcpy(iq, s_iq, n * 2 * sizeof(*iq));
+    cfo_hit_t h[4];
+    int nh = cfo_scan_ble(iq, n, 37, h, 4, s_work);
+    for (int k = 0; k < nh; k++) assert(memcmp(h[k].mac, p->mac, 6) == 0);
+    free(iq);
+    return nh;
+}
+
+static void test_edges(void)
+{
+    static const size_t len[] = { 0, 1, 411, 412, 413, 414, 415, 416, 417, 4607, 4608, 4609, 9000 };
+    pkt_t p;
+    for (size_t i = 0; i < sizeof(len) / sizeof(len[0]); i++) {
+        make_packet(&p, 37, 0);
+        p.t0 = 2 / 4e6;
+        clear();
+        add_packet(s_re, s_im, 9000, 4e6, &p, 0, 2000);
+        add_noise(s_re, s_im, 9000, 4e6, 2000, 20);
+        quantise(s_re, s_im, 9000, s_iq, 32768);
+        scan_exact(len[i], &p);
+    }
+
+    // The window starts inside the packet: preamble, then access address, then more are gone.
+    for (int cut = 1; cut <= 400; cut += 3) {
+        make_packet(&p, 37, 5);
+        p.t0 = -cut / 4e6;
+        clear();
+        add_packet(s_re, s_im, 1500, 4e6, &p, 0, 2000);
+        add_noise(s_re, s_im, 1500, 4e6, 2000, 20);
+        quantise(s_re, s_im, 1500, s_iq, 32768);
+        scan_exact(1500, &p);
+    }
+
+    // Header byte 0 and length that no AdvA-first legacy PDU has.
+    static const uint8_t bad[][2] = {
+        { 0x42, 0 }, { 0x42, 5 }, { 0x42, 38 }, { 0x42, 63 }, { 0x42, 255 }, { 0x40, 5 },
+        { 0x41, 6 }, { 0x41, 13 }, { 0x43, 12 }, { 0x45, 34 }, { 0x47, 20 }, { 0x4F, 20 },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        make_packet(&p, 37, 0);
+        uint16_t flip = (uint16_t)((0x42 ^ bad[i][0]) | ((6 ^ bad[i][1]) << 8));   // whitening is XOR
+        for (int k = 0; k < 16; k++) p.bit[40 + k] ^= (flip >> k) & 1u;
+        for (int k = 0; k < p.nbits; k++) p.cum[k + 1] = p.cum[k] + (p.bit[k] ? 1 : -1);
+        p.t0 = 500 / 4e6;
+        clear();
+        add_packet(s_re, s_im, 3000, 4e6, &p, 0, 2000);
+        add_noise(s_re, s_im, 3000, 4e6, 2000, 20);
+        quantise(s_re, s_im, 3000, s_iq, 32768);
+        assert(scan_exact(3000, &p) == 0);
+    }
+    printf("cfo: edges ok\n");
 }
 
 static void test_two_in_a_row(void)
@@ -348,14 +436,18 @@ int main(void)
 {
     s_work = malloc(cfo_work_size());
     assert(s_work != NULL);
-    stat_case(500,  0, 20, true,  104, 495, 1.2);
-    stat_case(500,  0, 12, true,  104, 450, 1.3);
-    stat_case(300, 31, 20, false, 376, 294, 1.2);
+    stat_case(500,  0, 20, true,  104, 495, 1.2, 0);
+    stat_case(500,  0, 12, true,  104, 450, 1.3, 0);
+    stat_case(300, 31, 20, false, 376, 294, 1.2, 0);
+    stat_case(300, 31, 20, false, 376, 294, 1.2, 5000);
+    stat_case(500,  0, 20, true,  104, 495, 1.2, 5000);
     test_noise();
     test_bad_crc_dropped();
     test_two_in_a_row();
     test_ddc();
     test_agg();
+    test_just_short();
+    test_edges();
     free(s_work);
     printf("OK\n");
     return 0;

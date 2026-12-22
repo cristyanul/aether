@@ -2,7 +2,8 @@
 //
 // Search and bit decisions only have to find the bits. The offset itself comes from a least-squares
 // fit of the unfiltered samples against the waveform rebuilt from those bits, so no receive filter
-// biases it: it is the maximum-likelihood estimate with modulation index and symbol timing unknown.
+// biases it: it is the maximum-likelihood estimate with modulation index, symbol timing and linear
+// carrier drift unknown.
 
 #include "cfo_core.h"
 
@@ -223,8 +224,8 @@ static int aa_match(const float *disc, int s, float *level, float *contrast)
         if ((BLE_ADV_AA >> k) & 1u) one += disc[s + SPS * k];
         else zero += disc[s + SPS * k];
     }
-    one /= (float)AA_ONES;
-    zero /= (float)(32 - AA_ONES);
+    one *= 1.0f / (float)AA_ONES;            // constants: the compiler folds them, no run-time divide
+    zero *= 1.0f / (float)(32 - AA_ONES);
     *contrast = one - zero;
     *level = 0.5f * (one + zero);
     if (*contrast < 1.0f) return 32;          // about 2.6 rad for BLE, near 0 for a plain carrier
@@ -278,7 +279,7 @@ typedef struct {
     float f;          // carrier offset, cycles per symbol (MHz)
     float g;          // modulation index over 0.5
     float t0;         // sample index where symbol 0 starts
-    float var_f;      // predicted variance of f
+    float var_f;      // predicted variance of f, the offset at the middle of the symbols used
     float res_var;    // residual phase variance, rad^2
     float res_max;    // largest residual, rad
     float power;      // mean |iq|^2 over the samples used
@@ -344,9 +345,23 @@ static void sum_bits(cfo_work_t *w, int nsym)
     for (int k = 0; k < nsym; k++) w->cum[k + 1] = (int16_t)(w->cum[k] + (w->bit[k] ? 1 : -1));
 }
 
-// One Gauss-Newton step of phase = c + 2 pi f t + g * data(t - timing). Demodulates with the current
-// estimate, sums each symbol (coherently: the leftover rotation is small), fits the unwrapped block
-// phases against [1, t, data, d data/dt] and updates f, g and the timing.
+// The fit's columns for block b, each centred by mean[]: time, data phase, its slope (symbol timing)
+// and time squared (drift). Time runs over -0.5..0.5 to keep float sums well conditioned, and is zero
+// in the middle, so the linear coefficient is the offset there whatever the drift.
+#define FIT_COLS 4
+
+static void fit_row(const cfo_work_t *w, int b, int nb, const float *mean, float *x)
+{
+    float t = ((float)b - 0.5f * (float)(nb - 1)) / (float)nb;
+    x[0] = t - mean[0];
+    x[1] = w->ref[b] - mean[1];
+    x[2] = w->dref[b] - mean[2];
+    x[3] = t * t - mean[3];
+}
+
+// One Gauss-Newton step of phase = c + 2 pi (f t + drift t^2 / 2) + g * data(t - timing). Demodulates
+// with the current estimate, sums each symbol (coherently: the leftover rotation is small), fits the
+// unwrapped block phases and updates f, g and the timing.
 static bool fit_step(const int16_t *iq, int n, int nsym, cfo_work_t *w, fit_t *ft)
 {
     // Half a symbol is left out at both ends, where unknown neighbours and the power ramp act.
@@ -361,7 +376,7 @@ static bool fit_step(const int16_t *iq, int n, int nsym, cfo_work_t *w, fit_t *f
     make_grid(&g, ft->t0, n0);
 
     float prev = 0.0f, power = 0.0f;
-    float mt = 0.0f, mr = 0.0f, md = 0.0f, my = 0.0f;
+    float my = 0.0f;
     for (int b = 0; b < nb; b++) {
         float yr = 0.0f, yi = 0.0f, rsum = 0.0f, dsum = 0.0f;
         for (int i = 0; i < SPS; i++) {
@@ -379,41 +394,55 @@ static bool fit_step(const int16_t *iq, int n, int nsym, cfo_work_t *w, fit_t *f
         w->ph[b] = prev;
         w->ref[b] = rsum / (float)SPS;
         w->dref[b] = dsum / (float)SPS;
-        mt += (float)b;
-        mr += w->ref[b];
-        md += w->dref[b];
         my += prev;
     }
-    mt /= (float)nb;
-    mr /= (float)nb;
-    md /= (float)nb;
     my /= (float)nb;
 
-    // Normal equations on centred columns, which removes the constant.
-    float tt = 0, tr = 0, td = 0, rr = 0, rd = 0, dd = 0, ty = 0, ry = 0, dy = 0;
+    float mean[FIT_COLS] = { 0 }, x[FIT_COLS];
+    const float zero[FIT_COLS] = { 0 };
     for (int b = 0; b < nb; b++) {
-        float t = (float)b - mt, r = w->ref[b] - mr, d = w->dref[b] - md, y = w->ph[b] - my;
-        tt += t * t; tr += t * r; td += t * d; rr += r * r; rd += r * d; dd += d * d;
-        ty += t * y; ry += r * y; dy += d * y;
+        fit_row(w, b, nb, zero, x);
+        for (int i = 0; i < FIT_COLS; i++) mean[i] += x[i] / (float)nb;
     }
-    float i11 = rr * dd - rd * rd, i12 = td * rd - tr * dd, i13 = tr * rd - td * rr;
-    float i22 = tt * dd - td * td, i23 = tr * td - tt * rd, i33 = tt * rr - tr * tr;
-    float det = tt * i11 + tr * i12 + td * i13;
-    if (!(det > 1e-6f * tt * rr * dd)) return false;
-    float ct = (i11 * ty + i12 * ry + i13 * dy) / det;
-    float cr = (i12 * ty + i22 * ry + i23 * dy) / det;
-    float cd = (i13 * ty + i23 * ry + i33 * dy) / det;
+
+    // Normal equations on centred columns, which removes the constant. The two right-hand sides give
+    // the coefficients and the time column of the inverse, for the variance.
+    float m[FIT_COLS][FIT_COLS + 2] = { { 0 } };
+    for (int b = 0; b < nb; b++) {
+        fit_row(w, b, nb, mean, x);
+        for (int i = 0; i < FIT_COLS; i++) {
+            for (int j = 0; j < FIT_COLS; j++) m[i][j] += x[i] * x[j];
+            m[i][FIT_COLS] += x[i] * (w->ph[b] - my);
+        }
+    }
+    m[0][FIT_COLS + 1] = 1.0f;
+    float diag[FIT_COLS];
+    for (int i = 0; i < FIT_COLS; i++) diag[i] = m[i][i];
+    for (int i = 0; i < FIT_COLS; i++) {          // Gauss-Jordan, no pivoting: positive definite
+        if (!(m[i][i] > 1e-4f * diag[i])) return false;       // a column the others already explain
+        for (int r = 0; r < FIT_COLS; r++) {
+            if (r == i) continue;
+            float k = m[r][i] / m[i][i];
+            for (int j = i; j < FIT_COLS + 2; j++) m[r][j] -= k * m[i][j];
+        }
+    }
+    float coef[FIT_COLS];
+    for (int i = 0; i < FIT_COLS; i++) coef[i] = m[i][FIT_COLS] / m[i][i];
 
     float sse = 0.0f, rmax = 0.0f;
     for (int b = 0; b < nb; b++) {
-        float e = w->ph[b] - my - ct * ((float)b - mt) - cr * (w->ref[b] - mr) - cd * (w->dref[b] - md);
+        fit_row(w, b, nb, mean, x);
+        float e = w->ph[b] - my;
+        for (int i = 0; i < FIT_COLS; i++) e -= coef[i] * x[i];
         sse += e * e;
         if (fabsf(e) > rmax) rmax = fabsf(e);
     }
 
-    ft->res_var = sse / (float)(nb - 4);
+    float ct = coef[0] / (float)nb, cr = coef[1], cd = coef[2];      // ct: radians per symbol
+    ft->res_var = sse / (float)(nb - FIT_COLS - 1);
     ft->res_max = rmax;
-    ft->var_f = ft->res_var * i11 / det / (4.0f * PI_F * PI_F);
+    ft->var_f = ft->res_var * (m[0][FIT_COLS + 1] / m[0][0]) / ((float)nb * (float)nb)
+                / (4.0f * PI_F * PI_F);
     ft->power = power / (float)(nb * SPS);
     ft->f += ct / (2.0f * PI_F);
     float shift = -cd / (ft->g + cr);             // symbols
@@ -497,7 +526,8 @@ static int decode(const int16_t *iq, int n, int s, float level, uint8_t channel,
     if (!header_ok(pdu[0], pdu[1])) return 0;
 
     int len = pdu[1], nsym = HDR_SYM + 8 * (2 + len + 3);
-    bool whole = t0 + (float)(nsym * SPS) <= (float)(n + SPS);
+    // About one sample of slack for the coarse timing. Anything shorter goes the header-only way.
+    bool whole = t0 + (float)(nsym * SPS) <= (float)(n + 1);
     if (whole) {
         for (int k = ADDR_END_SYM; k < nsym; k++) w->bit[k] = decide_bit(iq, n, &w->tmpl, k);
         pack_bits(&w->bit[HDR_SYM], 2 + len + 3, pdu);
