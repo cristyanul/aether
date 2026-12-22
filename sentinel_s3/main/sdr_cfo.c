@@ -53,18 +53,24 @@ static void read_span(const void *span, size_t from, size_t n, uint32_t *out)
 void sdr_cfo_dwell(uint32_t budget_ms, sdr_cfo_cb_t cb)
 {
     static uint32_t rest_us;             // listened, not yet a whole millisecond
+    static bool tuned;                   // the last tune to 2414 MHz succeeded
     if (!s_work) return;
     int64_t end = esp_timer_get_time() + (int64_t)budget_ms * 1000;
 
     // Every other user of the radio tunes elsewhere, so 2414 MHz still set means gain and filter are
-    // ours too. Skipping the two retunes saves several milliseconds of each dwell.
-    if (esp_sdr_get_freq() != CFO_LO_MHZ) {
+    // ours too. Skipping the two retunes saves several milliseconds of each dwell. The driver records
+    // the frequency even when tuning fails, hence the flag.
+    if (!tuned || esp_sdr_get_freq() != CFO_LO_MHZ) {
         esp_sdr_fofs_khz = 0;
-        (void)esp_sdr_rx_set_gain(ESP_SDR_RX_GAIN_AUTO);
-        (void)esp_sdr_rx_set_lpf(CFO_LPF);
-        (void)esp_sdr_set_freq(CFO_LO_MHZ);
+        tuned = esp_sdr_rx_set_gain(ESP_SDR_RX_GAIN_AUTO) == 0 && esp_sdr_rx_set_lpf(CFO_LPF) == 0 &&
+                esp_sdr_set_freq(CFO_LO_MHZ) == 0;
+        if (!tuned) {
+            vTaskDelay(pdMS_TO_TICKS(budget_ms));                 // nothing to measure: wait it out
+            return;
+        }
     }
     int32_t lo_err = esp_sdr_get_lo_residual_hz();               // LO minus 2414 MHz
+    int32_t xtal_ppb = esp_sdr_get_freq_corr_ppb();
 
     do {
         struct esp_sdr_rx_span span;
@@ -85,7 +91,7 @@ void sdr_cfo_dwell(uint32_t budget_ms, sdr_cfo_cb_t cb)
             int found = cfo_scan_ble(c ? s_ch38 : s_ch37, n, (uint8_t)(37 + c), hit, HITS_MAX, s_work);
             s_hits += (uint32_t)found;
             for (int i = 0; i < found; i++) {
-                hit[i].cfo_hz += lo_err;
+                hit[i].cfo_hz += cfo_rx_correction_hz(hit[i].channel, lo_err, xtal_ppb);
                 if (cb) cb(&hit[i]);
             }
         }

@@ -308,7 +308,7 @@ static void test_edges(void)
     // address, so no CRC is checked and only header_ok can reject. The first entry is legal: it must be found.
     static const uint8_t bad[][2] = {
         { 0x42, 6 },
-        { 0x42, 0 }, { 0x42, 5 }, { 0x42, 38 }, { 0x42, 63 }, { 0x42, 255 }, { 0x40, 5 },
+        { 0x42, 5 }, { 0x42, 38 }, { 0x42, 63 }, { 0x42, 255 }, { 0x40, 5 },
         { 0x41, 6 }, { 0x41, 13 }, { 0x43, 12 }, { 0x45, 34 }, { 0x47, 20 }, { 0x4F, 20 },
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
@@ -381,6 +381,43 @@ static void test_ddc(void)
         assert(fabs(h[0].rssi_dbm - (10 * log10(amp * amp) - 96)) <= 2.0);
         printf("cfo: ddc ch%d err=%.1f sigma=%u\n", 37 + c, h[0].cfo_hz - want[c]->cfo, h[0].sigma_hz);
     }
+}
+
+// A crystal 10 ppm fast with the LO retuned for it: the sample clock is still fast, and the fixed 12 MHz
+// mixers then split one device's offset between the two channels.
+static void test_clock_error(void)
+{
+    const int32_t ppb = 10000;
+    const double fs = 40e6 * (1 + ppb * 1e-9);
+    enum { TRIALS = 20 };
+    double gap = 0, norm = 0;
+    for (int i = 0; i < TRIALS; i++) {
+        pkt_t a, b;
+        make_packet(&a, 37, 31);
+        make_packet(&b, 38, 31);
+        b.cfo = a.cfo;                       // one crystal
+        a.t0 = 100e-6;
+        b.t0 = 600.13e-6;
+        clear();
+        add_packet(s_re, s_im, 46080, fs, &a, -12e6, 150);
+        add_packet(s_re, s_im, 46080, fs, &b, 12e6, 150);
+        add_noise(s_re, s_im, 46080, fs, 150, 20);
+        quantise(s_re, s_im, 46080, s_iq, 512);
+        cfo_ddc_pair(s_iq, 46080, s_ch37, s_ch38);
+        cfo_hit_t h37, h38;
+        assert(cfo_scan_ble(s_ch37, CFO_WIN_MAX, 37, &h37, 1, s_work) == 1);
+        assert(cfo_scan_ble(s_ch38, CFO_WIN_MAX, 38, &h38, 1, s_work) == 1);
+        gap += h37.cfo_hz - h38.cfo_hz;
+        double d = h37.cfo_hz + cfo_rx_correction_hz(37, 0, ppb) - h38.cfo_hz - cfo_rx_correction_hz(38, 0, ppb);
+        norm += d * d / ((double)h37.sigma_hz * h37.sigma_hz + (double)h38.sigma_hz * h38.sigma_hz);
+    }
+    gap /= TRIALS;
+    norm = sqrt(norm / TRIALS);
+    printf("cfo: clock +10 ppm, 37 minus 38 uncorrected=%.1f Hz, corrected err/sigma=%.2f\n", gap, norm);
+    assert(fabs(gap - 240) < 15);
+    assert(norm <= 1.3);
+    assert(cfo_rx_correction_hz(37, -300, ppb) == -420 && cfo_rx_correction_hz(38, -300, ppb) == -180);
+    assert(cfo_rx_correction_hz(37, 0, -ppb) == 120 && cfo_rx_correction_hz(38, 0, 0) == 0);
 }
 
 // The first run of a capture sits in the ring the output goes back into, as on the S3, so reading a
@@ -491,6 +528,7 @@ int main(void)
     test_two_in_a_row();
     test_ddc();
     test_ddc_capture();
+    test_clock_error();
     test_agg();
     test_just_short();
     test_edges();

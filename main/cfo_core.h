@@ -44,6 +44,12 @@ typedef void (*cfo_read_fn)(const void *ctx, size_t from, size_t n, uint32_t *ou
 size_t cfo_ddc_capture(cfo_read_fn read, const void *ctx, size_t count, uint32_t *ring, uint32_t start,
                        int16_t *ch37_iq, int16_t *ch38_iq);
 
+// What to add to an offset measured on channel 37 or 38 of cfo_ddc_pair to make it relative to the true
+// channel centre. lo_err_hz: LO minus 2414 MHz. xtal_ppb: crystal error, positive when fast. Retuning
+// corrects the LO only: the 40 MS/s sample clock keeps the error, so the fixed 12 MHz mixers miss by
+// 12 MHz * ppb, in opposite directions on the two channels.
+int32_t cfo_rx_correction_hz(uint8_t channel, int32_t lo_err_hz, int32_t xtal_ppb);
+
 typedef struct cfo_work cfo_work_t;           // scratch, about CFO_WIN_MAX floats per array; caller allocates once
 size_t cfo_work_size(void);
 

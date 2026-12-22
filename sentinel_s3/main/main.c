@@ -655,6 +655,8 @@ void app_main(void)
 
     xTaskCreatePinnedToCore(rx_task, "sent_rx", 4096, NULL, 5, NULL, 0);
     xTaskCreatePinnedToCore(hb_task, "sent_hb", 4096, NULL, 4, NULL, 0);
-    // Largest frame on the SDR task's path: cfo_ddc_capture, 1.5 KB (CMake fails a build above 2 KB).
+    // The large frames on this task's path are in the vendor's LTE code: pdsch_decode 3184 bytes,
+    // esp_sdr_cell_regs_build 2944, pdcch_candidate 2592, mib_decode_once 2512. The deepest direct-call
+    // path (SIB1 decode) adds up to 7936. CMake's 2 KB frame check covers only the files of this project.
     xTaskCreatePinnedToCore(sdr_task, "sent_sdr", 16384, NULL, 4, NULL, 1);
 }

@@ -22,7 +22,7 @@
 #define GATE_BLOCKS   (CFO_WIN_MAX / GATE_BLK)
 #define GATE_RATIO    1.75f
 #define FIR_HALF      5
-#define TURN_STEPS    1024
+#define TURN_STEPS    512
 #define TAIL_MARGIN   0.9f                  // see tail_bits_ok
 
 typedef struct {
@@ -81,6 +81,15 @@ void cfo_ddc_pair(const int16_t *raw_iq, size_t n, int16_t *ch37_iq, int16_t *ch
     }
 }
 
+// One I,Q pair as one word, stored directly: the S3 build turns a 4-byte memcpy into a call.
+static inline uint32_t pack_iq(const int16_t *iq) { return (uint16_t)iq[0] | (uint32_t)(uint16_t)iq[1] << 16; }
+
+static inline void unpack_iq(uint32_t v, int16_t *iq)
+{
+    iq[0] = (int16_t)v;
+    iq[1] = (int16_t)(v >> 16);
+}
+
 size_t cfo_ddc_capture(cfo_read_fn read, const void *ctx, size_t count, uint32_t *ring, uint32_t start,
                        int16_t *ch37_iq, int16_t *ch38_iq)
 {
@@ -99,27 +108,34 @@ size_t cfo_ddc_capture(cfo_read_fn read, const void *ctx, size_t count, uint32_t
         cfo_ddc_pair(raw, n, out37, out38);
         for (size_t k = 0; k < n / 10; k++) {
             size_t o = start + at / 5 + 2 * k;
-            memcpy(&ring[o % CFO_RING_WORDS], &out37[2 * k], sizeof(uint32_t));
-            memcpy(&ring[(o + 1) % CFO_RING_WORDS], &out38[2 * k], sizeof(uint32_t));
+            ring[o % CFO_RING_WORDS] = pack_iq(&out37[2 * k]);
+            ring[(o + 1) % CFO_RING_WORDS] = pack_iq(&out38[2 * k]);
         }
     }
     for (size_t i = 0; i < count / 10; i++) {                 // everything is read: the channels, apart
         size_t o = start + 2 * i;
-        memcpy(&ch37_iq[2 * i], &ring[o % CFO_RING_WORDS], sizeof(uint32_t));
-        memcpy(&ch38_iq[2 * i], &ring[(o + 1) % CFO_RING_WORDS], sizeof(uint32_t));
+        unpack_iq(ring[o % CFO_RING_WORDS], &ch37_iq[2 * i]);
+        unpack_iq(ring[(o + 1) % CFO_RING_WORDS], &ch38_iq[2 * i]);
     }
     return count / 10;
 }
 
+int32_t cfo_rx_correction_hz(uint8_t channel, int32_t lo_err_hz, int32_t xtal_ppb)
+{
+    int32_t clock = xtal_ppb * 12 / 1000;                     // 12 MHz * ppb / 1e9
+    return lo_err_hz + (channel == 37 ? -clock : clock);
+}
+
 // ---- tables ----------------------------------------------------------------
 
-static float s_cos[TURN_STEPS];
+// int16 to save static RAM on the S3. The amplitude is never used: derotated sums only give angles and ratios.
+static int16_t s_cos[TURN_STEPS];
 
 static void init_cos(void)
 {
-    if (s_cos[0] != 0.0f) return;
+    if (s_cos[0] != 0) return;
     for (int i = TURN_STEPS - 1; i >= 0; i--) {   // entry 0 last: it is the ready flag
-        s_cos[i] = cosf(2.0f * PI_F * (float)i / (float)TURN_STEPS);
+        s_cos[i] = (int16_t)lroundf(32767.0f * cosf(2.0f * PI_F * (float)i / (float)TURN_STEPS));
     }
 }
 
@@ -362,8 +378,8 @@ static void derotate(const int16_t *iq, int s, const fit_t *ft, float ph, float 
 {
     float turns = ft->f * (((float)s - ft->t0) / (float)SPS) + ft->g * ph / (2.0f * PI_F);
     int idx = (int)(turns * TURN_STEPS + 1048576.5f);      // the offset makes the cast round
-    float c = s_cos[idx & (TURN_STEPS - 1)];
-    float sn = s_cos[(idx - TURN_STEPS / 4) & (TURN_STEPS - 1)];
+    float c = (float)s_cos[idx & (TURN_STEPS - 1)];
+    float sn = (float)s_cos[(idx - TURN_STEPS / 4) & (TURN_STEPS - 1)];
     float x = (float)iq[2 * s], y = (float)iq[2 * s + 1];
     *yr += x * c + y * sn;
     *yi += y * c - x * sn;
