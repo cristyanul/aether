@@ -4,6 +4,7 @@
 #include "esp_log.h"
 #include "nvs.h"
 #include "config.h"
+#include "airtime_arb.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "mbedtls/md.h"
@@ -205,6 +206,13 @@ void swarm_init(void)
              SWARM_CHANNEL);
 }
 
+// Every broadcast leaves through here: Silent posture transmits nothing on its own.
+static esp_err_t swarm_send(const void *msg, size_t len)
+{
+    if (config_get()->posture == POSTURE_SILENT_SENSOR) return ESP_OK;
+    return esp_now_send(broadcast_mac, (const uint8_t *)msg, len);
+}
+
 void swarm_broadcast_persona(swarm_persona_t *persona)
 {
     if (!config_get()->swarm_enabled) {
@@ -218,7 +226,7 @@ void swarm_broadcast_persona(swarm_persona_t *persona)
         return; // never send an unauthenticated frame
     }
 
-    esp_err_t err = esp_now_send(broadcast_mac, (const uint8_t *)persona, sizeof(*persona));
+    esp_err_t err = swarm_send(persona, sizeof(*persona));
     if (err != ESP_OK) {
         // Debug only: the queue may be full or the RF busy.
         ESP_LOGD(TAG, "Swarm broadcast failed: %d", err);
@@ -244,7 +252,7 @@ void swarm_broadcast_threat(swarm_threat_t *threat)
         return; // never send an unauthenticated frame
     }
 
-    esp_err_t err = esp_now_send(broadcast_mac, (const uint8_t *)threat, sizeof(*threat));
+    esp_err_t err = swarm_send(threat, sizeof(*threat));
     if (err != ESP_OK) {
         ESP_LOGD(TAG, "Swarm threat broadcast failed: %d", err);
     }
@@ -264,7 +272,7 @@ void swarm_broadcast_intel(swarm_intel_t *intel)
     intel->boot_id = s_boot_id;
     intel->seq     = __atomic_add_fetch(&s_seq, 1, __ATOMIC_RELAXED);
     if (!swarm_hmac(intel, offsetof(swarm_intel_t, auth), intel->auth)) return;
-    esp_err_t err = esp_now_send(broadcast_mac, (const uint8_t *)intel, sizeof(*intel));
+    esp_err_t err = swarm_send(intel, sizeof(*intel));
     if (err != ESP_OK) ESP_LOGD(TAG, "Swarm intel broadcast failed: %d", err);
 }
 

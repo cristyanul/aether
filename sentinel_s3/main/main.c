@@ -114,10 +114,9 @@ static volatile int32_t  s_xtal_ppb     = 0;
 static bool              s_xtal_stored  = false;
 static struct cell       s_cells[SCAN_CELLS_MAX];
 
-// Symbiosis ISM TX state synced from C6
-static volatile uint8_t  s_posture      = 0;
-static volatile bool     s_allow_tx     = false;
-static volatile bool     s_ism_tx_en    = true;
+// Symbiosis ISM TX state synced from C6. All zero at boot: silent until the C6 speaks.
+static portMUX_TYPE      s_perm_mux     = portMUX_INITIALIZER_UNLOCKED;
+static s3_tx_perm_t      s_perm;
 static volatile uint32_t s_tx_pkts      = 0;
 static volatile bool     s_bistatic_now = false;
 static volatile uint8_t  s_bistatic_ch  = 37;
@@ -144,6 +143,16 @@ static void emit_frame(const char *payload)
     }
 }
 
+// The one gate every transmit call goes through.
+static bool tx_permitted(bool manual)
+{
+    portENTER_CRITICAL(&s_perm_mux);
+    s3_tx_perm_t p = s_perm;
+    portEXIT_CRITICAL(&s_perm_mux);
+    // Clock read after the copy, so it can never be older than p.rx_ms.
+    return s3_tx_permitted(&p, (uint32_t)(esp_timer_get_time() / 1000), manual);
+}
+
 static int8_t read_temp_c(void)
 {
     float t = 35.0f;
@@ -159,7 +168,7 @@ static void send_hb(void)
 {
     uint32_t up_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
     int8_t temp_c = read_temp_c();
-    uint8_t caps = (esp_sdr_ready && s_ism_tx_en) ? S3_TX_CAPS_MASK : 0u;
+    uint8_t caps = (esp_sdr_ready && tx_permitted(true)) ? S3_TX_CAPS_MASK : 0u;
     char payload[128];
     snprintf(payload, sizeof(payload), "HB,%lu,%u,%ld,%d,%u,%u,%lu",
              (unsigned long)up_s,
@@ -372,9 +381,16 @@ static void handle_cmd_line(const char *line)
     } else if (strncmp(buf, "CMD,POSTURE,", 12) == 0) {
         int p = 0, allow = 0, en = 0;
         if (sscanf(buf + 12, "%d,%d,%d", &p, &allow, &en) == 3) {
-            s_posture   = (uint8_t)(p >= 0 && p <= 3 ? p : 0);
-            s_allow_tx  = (allow != 0);
-            s_ism_tx_en = (en != 0);
+            s3_tx_perm_t next = {
+                .valid     = true,
+                .posture   = (uint8_t)(p >= 0 && p <= 3 ? p : 0),
+                .allow_tx  = (allow != 0),
+                .ism_tx_en = (en != 0),
+                .rx_ms     = (uint32_t)(esp_timer_get_time() / 1000),
+            };
+            portENTER_CRITICAL(&s_perm_mux);
+            s_perm = next;
+            portEXIT_CRITICAL(&s_perm_mux);
         }
     } else if (strncmp(buf, "CMD,BISTATIC", 12) == 0) {
         int ch = 37, g = 3;
@@ -504,8 +520,8 @@ static void sdr_task(void *arg)
         }
 
         if (esp_sdr_ready && s_selftest_now) {
-            s_selftest_now = false;
-            if (sdr_tx_send_selftest_burst(s_tx_seq++) == 0) {
+            s_selftest_now = false;   // a refused request is dropped, not kept pending
+            if (tx_permitted(true) && sdr_tx_send_selftest_burst(s_tx_seq++) == 0) {
                 s_tx_pkts += 4u;
                 emit_tx_evt(SDR_TX_KIND_SELFTEST, 2402u, 0u, 0);
             }
@@ -515,15 +531,15 @@ static void sdr_task(void *arg)
             s_bistatic_now = false;
             uint8_t ch = s_bistatic_ch;
             uint8_t g  = s_bistatic_g;
-            if (sdr_tx_send_bistatic_burst(ch, s_tx_seq, g) == 0) {
+            if (tx_permitted(true) && sdr_tx_send_bistatic_burst(ch, s_tx_seq, g) == 0) {
                 s_tx_seq += 3u;
                 s_tx_pkts += 3u;
                 emit_tx_evt(SDR_TX_KIND_BISTATIC, (uint16_t)sdr_tx_ble_ch_to_mhz(ch), g, 0);
             }
         }
 
-        if (esp_sdr_ready && s_ism_tx_en && s_allow_tx &&
-            (now - last_decoy >= DECOY_PERIOD_MS)) {
+        if (esp_sdr_ready && (now - last_decoy >= DECOY_PERIOD_MS) &&
+            tx_permitted(false)) {
             uint8_t idx = decoy_idx & 7u;
             uint8_t ch  = k_ble_chs[decoy_idx % 3u];
             uint8_t mac[6] = { 0xC6, 0x0A, 0xE7, 0x10, 0x00, (uint8_t)(0x10u + idx) };

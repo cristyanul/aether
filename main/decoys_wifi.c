@@ -334,6 +334,14 @@ static void task_wifi(void *arg) {
         wifi_mode_t mode;
         bool ap_active = (esp_wifi_get_mode(&mode) == ESP_OK && mode == WIFI_MODE_APSTA);
 
+        airtime_budget_t ab = airtime_compute_posture((aether_posture_t)cfg->posture,
+                                                      cfg->airtime_adaptive,
+                                                      jam_detect_alert(),
+                                                      detector_alert(),
+                                                      sentinel_lte_anomaly(),
+                                                      world_sensor_drone_active());
+        bool can_tx = ab.allow_tx && !ab.pause_nonessential_tx;
+
         // ---- Swarm rendezvous ----
         // Park briefly on the shared channel to announce one of our virtual
         // devices and listen for peers, so ESP-NOW frames land. Skipped while
@@ -355,7 +363,7 @@ static void task_wifi(void *arg) {
                     memcpy(mine.ssid, d->ssid, d->ssid_len);
                     mine.is_directed = 1;
                 }
-                swarm_broadcast_persona(&mine);
+                if (can_tx) swarm_broadcast_persona(&mine);
 
                 vTaskDelay(pdMS_TO_TICKS(SWARM_DWELL_MS)); // catch peers' broadcasts
                 last_rendezvous = now;
@@ -365,7 +373,7 @@ static void task_wifi(void *arg) {
         // ---- Apple AWDL (AirDrop) cast ----
         // Park on the AWDL social channel and emit one cast member's broadcast
         // Master Indication Frame. Skipped while the maintenance AP pins channel 1.
-        if (cfg->awdl_enabled && !ap_active && roster_has_apple()) {
+        if (can_tx && cfg->awdl_enabled && !ap_active && roster_has_apple()) {
             awdl_ensure_cast();
             if (now - last_awdl >= AWDL_PERIOD_MS / AWDL_CAST_SIZE) {
                 awdl_device_t *d = &s_awdl_cast[awdl_cursor++ % AWDL_CAST_SIZE];
@@ -380,13 +388,13 @@ static void task_wifi(void *arg) {
             }
         }
 
-        airtime_budget_t ab = airtime_compute_posture((aether_posture_t)cfg->posture,
-                                                      cfg->airtime_adaptive,
-                                                      jam_detect_alert(),
-                                                      detector_alert(),
-                                                      sentinel_lte_anomaly(),
-                                                      world_sensor_drone_active());
-        if (!ab.allow_tx || ab.pause_nonessential_tx) {
+        if (!can_tx) {
+            // Nothing is on air, so the reported rates must not stay at their last value.
+            s_rate = 0;
+            s_awdl_rate = 0;
+            sent = 0;
+            awdl_sent = 0;
+            t0 = now;
             // Silent Sensor / pause mode: keep hopping channels gently for passive
             // beacon / RemoteID / Evil-Twin sniffing without emitting any TX.
             if (!ap_active) {

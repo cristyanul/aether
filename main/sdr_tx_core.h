@@ -29,6 +29,21 @@ extern "C" {
 #define SDR_TX_KIND_BISTATIC    3u
 #define SDR_TX_KIND_SELFTEST    4u
 
+// A POSTURE command older than this is stale: the S3 treats the C6 link as lost.
+#define S3_TX_PERM_TTL_MS 10000u
+
+// What the C6 last told the S3 about transmitting. All zero means "never heard".
+typedef struct {
+    bool     valid;       // at least one POSTURE command arrived
+    uint8_t  posture;     // aether_posture_t value
+    bool     allow_tx;    // automatic decoys allowed right now
+    bool     ism_tx_en;   // user's S3 transmit switch
+    uint32_t rx_ms;       // when the last POSTURE command arrived
+} s3_tx_perm_t;
+
+// manual: a test the user started from the web UI. Never permitted in Silent posture.
+bool s3_tx_permitted(const s3_tx_perm_t *p, uint32_t now_ms, bool manual);
+
 // True iff mhz lies strictly inside the 2.4 GHz ISM band (2402..2480 MHz).
 bool     sdr_tx_ism_freq_valid(uint32_t mhz);
 

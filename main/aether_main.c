@@ -152,6 +152,19 @@ void app_main(void)
             }
         }
         uint32_t delay_ms = 50;
+        aether_cfg_t c;
+        config_snapshot(&c);
+        bool jam = c.jam_detect_enabled && jam_detect_alert();
+        // Runs with the web UI open too: the S3 goes silent without fresh POSTUREs.
+        if (c.sentinel_enabled) {
+            airtime_budget_t ab = airtime_compute_posture(
+                (aether_posture_t)c.posture, c.airtime_adaptive,
+                jam, c.detect_enabled && detector_alert(),
+                sentinel_lte_anomaly(), world_sensor_drone_active());
+            sentinel_sync_posture(c.posture,
+                                  ab.allow_tx && !ab.pause_nonessential_tx,
+                                  c.s3_ism_tx_enabled);
+        }
         if (ui_active) {
             uint32_t now = esp_log_timestamp();
             if (now - last_maint_log >= 3000) {
@@ -167,10 +180,7 @@ void app_main(void)
                 last_maint_log = now;
             }
         } else {
-            aether_cfg_t c;
-            config_snapshot(&c);
             led_state_t st = LED_STATE_RUNNING;
-            bool jam = c.jam_detect_enabled && jam_detect_alert();
             bool alert = (c.detect_enabled && detector_alert()) ||
                          (c.sentinel_enabled && sentinel_lte_anomaly()) ||
                          world_sensor_drone_active();
@@ -180,15 +190,6 @@ void app_main(void)
             status_led_set(st);
 
             bool want_ps = c.sentry_mode && !jam && !alert;
-            if (c.sentinel_enabled) {
-                airtime_budget_t ab = airtime_compute_posture(
-                    (aether_posture_t)c.posture, c.airtime_adaptive,
-                    jam, c.detect_enabled && detector_alert(),
-                    sentinel_lte_anomaly(), world_sensor_drone_active());
-                sentinel_sync_posture(c.posture,
-                                      ab.allow_tx && !ab.pause_nonessential_tx,
-                                      c.s3_ism_tx_enabled);
-            }
             if (want_ps && !ps_active) {
                 esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
                 ps_active = true;

@@ -809,6 +809,20 @@ static esp_err_t api_sentinel_cmd_post(httpd_req_t *req) {
         httpd_resp_set_status(req, "400 Bad Request");
         return httpd_resp_sendstr(req, "{\"status\":\"unsupported cmd\"}");
     }
+    if (strcmp(cmd, "BISTATIC") == 0 || strcmp(cmd, "SELFTEST") == 0) {
+        const aether_cfg_t *cfg = config_get();
+        const char *blocked = NULL;
+        if (cfg->posture == POSTURE_SILENT_SENSOR)
+            blocked = "{\"status\":\"Blocked: Silent posture does not transmit\"}";
+        else if (!cfg->s3_ism_tx_enabled)
+            blocked = "{\"status\":\"Blocked: S3 transmit is switched off\"}";
+        if (blocked) {
+            cJSON_Delete(root);
+            httpd_resp_set_status(req, "409 Conflict");
+            httpd_resp_set_type(req, "application/json");
+            return httpd_resp_sendstr(req, blocked);
+        }
+    }
     if (strcmp(cmd, "SAFE") == 0)          sentinel_begin_safe();
     else if (strcmp(cmd, "BISTATIC") == 0) sentinel_trigger_bistatic(37, 3);
     else if (strcmp(cmd, "SELFTEST") == 0) sentinel_trigger_selftest();

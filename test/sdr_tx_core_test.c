@@ -92,6 +92,22 @@ int main(void)
     bistatic_get_snapshot(&bs, &snap);
     assert(snap.motion_detected && snap.delta_db_x10 == -70);
 
+    // TX permission: silence unless a fresh POSTURE from the C6 says otherwise.
+    s3_tx_perm_t p = {0};
+    assert(!s3_tx_permitted(NULL, 0, false) && !s3_tx_permitted(NULL, 0, true));
+    assert(!s3_tx_permitted(&p, 0, false) && !s3_tx_permitted(&p, 0, true));   // never heard the C6
+    p = (s3_tx_perm_t){ .valid = true, .posture = 2, .allow_tx = true, .ism_tx_en = true, .rx_ms = 1000 };
+    assert(s3_tx_permitted(&p, 11000, false));
+    assert(!s3_tx_permitted(&p, 11001, false) && !s3_tx_permitted(&p, 11001, true)); // link lost
+    p.rx_ms = 0xFFFFFF00u; assert(s3_tx_permitted(&p, 0x100u, false));               // counter wrap
+    p.rx_ms = 1000; p.posture = 0;
+    assert(!s3_tx_permitted(&p, 1000, false) && !s3_tx_permitted(&p, 1000, true));   // Silent
+    p.posture = 4;
+    assert(!s3_tx_permitted(&p, 1000, false) && !s3_tx_permitted(&p, 1000, true));   // unknown value
+    p.posture = 1; p.allow_tx = false;
+    assert(!s3_tx_permitted(&p, 1000, false) && s3_tx_permitted(&p, 1000, true));
+    p.ism_tx_en = false; assert(!s3_tx_permitted(&p, 1000, true));
+
     printf("OK\n");
     return 0;
 }

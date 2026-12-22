@@ -1,6 +1,7 @@
 // sdr_tx_core.c — Pure-C 2.4 GHz ISM waveform synthesizer & bistatic RF sense.
 
 #include "sdr_tx_core.h"
+#include "airtime_arb.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -9,6 +10,15 @@
 #define BLE_ADV_AA   0x8E89BED6u
 #define PI_F         3.14159265358979323846f
 #define TWO_PI_F     6.28318530717958647692f
+
+bool s3_tx_permitted(const s3_tx_perm_t *p, uint32_t now_ms, bool manual)
+{
+    if (!p || !p->valid || !p->ism_tx_en) return false;
+    if ((uint32_t)(now_ms - p->rx_ms) > S3_TX_PERM_TTL_MS) return false;
+    // Silence is the safe state, so a posture value we do not know counts as Silent.
+    if (p->posture == POSTURE_SILENT_SENSOR || p->posture > POSTURE_FULL_CROWD) return false;
+    return manual || p->allow_tx;
+}
 
 bool sdr_tx_ism_freq_valid(uint32_t mhz)
 {

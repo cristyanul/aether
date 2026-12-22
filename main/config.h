@@ -58,7 +58,7 @@ typedef struct {
 
     // ---- S3 SDR Sentinel & Adaptive RF Coexistence ----
     bool     sentinel_enabled;   // listen for paired ESP32-S3 SDR Sentinel over UART
-    bool     s3_ism_tx_enabled;  // allow S3 guarded 2.4 GHz ISM TX (CFO decoys, CSS, bistatic)
+    bool     s3_ism_tx_enabled;  // allow S3 guarded 2.4 GHz ISM TX (CFO decoys, bistatic, self-test)
     bool     airtime_adaptive;   // throttle decoy TX under threat/jam for RX dwell
     uint8_t  posture;            // aether_posture_t (0=silent, 1=reactive, 2=cloak, 3=full)
     uint8_t  lte_region;         // 0=EU (B3/B1/B7), 1=NA (B2/B4/B7), 2=APAC (B1/B3/B7)

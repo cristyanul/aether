@@ -685,7 +685,8 @@ async function sendSentinelCmd(cmd) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ cmd })
         });
-        if (st) st.textContent = res.ok ? ('Sent ' + cmd + ' to S3') : ('Error ' + res.status);
+        const err = res.ok ? null : await res.json().catch(() => null);
+        if (st) st.textContent = res.ok ? ('Sent ' + cmd + ' to S3') : (err?.status || 'Error ' + res.status);
     } catch (e) {
         if (st) st.textContent = 'Offline — could not send ' + cmd;
     }

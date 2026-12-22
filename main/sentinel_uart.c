@@ -292,12 +292,14 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
         s_rx_frames++;
         switch (m->kind) {
             case SENT_MSG_HB:
-                s_hb = m->d.hb;
-                if (!s_region_synced) {
+                // Uptime going backwards means the S3 rebooted: send REGION again.
+                if (!s_region_synced || m->d.hb.uptime_s < s_hb.uptime_s) {
                     s_region_synced = true;
-                    s_posture_synced = false;
                     send_region = true;
                 }
+                s_hb = m->d.hb;
+                // Resend POSTURE after every HB: the S3 lets it expire (S3_TX_PERM_TTL_MS).
+                s_posture_synced = false;
                 break;
             case SENT_MSG_CELL: {
                 bool was_learning = s_lte.learning;
