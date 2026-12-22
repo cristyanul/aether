@@ -45,9 +45,20 @@ int sdr_cfo_init(void)
     return 0;
 }
 
-static void read_span(const void *span, size_t from, size_t n, uint32_t *out)
+// Where the words lie, or a copy when they cross into another of the span's runs, which end anywhere.
+static const uint32_t *read_span(const void *ctx, size_t from, size_t n, uint32_t *scratch)
 {
-    esp_sdr_rx_span_copy(span, from, n, out);    // joins the span's runs, which end anywhere
+    const struct esp_sdr_rx_span *span = ctx;
+    size_t at = from;
+    for (unsigned int s = 0; s < span->segs; s++) {
+        if (at < span->seg[s].count) {
+            if (at + n <= span->seg[s].count) return span->seg[s].words + at;
+            break;
+        }
+        at -= span->seg[s].count;
+    }
+    esp_sdr_rx_span_copy(span, from, n, scratch);
+    return scratch;
 }
 
 void sdr_cfo_dwell(uint32_t budget_ms, sdr_cfo_cb_t cb)

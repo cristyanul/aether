@@ -15,7 +15,7 @@ extern "C" {
 #define CFO_IN_HZ     40000000u   // raw capture rate, LO at 2414 MHz
 #define CFO_FS_HZ     4000000u    // per-channel rate after down-conversion
 #define CFO_WIN_MAX   4608u       // complex samples per channel (46080 raw)
-#define CFO_DDC_GAIN  10          // cfo_ddc_pair output amplitude over raw capture amplitude
+#define CFO_DDC_GAIN  10          // cfo_ddc_words output amplitude over raw capture amplitude
 #define CFO_AGG_SLOTS 64
 #define CFO_REF_MHZ   2440u       // carrier that cfo_agg_add reports refer to
 
@@ -29,22 +29,25 @@ typedef struct {
     bool     crc_ok;      // the whole PDU was inside the window and its CRC-24 matched
 } cfo_hit_t;
 
-// Channel 37 sits at -12 MHz and channel 38 at +12 MHz of a 2414 MHz LO. raw: interleaved I,Q; n a multiple
-// of 10. Writes n/10 complex samples to each output. Keeps no state: callers pass 10-sample aligned blocks.
-void cfo_ddc_pair(const int16_t *raw_iq, size_t n, int16_t *ch37_iq, int16_t *ch38_iq);
+// Channel 37 sits at -12 MHz and channel 38 at +12 MHz of a 2414 MHz LO. Down-converts n raw capture words
+// (n a multiple of 10; I in bits 19:10, Q in bits 9:0, both signed 10-bit, other bits arbitrary) into n/10
+// complex samples per channel, at CFO_DDC_GAIN. Keeps no state: callers pass 10-sample aligned blocks.
+void cfo_ddc_words(const uint32_t *w, size_t n, int16_t *ch37_iq, int16_t *ch38_iq);
+// The portable C form of cfo_ddc_words: the reference the S3's vector code must match bit for bit.
+void cfo_ddc_words_c(const uint32_t *w, size_t n, int16_t *ch37_iq, int16_t *ch38_iq);
 
-// cfo_ddc_pair for an S3 capture whose memory is the only room left for the result. read() copies words
-// [from, from + n) of the capture, I in bits 19:10 and Q in 9:0. ring is a CFO_RING_WORDS buffer that
-// holds the capture's first run from index start; the output is collected there, 2 words for every 10
-// read, so the writing never catches up with the reading. ch37_iq and ch38_iq are written only after
-// the last read, so they may lie over later runs. Uses at most 10 * CFO_WIN_MAX of count words and
+// cfo_ddc_words for an S3 capture whose memory is the only room left for the result. read() gives words
+// [from, from + n) of the capture: where they lie, or copied into scratch (n words). ring is a CFO_RING_WORDS
+// buffer that holds the capture's first run from index start; the output is collected there, 2 words for
+// every 10 read, so the writing never catches up with the reading. ch37_iq and ch38_iq are written only
+// after the last read, so they may lie over later runs. Uses at most 10 * CFO_WIN_MAX of count words and
 // returns the complex samples written to each channel.
 #define CFO_RING_WORDS 16384u
-typedef void (*cfo_read_fn)(const void *ctx, size_t from, size_t n, uint32_t *out);
+typedef const uint32_t *(*cfo_read_fn)(const void *ctx, size_t from, size_t n, uint32_t *scratch);
 size_t cfo_ddc_capture(cfo_read_fn read, const void *ctx, size_t count, uint32_t *ring, uint32_t start,
                        int16_t *ch37_iq, int16_t *ch38_iq);
 
-// What to add to an offset measured on channel 37 or 38 of cfo_ddc_pair to make it relative to the true
+// What to add to an offset measured on channel 37 or 38 of cfo_ddc_words to make it relative to the true
 // channel centre. lo_err_hz: LO minus 2414 MHz. xtal_ppb: crystal error, positive when fast. Retuning
 // corrects the LO only: the 40 MS/s sample clock keeps the error, so the fixed 12 MHz mixers miss by
 // 12 MHz * ppb, in opposite directions on the two channels.

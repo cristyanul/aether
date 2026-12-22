@@ -9,6 +9,7 @@ idf_component_register(
         "sdr_tx.c"
         "../../main/sentinel_proto.c"
         "../../main/cfo_core.c"
+        "cfo_ddc_s3.S"
         "../../main/sdr_tx_core.c"
         "${CELL_SCAN}/scan.c"
         "${CELL_SCAN}/pss.c"

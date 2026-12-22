@@ -116,6 +116,13 @@ static void quantise(const double *re, const double *im, size_t n, int16_t *iq, 
     }
 }
 
+// The S3 receive word of raw sample s, with rubbish in the 12 unused bits. Takes nothing from urand, so
+// the other tests keep their random data.
+static uint32_t raw_word(int i, int q, size_t s)
+{
+    return ((uint32_t)(s * 2654435761u) & 0xFFF00000u) | ((uint32_t)(i & 0x3ff) << 10) | (uint32_t)(q & 0x3ff);
+}
+
 static double s_re[46080], s_im[46080];
 static int16_t s_iq[46080 * 2], s_ch37[CFO_WIN_MAX * 2], s_ch38[CFO_WIN_MAX * 2];
 static cfo_work_t *s_work;
@@ -349,6 +356,66 @@ static void test_two_in_a_row(void)
     assert(cfo_scan_ble(s_iq, 0, 37, h, 4, s_work) == 0);
 }
 
+// s_iq (10-bit values) as capture words, down-converted.
+static void ddc_iq(size_t n, int16_t *ch37_iq, int16_t *ch38_iq)
+{
+    static uint32_t w[46080];
+    for (size_t s = 0; s < n; s++) w[s] = raw_word(s_iq[2 * s], s_iq[2 * s + 1], s);
+    cfo_ddc_words(w, n, ch37_iq, ch38_iq);
+}
+
+// Every output of the fixed point down-converter against the same filter in double.
+static void check_ddc(const uint32_t *w, size_t n)
+{
+    static int16_t g37[2 * 4800 + 2], g38[2 * 4800 + 2];
+    memset(g37, 0x55, sizeof(g37));
+    memset(g38, 0x55, sizeof(g38));
+    cfo_ddc_words(w, n, g37, g38);
+    assert(g37[n / 5] == 0x5555 && g38[n / 5] == 0x5555);          // nothing past the end
+    for (size_t o = 0; o < n / 10; o++) {
+        double want[4] = { 0 };                                    // 37 I, 37 Q, 38 I, 38 Q
+        for (int k = 0; k < 10; k++) {
+            int i = (int)((w[10 * o + k] >> 10) & 0x3ff), q = (int)(w[10 * o + k] & 0x3ff);
+            i -= i >= 512 ? 1024 : 0;
+            q -= q >= 512 ? 1024 : 0;
+            double c = cos(2 * PI * 0.3 * k), sn = sin(2 * PI * 0.3 * k);
+            want[0] += i * c - q * sn;
+            want[1] += i * sn + q * c;
+            want[2] += i * c + q * sn;
+            want[3] += q * c - i * sn;
+        }
+        const int got[4] = { g37[2 * o], g37[2 * o + 1], g38[2 * o], g38[2 * o + 1] };
+        for (int j = 0; j < 4; j++) assert(fabs(got[j] - want[j]) <= 1.0);
+    }
+}
+
+static void test_ddc_words(void)
+{
+    static uint32_t w[46080], clean[46080];
+    static int16_t a37[2 * CFO_WIN_MAX], a38[2 * CFO_WIN_MAX], b37[2 * CFO_WIN_MAX], b38[2 * CFO_WIN_MAX];
+    for (size_t s = 0; s < 46080; s++) {
+        clean[s] = (uint32_t)(urand() * 1048576.0);
+        w[s] = clean[s] | ((uint32_t)(urand() * 4096.0) << 20);
+    }
+    check_ddc(w, 46080);
+    for (size_t n = 0; n <= 200; n += 10) check_ddc(w + n, n);
+    cfo_ddc_words(w, 46080, a37, a38);
+    cfo_ddc_words(clean, 46080, b37, b38);
+    assert(memcmp(a37, b37, sizeof(a37)) == 0 && memcmp(a38, b38, sizeof(a38)) == 0);
+
+    // Full scale, with the signs that drive each of the four sums and each output to its largest value.
+    for (int pat = 0; pat < 16; pat++) {
+        for (int k = 0; k < 40; k++) {
+            double c = cos(2 * PI * 0.3 * k), sn = sin(2 * PI * 0.3 * k);
+            int i = ((pat & 1 ? sn : c) >= 0) == !(pat & 2) ? 511 : -512;
+            int q = ((pat & 4 ? sn : c) >= 0) == !(pat & 8) ? 511 : -512;
+            w[k] = raw_word(i, q, (size_t)k);
+        }
+        check_ddc(w, 40);
+    }
+    printf("cfo: ddc words ok\n");
+}
+
 static void test_ddc(void)
 {
     pkt_t a, b;
@@ -362,12 +429,14 @@ static void test_ddc(void)
     add_packet(s_re, s_im, 46080, 40e6, &b, 12e6, amp);
     add_noise(s_re, s_im, 46080, 40e6, amp, 20);
     quantise(s_re, s_im, 46080, s_iq, 512);
-    cfo_ddc_pair(s_iq, 46080, s_ch37, s_ch38);
+    ddc_iq(46080, s_ch37, s_ch38);
 
     // Stateless: aligned pieces give the same samples.
+    static uint32_t w[46080];
     static int16_t p37[CFO_WIN_MAX * 2], p38[CFO_WIN_MAX * 2];
-    cfo_ddc_pair(s_iq, 1230, p37, p38);
-    cfo_ddc_pair(s_iq + 2 * 1230, 46080 - 1230, p37 + 2 * 123, p38 + 2 * 123);
+    for (size_t s = 0; s < 46080; s++) w[s] = raw_word(s_iq[2 * s], s_iq[2 * s + 1], s);
+    cfo_ddc_words(w, 1230, p37, p38);
+    cfo_ddc_words(w + 1230, 46080 - 1230, p37 + 2 * 123, p38 + 2 * 123);
     assert(memcmp(p37, s_ch37, sizeof(p37)) == 0 && memcmp(p38, s_ch38, sizeof(p38)) == 0);
 
     cfo_hit_t h[4];
@@ -403,7 +472,7 @@ static void test_clock_error(void)
         add_packet(s_re, s_im, 46080, fs, &b, 12e6, 150);
         add_noise(s_re, s_im, 46080, fs, 150, 20);
         quantise(s_re, s_im, 46080, s_iq, 512);
-        cfo_ddc_pair(s_iq, 46080, s_ch37, s_ch38);
+        ddc_iq(46080, s_ch37, s_ch38);
         cfo_hit_t h37, h38;
         assert(cfo_scan_ble(s_ch37, CFO_WIN_MAX, 37, &h37, 1, s_work) == 1);
         assert(cfo_scan_ble(s_ch38, CFO_WIN_MAX, 38, &h38, 1, s_work) == 1);
@@ -428,23 +497,27 @@ typedef struct {
     size_t first;              // words held in the ring
 } cap_t;
 
-static void cap_read(const void *ctx, size_t from, size_t n, uint32_t *out)
+// Hands out words where they lie, as sdr_cfo.c does, and a copy only across the end of the ring or of the
+// ring's part of the capture.
+static const uint32_t *cap_read(const void *ctx, size_t from, size_t n, uint32_t *scratch)
 {
     const cap_t *c = ctx;
+    if (from >= c->first) return c->all + from;
+    size_t at = (c->start + from) % CFO_RING_WORDS;
+    if (from + n <= c->first && at + n <= CFO_RING_WORDS) return c->ring + at;
     for (size_t k = 0; k < n; k++, from++) {
-        out[k] = from < c->first ? c->ring[(c->start + from) % CFO_RING_WORDS] : c->all[from];
+        scratch[k] = from < c->first ? c->ring[(c->start + from) % CFO_RING_WORDS] : c->all[from];
     }
+    return scratch;
 }
 
 static void test_ddc_capture(void)
 {
     static uint32_t all[48000], ring[CFO_RING_WORDS];
-    static int16_t raw[2 * 48000], w37[2 * 4800], w38[2 * 4800], g37[2 * CFO_WIN_MAX], g38[2 * CFO_WIN_MAX];
+    static int16_t w37[2 * 4800], w38[2 * 4800], g37[2 * CFO_WIN_MAX], g38[2 * CFO_WIN_MAX];
     for (int i = 0; i < 48000; i++) {
         int in = (int)(urand() * 1024) - 512, q = (int)(urand() * 1024) - 512;
-        all[i] = ((uint32_t)(in & 0x3ff) << 10) | (uint32_t)(q & 0x3ff);      // the S3 receive word
-        raw[2 * i] = (int16_t)in;
-        raw[2 * i + 1] = (int16_t)q;
+        all[i] = raw_word(in, q, (size_t)i);
     }
     static const struct { size_t count; uint32_t start; } k[] = {
         { 46080, 0 }, { 46080, 16000 }, { 47000, 7 }, { 12345, 16383 }, { 161, 200 }, { 9, 0 },
@@ -456,7 +529,7 @@ static void test_ddc_capture(void)
         memset(g37, 0, sizeof(g37));
         memset(g38, 0, sizeof(g38));
         assert(cfo_ddc_capture(cap_read, &c, k[i].count, ring, c.start, g37, g38) == used / 10);
-        cfo_ddc_pair(raw, used, w37, w38);
+        cfo_ddc_words(all, used, w37, w38);
         assert(memcmp(g37, w37, used / 10 * 4) == 0 && memcmp(g38, w38, used / 10 * 4) == 0);
     }
     printf("cfo: capture split ok\n");
@@ -532,6 +605,7 @@ int main(void)
     test_agg();
     test_just_short();
     test_edges();
+    test_ddc_words();
     free(s_work);
     printf("OK\n");
     return 0;

@@ -10,6 +10,10 @@
 #include <math.h>
 #include <string.h>
 
+#if defined(__XTENSA__) && __has_include("sdkconfig.h")
+#include "sdkconfig.h"             // for the target: only the S3 has the vector instructions
+#endif
+
 #define BLE_ADV_AA    0x8E89BED6u
 #define AA_ONES       18                    // ones in the access address
 #define PI_F          3.14159265358979323846f
@@ -45,77 +49,113 @@ size_t cfo_work_size(void) { return sizeof(struct cfo_work); }
 
 // ---- down-conversion -------------------------------------------------------
 
-static int16_t sat16(float v)
+// 12 MHz is 0.3 cycles per sample: the mixer repeats every 10 samples, the decimation factor, and its
+// second half is the negated first half. So one output needs d[k] = x[k] - x[k+5] for k = 0..4 only. The
+// 10-sample sum is the low-pass filter; its nulls at multiples of 4 MHz also remove the LO leakage at DC.
+// shortcut: images are only 15 dB down, use a longer filter if a strong neighbour 3.4 MHz away matters.
+#define DDC_C36 13255            // cos and sin of 36 and 72 degrees, Q14
+#define DDC_C72 5063
+#define DDC_S72 15582
+#define DDC_S36 9630
+#define DDC_HALF 8192
+
+static inline int32_t word_i(uint32_t w) { return (int32_t)(w << 12) >> 22; }
+static inline int32_t word_q(uint32_t w) { return (int32_t)(w << 22) >> 22; }
+
+// The sums of d[k] * cos(0.6 pi k) and of d[k] * sin(0.6 pi k). d is 11 bits, so nothing here or in the
+// sum of two of these leaves 32 bits or, shifted down, 16 bits.
+static inline void ddc_sums(int32_t d0, int32_t d1, int32_t d2, int32_t d3, int32_t d4, int32_t *c, int32_t *s)
 {
-    v += v < 0.0f ? -0.5f : 0.5f;
-    if (v > 32767.0f) return INT16_MAX;
-    if (v < -32768.0f) return INT16_MIN;
-    return (int16_t)v;
+    *c = d0 * 16384 + DDC_C36 * (d3 - d2) + DDC_C72 * (d4 - d1);
+    *s = DDC_S72 * (d1 + d4) - DDC_S36 * (d2 + d3);
 }
 
-void cfo_ddc_pair(const int16_t *raw_iq, size_t n, int16_t *ch37_iq, int16_t *ch38_iq)
+// step: int16 from one output to the next in ch37 and ch38.
+static inline void ddc_c(const uint32_t *w, size_t n, int16_t *ch37, int16_t *ch38, size_t step)
 {
-    // 12 MHz is 0.3 cycles per sample: the mixer repeats every 10 samples, the decimation factor,
-    // and its second half is the negated first half. The 10-sample sum is the low-pass filter; its
-    // nulls at multiples of 4 MHz also remove the LO leakage at DC.
-    // shortcut: images are only 15 dB down, use a longer filter if a strong neighbour 3.4 MHz away matters.
-    static const float C[5] = { 1.0f, -0.30901699f, -0.80901699f, 0.80901699f, 0.30901699f };
-    static const float S[5] = { 0.0f, 0.95105652f, -0.58778525f, -0.58778525f, 0.95105652f };
-
-    for (size_t o = 0; o + 10 <= n; o += 10) {
-        const int16_t *x = raw_iq + 2 * o;
-        float ic = 0.0f, qs = 0.0f, is = 0.0f, qc = 0.0f;
-        for (int k = 0; k < 5; k++) {
-            float i = (float)(x[2 * k] - x[2 * k + 10]);
-            float q = (float)(x[2 * k + 1] - x[2 * k + 11]);
-            ic += i * C[k];
-            qs += q * S[k];
-            is += i * S[k];
-            qc += q * C[k];
-        }
+    for (; n >= 10; n -= 10, w += 10, ch37 += step, ch38 += step) {
+        int32_t ic, is, qc, qs;
+#define D(f, k) (f(w[k]) - f(w[(k) + 5]))
+        ddc_sums(D(word_i, 0), D(word_i, 1), D(word_i, 2), D(word_i, 3), D(word_i, 4), &ic, &is);
+        ddc_sums(D(word_q, 0), D(word_q, 1), D(word_q, 2), D(word_q, 3), D(word_q, 4), &qc, &qs);
+#undef D
         // The two mixers are conjugates, so both channels share the four sums.
-        *ch37_iq++ = sat16(ic - qs);
-        *ch37_iq++ = sat16(is + qc);
-        *ch38_iq++ = sat16(ic + qs);
-        *ch38_iq++ = sat16(qc - is);
+        ch37[0] = (int16_t)((ic - qs + DDC_HALF) >> 14);
+        ch37[1] = (int16_t)((is + qc + DDC_HALF) >> 14);
+        ch38[0] = (int16_t)((ic + qs + DDC_HALF) >> 14);
+        ch38[1] = (int16_t)((qc - is + DDC_HALF) >> 14);
     }
 }
 
-// One I,Q pair as one word, stored directly: the S3 build turns a 4-byte memcpy into a call.
-static inline uint32_t pack_iq(const int16_t *iq) { return (uint16_t)iq[0] | (uint32_t)(uint16_t)iq[1] << 16; }
+#ifdef CONFIG_IDF_TARGET_ESP32S3
+void cfo_ddc_pie(const uint32_t *w, size_t pairs, int16_t *ch37, int16_t *ch38, size_t step);   // cfo_ddc_s3.S
+#endif
 
-static inline void unpack_iq(uint32_t v, int16_t *iq)
+static void ddc(const uint32_t *w, size_t n, int16_t *ch37, int16_t *ch38, size_t step)
 {
-    iq[0] = (int16_t)v;
-    iq[1] = (int16_t)(v >> 16);
+#ifdef CONFIG_IDF_TARGET_ESP32S3
+    // Two outputs a turn. The kernel loads 16-byte lines, so it reads up to 4 words past its last: those
+    // are left to the portable code, which keeps every load inside the block.
+    size_t pairs = n >= 24 ? (n - 4) / 20 : 0;
+    if (pairs) {
+        cfo_ddc_pie(w, pairs, ch37, ch38, step);
+        w += 20 * pairs;
+        n -= 20 * pairs;
+        ch37 += 2 * step * pairs;
+        ch38 += 2 * step * pairs;
+    }
+#endif
+    ddc_c(w, n, ch37, ch38, step);
+}
+
+void cfo_ddc_words_c(const uint32_t *w, size_t n, int16_t *ch37_iq, int16_t *ch38_iq)
+{
+    ddc_c(w, n, ch37_iq, ch38_iq, 2);
+}
+
+// Cost on the S3 per 1.152 ms window, estimated from instruction counts in QEMU (tools/s3_core_test.sh) at one
+// per cycle and 240 MHz, not measured on hardware. Per raw sample: this function 4.7 instructions with the
+// vector kernel, 12.1 without. cfo_ddc_capture: 7.5 (1.44 ms), portable 13.9 (2.67 ms), float version before
+// 33.6 (6.45 ms). With cfo_scan_ble on a quiet window of both channels (0.38 ms) the S3 listens
+// 1.152 / (1.152 + processing) = 39 % of the time, up from 14 %; with one packet in the window the scan takes
+// 7.5 ms and that falls to 11 %.
+void cfo_ddc_words(const uint32_t *w, size_t n, int16_t *ch37_iq, int16_t *ch38_iq)
+{
+    ddc(w, n, ch37_iq, ch38_iq, 2);
 }
 
 size_t cfo_ddc_capture(cfo_read_fn read, const void *ctx, size_t count, uint32_t *ring, uint32_t start,
                        int16_t *ch37_iq, int16_t *ch38_iq)
 {
-    enum { BLK = 160 };                                       // raw words per step, a multiple of 10
-    uint32_t word[BLK];
-    int16_t raw[2 * BLK], out37[BLK / 5], out38[BLK / 5];
+    enum { BLK = 170 };                                       // raw words per step, a multiple of 10
+    uint32_t scratch[BLK];
+    int16_t *iq = (int16_t *)ring;     // one ring word is one I,Q pair; a block leaves ch37, ch38, ch37, ...
     if (count > 10u * CFO_WIN_MAX) count = 10u * CFO_WIN_MAX;
     count -= count % 10u;
     for (size_t at = 0; at < count; at += BLK) {
-        size_t n = count - at < BLK ? count - at : BLK;
-        read(ctx, at, n, word);
-        for (size_t k = 0; k < n; k++) {
-            raw[2 * k]     = (int16_t)((int32_t)(word[k] << 12) >> 22);
-            raw[2 * k + 1] = (int16_t)((int32_t)(word[k] << 22) >> 22);
-        }
-        cfo_ddc_pair(raw, n, out37, out38);
-        for (size_t k = 0; k < n / 10; k++) {
-            size_t o = start + at / 5 + 2 * k;
-            ring[o % CFO_RING_WORDS] = pack_iq(&out37[2 * k]);
-            ring[(o + 1) % CFO_RING_WORDS] = pack_iq(&out38[2 * k]);
+        size_t n = count - at < BLK ? count - at : BLK, o = (start + at / 5) % CFO_RING_WORDS;
+        const uint32_t *w = read(ctx, at, n, scratch);        // may point into the ring: what is stored
+                                                              // over has been read by then
+        if (o + n / 5 <= CFO_RING_WORDS) {
+            ddc(w, n, &iq[2 * o], &iq[2 * o + 2], 4);
+        } else {                                              // the block's output wraps the ring
+            int16_t out37[BLK / 5], out38[BLK / 5];
+            ddc(w, n, out37, out38, 2);
+            for (size_t k = 0; k < n / 10; k++) {
+                size_t a = (o + 2 * k) % CFO_RING_WORDS, b = (o + 2 * k + 1) % CFO_RING_WORDS;
+                iq[2 * a] = out37[2 * k];
+                iq[2 * a + 1] = out37[2 * k + 1];
+                iq[2 * b] = out38[2 * k];
+                iq[2 * b + 1] = out38[2 * k + 1];
+            }
         }
     }
     for (size_t i = 0; i < count / 10; i++) {                 // everything is read: the channels, apart
-        size_t o = start + 2 * i;
-        unpack_iq(ring[o % CFO_RING_WORDS], &ch37_iq[2 * i]);
-        unpack_iq(ring[(o + 1) % CFO_RING_WORDS], &ch38_iq[2 * i]);
+        size_t a = (start + 2 * i) % CFO_RING_WORDS, b = (start + 2 * i + 1) % CFO_RING_WORDS;
+        ch37_iq[2 * i] = iq[2 * a];
+        ch37_iq[2 * i + 1] = iq[2 * a + 1];
+        ch38_iq[2 * i] = iq[2 * b];
+        ch38_iq[2 * i + 1] = iq[2 * b + 1];
     }
     return count / 10;
 }
