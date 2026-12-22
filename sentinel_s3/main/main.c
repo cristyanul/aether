@@ -49,7 +49,6 @@ static const char *TAG = "sentinel-s3";
 
 #define HB_PERIOD_MS        2000
 #define SPEC_PERIOD_MS      3000
-#define CFO_PERIOD_MS       10000
 #define LTE_PERIOD_MS       180000
 #define DECOY_PERIOD_MS     1500
 #define DECOY_SLOTS         8
@@ -298,19 +297,6 @@ static void emit_vtx(const sentinel_vtx_t *v)
     emit_frame(payload);
 }
 
-static void emit_cfo(const sentinel_cfo_t *c)
-{
-    char payload[128];
-    snprintf(payload, sizeof(payload),
-             "CFO,%u,%02x:%02x:%02x:%02x:%02x:%02x,%ld,%d,%u",
-             (unsigned)c->radio,
-             c->mac[0], c->mac[1], c->mac[2], c->mac[3], c->mac[4], c->mac[5],
-             (long)c->cfo_hz,
-             (int)c->rssi,
-             (unsigned)c->channel);
-    emit_frame(payload);
-}
-
 static void run_spec_once(void)
 {
     if (!esp_sdr_ready) return;
@@ -510,7 +496,6 @@ static void sdr_task(void *arg)
     }
 
     int64_t last_spec  = 0;
-    int64_t last_cfo   = 0;
     int64_t last_lte   = 0;
     int64_t last_decoy = 0;
     uint8_t decoy_idx  = 0;
@@ -552,13 +537,6 @@ static void sdr_task(void *arg)
             s_spec_now = false;
             run_spec_once();
             last_spec = esp_timer_get_time() / 1000LL;
-        }
-
-        if (esp_sdr_ready && (now - last_cfo >= CFO_PERIOD_MS)) {
-            sentinel_cfo_t cfos[3];
-            int nc = sdr_cfo_sniff(s_xtal_ppb, cfos, 3);
-            for (int i = 0; i < nc; i++) emit_cfo(&cfos[i]);
-            last_cfo = esp_timer_get_time() / 1000LL;
         }
 
         if (esp_sdr_ready && s_selftest_now) {

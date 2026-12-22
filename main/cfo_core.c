@@ -1,29 +1,469 @@
-// cfo_core.c — Pure-C BLE advertising GFSK demodulator & PHY CFO estimator.
+// cfo_core.c — Pure-C BLE advertising receiver and carrier offset estimator.
+//
+// Search and bit decisions only have to find the bits. The offset itself comes from a least-squares
+// fit of the unfiltered samples against the waveform rebuilt from those bits, so no receive filter
+// biases it: it is the maximum-likelihood estimate with modulation index and symbol timing unknown.
 
 #include "cfo_core.h"
 
 #include <math.h>
 #include <string.h>
 
-#define BLE_ADV_AA   0x8E89BED6u
-#define PI_F         3.14159265358979323846f
+#define BLE_ADV_AA    0x8E89BED6u
+#define AA_ONES       18                    // ones in the access address
+#define PI_F          3.14159265358979323846f
+#define SPS           4                     // samples per 1 us symbol at CFO_FS_HZ
+#define AA_SYM        8                     // symbols of preamble before the access address
+#define HDR_SYM       40
+#define ADDR_END_SYM  104                   // preamble, access address, header, AdvA
+#define MAX_SYM       376                   // ... plus 31 data bytes and the CRC
+#define GATE_BLK      64                    // samples per energy gate block
+#define GATE_BLOCKS   (CFO_WIN_MAX / GATE_BLK)
+#define GATE_RATIO    1.75f
+#define FIR_HALF      5
+#define TURN_STEPS    1024
+#define TAIL_MARGIN   0.9f                  // see tail_bits_ok
 
-static uint8_t ble_dewhiten_byte(uint8_t b, uint8_t *lfsr)
+typedef struct {
+    float re[8][3 * SPS], im[8][3 * SPS];   // conjugated waveforms, offset already in them
+    int   n0;                               // first sample of symbol 0
+} tmpl_t;
+
+struct cfo_work {
+    tmpl_t  tmpl;
+    float   re[CFO_WIN_MAX], im[CFO_WIN_MAX];   // channel-filtered samples
+    float   disc[CFO_WIN_MAX];                  // phase step over one symbol, radians
+    float   pwr[GATE_BLOCKS], sorted[GATE_BLOCKS];
+    uint8_t active[GATE_BLOCKS];
+    uint8_t bit[MAX_SYM];
+    int16_t cum[MAX_SYM + 1];                   // sum of +/-1 symbols before index k
+    float   ph[MAX_SYM], ref[MAX_SYM], dref[MAX_SYM];   // per fit block
+};
+
+size_t cfo_work_size(void) { return sizeof(struct cfo_work); }
+
+// ---- down-conversion -------------------------------------------------------
+
+static int16_t sat16(float v)
 {
-    uint8_t out = 0;
-    for (int i = 0; i < 8; i++) {
-        uint8_t bit = (uint8_t)(((*lfsr >> 6) & 1u) ^ ((b >> i) & 1u));
-        out |= (uint8_t)(bit << i);
-        uint8_t fb = (uint8_t)((*lfsr >> 6) & 1u);
-        *lfsr = (uint8_t)(((*lfsr << 1) & 0x7Fu) | fb);
-        if (fb) *lfsr ^= 0x10u; // x^7 + x^4 + 1
-    }
-    return out;
+    v += v < 0.0f ? -0.5f : 0.5f;
+    if (v > 32767.0f) return INT16_MAX;
+    if (v < -32768.0f) return INT16_MIN;
+    return (int16_t)v;
 }
 
-static uint8_t lfsr_init_for_ch(uint8_t ch)
+void cfo_ddc_pair(const int16_t *raw_iq, size_t n, int16_t *ch37_iq, int16_t *ch38_iq)
 {
-    return (uint8_t)(0x40u | (ch & 0x3Fu));
+    // 12 MHz is 0.3 cycles per sample: the mixer repeats every 10 samples, the decimation factor,
+    // and its second half is the negated first half. The 10-sample sum is the low-pass filter; its
+    // nulls at multiples of 4 MHz also remove the LO leakage at DC.
+    // shortcut: images are only 15 dB down, use a longer filter if a strong neighbour 3.4 MHz away matters.
+    static const float C[5] = { 1.0f, -0.30901699f, -0.80901699f, 0.80901699f, 0.30901699f };
+    static const float S[5] = { 0.0f, 0.95105652f, -0.58778525f, -0.58778525f, 0.95105652f };
+
+    for (size_t o = 0; o + 10 <= n; o += 10) {
+        const int16_t *x = raw_iq + 2 * o;
+        float ic = 0.0f, qs = 0.0f, is = 0.0f, qc = 0.0f;
+        for (int k = 0; k < 5; k++) {
+            float i = (float)(x[2 * k] - x[2 * k + 10]);
+            float q = (float)(x[2 * k + 1] - x[2 * k + 11]);
+            ic += i * C[k];
+            qs += q * S[k];
+            is += i * S[k];
+            qc += q * C[k];
+        }
+        // The two mixers are conjugates, so both channels share the four sums.
+        *ch37_iq++ = sat16(ic - qs);
+        *ch37_iq++ = sat16(is + qc);
+        *ch38_iq++ = sat16(ic + qs);
+        *ch38_iq++ = sat16(qc - is);
+    }
+}
+
+// ---- tables ----------------------------------------------------------------
+
+static float s_cos[TURN_STEPS];
+
+static void init_cos(void)
+{
+    if (s_cos[0] != 0.0f) return;
+    for (int i = TURN_STEPS - 1; i >= 0; i--) {   // entry 0 last: it is the ready flag
+        s_cos[i] = cosf(2.0f * PI_F * (float)i / (float)TURN_STEPS);
+    }
+}
+
+// Gaussian (BT 0.5) filtered unit symbol pulse starting at 0, and its integral up to x.
+#define PULSE_SIGMA 0.26501f                // sqrt(ln 2) / (2 pi 0.5), in symbols
+
+static float pulse(float x)
+{
+    const float k = 1.0f / (1.41421356f * PULSE_SIGMA);
+    return 0.5f * (erff(x * k) - erff((x - 1.0f) * k));
+}
+
+static float pulse_int(float x)
+{
+    const float k = 1.0f / (1.41421356f * PULSE_SIGMA);
+    const float a = PULSE_SIGMA * 0.79788456f;                  // sigma * sqrt(2/pi)
+    float u = x - 1.0f;
+    float hi = x * erff(x * k) + a * expf(-x * x * k * k);
+    float lo = u * erff(u * k) + a * expf(-u * u * k * k);
+    return 0.5f * (hi - lo) + 0.5f;
+}
+
+// ---- packet bits -----------------------------------------------------------
+
+static void dewhiten(uint8_t *data, int len, uint8_t channel)
+{
+    uint8_t lfsr = (uint8_t)(0x40u | (channel & 0x3Fu));    // x^7 + x^4 + 1
+    for (int i = 0; i < len * 8; i++) {
+        uint8_t out = (lfsr >> 6) & 1u;
+        data[i / 8] ^= (uint8_t)(out << (i % 8));
+        lfsr = (uint8_t)(((lfsr << 1) & 0x7Fu) | out);
+        if (out) lfsr ^= 0x10u;
+    }
+}
+
+static uint32_t crc24(const uint8_t *data, int len)
+{
+    uint32_t crc = 0x555555u;
+    for (int i = 0; i < len * 8; i++) {
+        uint32_t fb = ((data[i / 8] >> (i % 8)) & 1u) ^ ((crc >> 23) & 1u);
+        crc = (crc << 1) & 0xFFFFFFu;
+        if (fb) crc ^= 0x00065Bu;
+    }
+    return crc;
+}
+
+static void pack_bits(const uint8_t *bit, int nbytes, uint8_t *out)
+{
+    memset(out, 0, (size_t)nbytes);
+    for (int i = 0; i < nbytes * 8; i++) out[i / 8] |= (uint8_t)(bit[i] << (i % 8));
+}
+
+// Legacy advertising PDUs that start with AdvA. SCAN_REQ, CONNECT_IND and extended ones do not.
+static bool header_ok(uint8_t h0, uint8_t len)
+{
+    switch (h0 & 0x0Fu) {
+    case 0x0: case 0x2: case 0x4: case 0x6: return len >= 6 && len <= 37;
+    case 0x1: return len == 12;
+    default:  return false;
+    }
+}
+
+// ---- detection -------------------------------------------------------------
+
+// Marks blocks that stand out from the quietest part of the window. Returns false if none does.
+static bool energy_gate(const int16_t *iq, size_t n, cfo_work_t *w)
+{
+    int nb = (int)((n + GATE_BLK - 1) / GATE_BLK);
+    for (int b = 0; b < nb; b++) {
+        size_t end = (size_t)(b + 1) * GATE_BLK;
+        if (end > n) end = n;
+        float sum = 0.0f;
+        for (size_t s = (size_t)b * GATE_BLK; s < end; s++) {
+            float i = (float)iq[2 * s], q = (float)iq[2 * s + 1];
+            sum += i * i + q * q;
+        }
+        float p = sum / (float)(end - (size_t)b * GATE_BLK);
+        w->pwr[b] = p;
+        int k = b;
+        for (; k > 0 && w->sorted[k - 1] > p; k--) w->sorted[k] = w->sorted[k - 1];
+        w->sorted[k] = p;
+    }
+    float thresh = GATE_RATIO * w->sorted[nb / 16];
+
+    memset(w->active, 0, sizeof(w->active));
+    bool any = false;
+    for (int b = 0; b < nb; b++) {
+        if (w->pwr[b] <= thresh) continue;
+        any = true;
+        for (int k = b > 0 ? b - 1 : 0; k <= b + 1 && k < nb; k++) w->active[k] = 1;
+    }
+    return any;
+}
+
+// Channel filter (about +/-0.65 MHz) and discriminator, only where the gate is open.
+static void filter_active(const int16_t *iq, int n, cfo_work_t *w)
+{
+    static const float H[FIR_HALF + 1] = {
+        -0.00475670f, -0.01092434f, 0.00334822f, 0.09779121f, 0.25026577f, 0.32855167f
+    };
+    for (int s = 0; s < n; s++) {
+        float re = 0.0f, im = 0.0f;
+        if (w->active[s / GATE_BLK]) {
+            for (int k = -FIR_HALF; k <= FIR_HALF; k++) {
+                int m = s + k;
+                if (m < 0 || m >= n) continue;
+                float h = H[FIR_HALF - (k < 0 ? -k : k)];
+                re += h * (float)iq[2 * m];
+                im += h * (float)iq[2 * m + 1];
+            }
+        }
+        w->re[s] = re;
+        w->im[s] = im;
+    }
+    for (int s = 0; s < n; s++) {
+        float d = 0.0f;
+        if (w->active[s / GATE_BLK] && s >= SPS / 2 && s + SPS / 2 < n) {
+            int a = s - SPS / 2, b = s + SPS / 2;
+            d = atan2f(w->im[b] * w->re[a] - w->re[b] * w->im[a],
+                       w->re[b] * w->re[a] + w->im[b] * w->im[a]);
+        }
+        w->disc[s] = d;
+    }
+}
+
+// Bit errors of an access address whose first symbol is centred on sample s. The decision level is
+// halfway between the mean of the ones and the mean of the zeros, so no offset has to be known.
+static int aa_match(const float *disc, int s, float *level, float *contrast)
+{
+    float one = 0.0f, zero = 0.0f;
+    for (int k = 0; k < 32; k++) {
+        if ((BLE_ADV_AA >> k) & 1u) one += disc[s + SPS * k];
+        else zero += disc[s + SPS * k];
+    }
+    one /= (float)AA_ONES;
+    zero /= (float)(32 - AA_ONES);
+    *contrast = one - zero;
+    *level = 0.5f * (one + zero);
+    if (*contrast < 1.0f) return 32;          // about 2.6 rad for BLE, near 0 for a plain carrier
+    int errs = 0;
+    for (int k = 0; k < 32 && errs < 2; k++) {
+        errs += (disc[s + SPS * k] > *level) != ((BLE_ADV_AA >> k) & 1u);
+    }
+    return errs;
+}
+
+// Noncoherent decision over three symbols: correlate with all eight neighbour patterns and keep the
+// middle bit of the best one. About 2 dB better than the discriminator, which matters for the MAC.
+static void make_templates(tmpl_t *t, float t0, float f)
+{
+    t->n0 = (int)ceilf(t0);
+    for (int i = 0; i < 3 * SPS; i++) {
+        float u = ((float)(t->n0 - t0) + (float)i) / (float)SPS;
+        float q0 = pulse_int(u), q1 = pulse_int(u - 1.0f), q2 = pulse_int(u - 2.0f);
+        for (int p = 0; p < 8; p++) {
+            float ph = 0.5f * PI_F * ((p & 1 ? q0 : -q0) + (p & 2 ? q1 : -q1) + (p & 4 ? q2 : -q2))
+                     + 2.0f * PI_F * f * (float)i / (float)SPS;
+            t->re[p][i] = cosf(ph);
+            t->im[p][i] = -sinf(ph);
+        }
+    }
+}
+
+static uint8_t decide_bit(const int16_t *iq, int n, const tmpl_t *t, int k)
+{
+    int first = t->n0 + SPS * (k - 1);
+    float best[2] = { -1.0f, -1.0f };
+    for (int p = 0; p < 8; p++) {
+        float cr = 0.0f, ci = 0.0f;
+        for (int i = 0; i < 3 * SPS; i++) {
+            int m = first + i;
+            if (m < 0 || m >= n) continue;
+            float x = (float)iq[2 * m], y = (float)iq[2 * m + 1];
+            cr += x * t->re[p][i] - y * t->im[p][i];
+            ci += x * t->im[p][i] + y * t->re[p][i];
+        }
+        float e = cr * cr + ci * ci;
+        int mid = (p >> 1) & 1;
+        if (e > best[mid]) best[mid] = e;
+    }
+    return best[1] > best[0];
+}
+
+// ---- estimator -------------------------------------------------------------
+
+typedef struct {
+    float f;          // carrier offset, cycles per symbol (MHz)
+    float g;          // modulation index over 0.5
+    float t0;         // sample index where symbol 0 starts
+    float var_f;      // predicted variance of f
+    float res_var;    // residual phase variance, rad^2
+    float res_max;    // largest residual, rad
+    float power;      // mean |iq|^2 over the samples used
+} fit_t;
+
+static float wrap_pi(float a) { return a - 2.0f * PI_F * floorf(a / (2.0f * PI_F) + 0.5f); }
+
+// The waveform seen from a first sample n0. The sample grid repeats every symbol, so the pulse is
+// needed at only 4 x 3 points.
+typedef struct {
+    int   n0;
+    int   m0[SPS];                 // symbol in which sample n0 + i falls
+    float q[SPS][3], dq[SPS][3];   // pulse integral and pulse of symbols m-1, m, m+1
+} grid_t;
+
+static void make_grid(grid_t *g, float t0, int n0)
+{
+    g->n0 = n0;
+    for (int i = 0; i < SPS; i++) {
+        float t = ((float)(n0 + i) - t0) / (float)SPS;
+        g->m0[i] = (int)floorf(t);
+        float frac = t - (float)g->m0[i];
+        for (int j = 0; j < 3; j++) {
+            g->q[i][j] = pulse_int(frac + 1.0f - (float)j);
+            g->dq[i][j] = pulse(frac + 1.0f - (float)j);
+        }
+    }
+}
+
+// Data phase of w->bit at modulation index 0.5, and its slope per symbol, at sample n0 + SPS * b + i.
+static void data_phase(const cfo_work_t *w, const grid_t *g, int nsym, int b, int i,
+                       float *ph, float *dph)
+{
+    int m = g->m0[i] + b;
+    int lo = m - 1 < 0 ? 0 : m - 1 > nsym ? nsym : m - 1;
+    float p = (float)w->cum[lo], d = 0.0f;
+    for (int j = 0; j < 3; j++) {
+        int k = m - 1 + j;
+        if (k < 0 || k >= nsym) continue;
+        float a = w->bit[k] ? 1.0f : -1.0f;
+        p += a * g->q[i][j];
+        d += a * g->dq[i][j];
+    }
+    *ph = 0.5f * PI_F * p;
+    *dph = 0.5f * PI_F * d;
+}
+
+// Adds sample s, turned back by the estimated phase, to *yr + j *yi.
+static void derotate(const int16_t *iq, int s, const fit_t *ft, float ph, float *yr, float *yi)
+{
+    float turns = ft->f * (((float)s - ft->t0) / (float)SPS) + ft->g * ph / (2.0f * PI_F);
+    int idx = (int)(turns * TURN_STEPS + 1048576.5f);      // the offset makes the cast round
+    float c = s_cos[idx & (TURN_STEPS - 1)];
+    float sn = s_cos[(idx - TURN_STEPS / 4) & (TURN_STEPS - 1)];
+    float x = (float)iq[2 * s], y = (float)iq[2 * s + 1];
+    *yr += x * c + y * sn;
+    *yi += y * c - x * sn;
+}
+
+static void sum_bits(cfo_work_t *w, int nsym)
+{
+    w->cum[0] = 0;
+    for (int k = 0; k < nsym; k++) w->cum[k + 1] = (int16_t)(w->cum[k] + (w->bit[k] ? 1 : -1));
+}
+
+// One Gauss-Newton step of phase = c + 2 pi f t + g * data(t - timing). Demodulates with the current
+// estimate, sums each symbol (coherently: the leftover rotation is small), fits the unwrapped block
+// phases against [1, t, data, d data/dt] and updates f, g and the timing.
+static bool fit_step(const int16_t *iq, int n, int nsym, cfo_work_t *w, fit_t *ft)
+{
+    // Half a symbol is left out at both ends, where unknown neighbours and the power ramp act.
+    int n0 = (int)ceilf(ft->t0 + 0.5f * SPS);
+    if (n0 < 0) n0 = 0;
+    int end = (int)floorf(ft->t0 + ((float)nsym - 0.5f) * SPS) + 1;
+    if (end > n) end = n;
+    int nb = (end - n0) / SPS;
+    if (nb < 32 || nb > MAX_SYM) return false;
+
+    grid_t g;
+    make_grid(&g, ft->t0, n0);
+
+    float prev = 0.0f, power = 0.0f;
+    float mt = 0.0f, mr = 0.0f, md = 0.0f, my = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        float yr = 0.0f, yi = 0.0f, rsum = 0.0f, dsum = 0.0f;
+        for (int i = 0; i < SPS; i++) {
+            int s = n0 + SPS * b + i;
+            float ph, dph;
+            data_phase(w, &g, nsym, b, i, &ph, &dph);
+            rsum += ph;
+            dsum += dph;
+            derotate(iq, s, ft, ph, &yr, &yi);
+            float x = (float)iq[2 * s], y = (float)iq[2 * s + 1];
+            power += x * x + y * y;
+        }
+        float arg = atan2f(yi, yr);
+        prev = b ? prev + wrap_pi(arg - prev) : arg;
+        w->ph[b] = prev;
+        w->ref[b] = rsum / (float)SPS;
+        w->dref[b] = dsum / (float)SPS;
+        mt += (float)b;
+        mr += w->ref[b];
+        md += w->dref[b];
+        my += prev;
+    }
+    mt /= (float)nb;
+    mr /= (float)nb;
+    md /= (float)nb;
+    my /= (float)nb;
+
+    // Normal equations on centred columns, which removes the constant.
+    float tt = 0, tr = 0, td = 0, rr = 0, rd = 0, dd = 0, ty = 0, ry = 0, dy = 0;
+    for (int b = 0; b < nb; b++) {
+        float t = (float)b - mt, r = w->ref[b] - mr, d = w->dref[b] - md, y = w->ph[b] - my;
+        tt += t * t; tr += t * r; td += t * d; rr += r * r; rd += r * d; dd += d * d;
+        ty += t * y; ry += r * y; dy += d * y;
+    }
+    float i11 = rr * dd - rd * rd, i12 = td * rd - tr * dd, i13 = tr * rd - td * rr;
+    float i22 = tt * dd - td * td, i23 = tr * td - tt * rd, i33 = tt * rr - tr * tr;
+    float det = tt * i11 + tr * i12 + td * i13;
+    if (!(det > 1e-6f * tt * rr * dd)) return false;
+    float ct = (i11 * ty + i12 * ry + i13 * dy) / det;
+    float cr = (i12 * ty + i22 * ry + i23 * dy) / det;
+    float cd = (i13 * ty + i23 * ry + i33 * dy) / det;
+
+    float sse = 0.0f, rmax = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        float e = w->ph[b] - my - ct * ((float)b - mt) - cr * (w->ref[b] - mr) - cd * (w->dref[b] - md);
+        sse += e * e;
+        if (fabsf(e) > rmax) rmax = fabsf(e);
+    }
+
+    ft->res_var = sse / (float)(nb - 4);
+    ft->res_max = rmax;
+    ft->var_f = ft->res_var * i11 / det / (4.0f * PI_F * PI_F);
+    ft->power = power / (float)(nb * SPS);
+    ft->f += ct / (2.0f * PI_F);
+    float shift = -cd / (ft->g + cr);             // symbols
+    ft->g += cr;
+    if (!(fabsf(shift) < 0.5f)) return false;
+    ft->t0 += shift * SPS;
+    return ft->g > 0.7f && ft->g < 1.3f;          // nominal range is 0.9 to 1.1
+}
+
+static bool fit_packet(const int16_t *iq, int n, int nsym, cfo_work_t *w, fit_t *ft)
+{
+    sum_bits(w, nsym);
+    // The first step starts from the coarse estimate, the second removes what it left.
+    for (int it = 0; it < 2; it++) {
+        if (!fit_step(iq, n, nsym, w, ft)) return false;
+    }
+    return true;
+}
+
+// Correlation of the last 8 symbols, to the very end of the last one, with the waveform of w->bit.
+static float tail_match(const int16_t *iq, int n, int nsym, const cfo_work_t *w, const fit_t *ft)
+{
+    int n0 = (int)ceilf(ft->t0 + (float)((nsym - 8) * SPS));
+    int end = (int)floorf(ft->t0 + (float)(nsym * SPS)) + 1;
+    if (end > n) end = n;
+    grid_t g;
+    make_grid(&g, ft->t0, n0);
+    float yr = 0.0f, yi = 0.0f;
+    for (int s = n0; s < end; s++) {
+        float ph, dph;
+        data_phase(w, &g, nsym, (s - n0) / SPS, (s - n0) % SPS, &ph, &dph);
+        derotate(iq, s, ft, ph, &yr, &yi);
+    }
+    return yr * yr + yi * yi;
+}
+
+// A wrong bit in the middle leaves a phase step that the fit residual shows, one in the last few
+// symbols does not. So flip each of those: the waveform as decided must still match clearly better.
+static bool tail_bits_ok(const int16_t *iq, int n, int nsym, cfo_work_t *w, const fit_t *ft)
+{
+    float as_decided = tail_match(iq, n, nsym, w, ft);
+    bool ok = true;
+    for (int k = nsym - 4; k < nsym && ok; k++) {
+        w->bit[k] ^= 1u;
+        sum_bits(w, nsym);
+        ok = tail_match(iq, n, nsym, w, ft) < TAIL_MARGIN * as_decided;
+        w->bit[k] ^= 1u;
+    }
+    sum_bits(w, nsym);
+    return ok;
 }
 
 static int8_t power_to_dbm(float avg_pwr)
@@ -35,153 +475,138 @@ static int8_t power_to_dbm(float avg_pwr)
     return (int8_t)lroundf(db);
 }
 
-bool cfo_estimate_ble_adv(const int16_t *iq_interleaved, size_t nsamples,
-                          uint32_t fs_hz, uint8_t channel, int32_t xtal_ppb,
-                          uint8_t out_mac[6], int32_t *out_cfo_hz, int8_t *out_rssi)
+// s: centre of the first access address symbol, level: its decision level. Fills *hit and returns
+// the sample after the symbols used, or 0 if there is no usable packet here.
+static int decode(const int16_t *iq, int n, int s, float level, uint8_t channel,
+                  cfo_hit_t *hit, cfo_work_t *w)
 {
-    if (!iq_interleaved || !out_mac || !out_cfo_hz || !out_rssi) return false;
-    if (fs_hz < 1000000u) return false;
-    if (channel != 37 && channel != 38 && channel != 39) return false;
+    // The discriminator at s spans s-2..s+2, the whole of that symbol.
+    float t0 = (float)(s - SPS / 2 - AA_SYM * SPS);
+    float f = level / (2.0f * PI_F);
+    if (t0 + ADDR_END_SYM * SPS > (float)(n + SPS)) return 0;
 
-    size_t decim = fs_hz / 1000000u;
-    size_t nsym = nsamples / decim;
-    // Minimum needed: 8 preamble + 32 AA + 16 hdr + 48 AdvA = 104 bits
-    if (nsym < 120) return false;
+    for (int k = 0; k < AA_SYM; k++) w->bit[k] = (0xAAu >> k) & 1u;
+    for (int k = 0; k < 32; k++) w->bit[AA_SYM + k] = (BLE_ADV_AA >> k) & 1u;
 
-    // Limit scratch buffer to a safe stack size (up to 1024 1-MS/s samples).
-    enum { MAX_SYM = 1024 };
-    if (nsym > MAX_SYM) nsym = MAX_SYM;
+    make_templates(&w->tmpl, t0, f);
+    for (int k = HDR_SYM; k < ADDR_END_SYM; k++) w->bit[k] = decide_bit(iq, n, &w->tmpl, k);
 
-    float re[MAX_SYM];
-    float im[MAX_SYM];
-    float pwr[MAX_SYM];
-    float max_pwr = 0.0f;
+    uint8_t pdu[2 + 37 + 3];
+    pack_bits(&w->bit[HDR_SYM], 8, pdu);
+    dewhiten(pdu, 8, channel);
+    if (!header_ok(pdu[0], pdu[1])) return 0;
 
-    // Simple boxcar decimation to 1 MS/s + DC offset removal.
-    double mi = 0.0, mq = 0.0;
-    for (size_t s = 0; s < nsym; s++) {
-        double si = 0.0, sq = 0.0;
-        size_t base = s * decim;
-        for (size_t k = 0; k < decim; k++) {
-            si += (double)iq_interleaved[(base + k) * 2];
-            sq += (double)iq_interleaved[(base + k) * 2 + 1];
+    int len = pdu[1], nsym = HDR_SYM + 8 * (2 + len + 3);
+    bool whole = t0 + (float)(nsym * SPS) <= (float)(n + SPS);
+    if (whole) {
+        for (int k = ADDR_END_SYM; k < nsym; k++) w->bit[k] = decide_bit(iq, n, &w->tmpl, k);
+        pack_bits(&w->bit[HDR_SYM], 2 + len + 3, pdu);
+        dewhiten(pdu, 2 + len + 3, channel);
+        uint32_t rx = 0;                          // sent from bit 23 down
+        for (int i = 0; i < 24; i++) {
+            rx = (rx << 1) | ((pdu[2 + len + i / 8] >> (i % 8)) & 1u);
         }
-        re[s] = (float)(si / (double)decim);
-        im[s] = (float)(sq / (double)decim);
-        mi += re[s];
-        mq += im[s];
-    }
-    mi /= (double)nsym;
-    mq /= (double)nsym;
-    for (size_t s = 0; s < nsym; s++) {
-        re[s] -= (float)mi;
-        im[s] -= (float)mq;
-        pwr[s] = re[s] * re[s] + im[s] * im[s];
-        if (pwr[s] > max_pwr) max_pwr = pwr[s];
-    }
-    if (max_pwr < 25.0f) return false; // pure noise floor
-
-    float thresh = max_pwr * 0.25f;
-
-    // FM discriminator: instantaneous phase diff between consecutive 1-MS/s samples.
-    // dphi in radians/us => freq_hz = dphi * 1e6 / (2 * PI).
-    float dphi[MAX_SYM];
-    dphi[0] = 0.0f;
-    for (size_t s = 1; s < nsym; s++) {
-        float cr = re[s] * re[s - 1] + im[s] * im[s - 1];
-        float ci = im[s] * re[s - 1] - re[s] * im[s - 1];
-        dphi[s] = atan2f(ci, cr);
+        // A complete PDU that fails its CRC is dropped, not reported from its header: we know a
+        // bit is wrong and not which one, and a wrong MAC is worse than a missed packet.
+        if (crc24(pdu, 2 + len) != rx) return 0;
+    } else {
+        nsym = ADDR_END_SYM;
     }
 
-    // Coarse CFO estimate over active burst using mean dphi of balanced transitions.
-    // Slide to find Access Address (0x8E89BED6, LSB-first) allowing up to 2 bit errors.
-    int best_pos = -1;
-    int best_err = 3;
-    float best_dphi_off = 0.0f;
+    fit_t ft = { .f = f, .g = 1.0f, .t0 = t0 };
+    if (!fit_packet(iq, n, nsym, w, &ft)) return 0;
+    // Without a CRC the fit is the check: one wrong bit leaves a phase step of pi.
+    if (!whole && (ft.res_var > 0.1f || ft.res_max > 1.1f || !tail_bits_ok(iq, n, nsym, w, &ft))) {
+        return 0;
+    }
+    if (!(fabsf(ft.f) < 0.25f)) return 0;         // no crystal is 250 kHz off
 
-    for (size_t start = 8; start + 32 + 16 + 48 <= nsym; start++) {
-        if (pwr[start] < thresh || pwr[start + 20] < thresh) continue;
+    for (int i = 0; i < 6; i++) hit->mac[i] = pdu[2 + 5 - i];
+    hit->cfo_hz = (int32_t)lroundf(ft.f * 1e6f);
+    float sigma = sqrtf(ft.var_f) * 1e6f;
+    hit->sigma_hz = sigma >= 65535.0f ? 65535u : sigma > 1.0f ? (uint16_t)lroundf(sigma) : 1u;
+    hit->rssi_dbm = power_to_dbm(ft.power / (float)(CFO_DDC_GAIN * CFO_DDC_GAIN));
+    hit->channel = channel;
+    hit->crc_ok = whole;
+    return (int)ft.t0 + nsym * SPS;
+}
 
-        // Local mean dphi across the 32-bit AA (has 16 zeros and 16 ones? BLE AA has 15 zeros, 17 ones -> close enough)
-        float sum = 0.0f;
-        for (size_t k = 0; k < 32; k++) sum += dphi[start + k];
-        float mean_d = sum / 32.0f;
+int cfo_scan_ble(const int16_t *iq, size_t n, uint8_t channel, cfo_hit_t *out, int max, cfo_work_t *w)
+{
+    if (!iq || !out || !w || max <= 0 || channel < 37 || channel > 39) return 0;
+    if (n > CFO_WIN_MAX) n = CFO_WIN_MAX;
+    if (n < (ADDR_END_SYM - 1) * SPS || !energy_gate(iq, n, w)) return 0;
 
-        // Also refine using equal-weight min/max envelope midpoint.
-        float lo = 10.0f, hi = -10.0f;
-        for (size_t k = 0; k < 32; k++) {
-            float v = dphi[start + k];
-            if (v < lo) lo = v;
-            if (v > hi) hi = v;
-        }
-        float mid = 0.5f * (lo + hi);
-        // Reject flat carriers / non-GFSK signals.
-        if ((hi - lo) < 0.8f) continue;
+    init_cos();
+    filter_active(iq, (int)n, w);
 
-        int errs = 0;
-        for (size_t k = 0; k < 32; k++) {
-            uint8_t bit = (dphi[start + k] > mid) ? 1u : 0u;
-            uint8_t exp = (uint8_t)((BLE_ADV_AA >> k) & 1u);
-            if (bit != exp) {
-                errs++;
-                if (errs >= best_err) break;
+    int found = 0;
+    int last = (int)n - 31 * SPS;                 // last start with all 32 symbols inside
+    for (int s = 0; s < last && found < max; s++) {
+        if (!w->active[s / GATE_BLK]) continue;
+        float level, contrast;
+        int errs = aa_match(w->disc, s, &level, &contrast);
+        if (errs > 1) continue;
+        // Neighbouring phases match too: take the cleanest of this symbol.
+        int best = s;
+        for (int k = s + 1; k < s + SPS && k < last; k++) {
+            float l, c;
+            int e = aa_match(w->disc, k, &l, &c);
+            if (e < errs || (e == errs && c > contrast)) {
+                best = k; errs = e; level = l; contrast = c;
             }
         }
-        if (errs < best_err) {
-            best_err = errs;
-            best_pos = (int)start;
-            best_dphi_off = 0.5f * (mid + mean_d);
-            // Re-center strictly on midpoint of actual 1/0 clusters for CFO accuracy.
-            float s0 = 0.0f, s1 = 0.0f;
-            int n0 = 0, n1 = 0;
-            for (size_t k = 0; k < 32; k++) {
-                if ((BLE_ADV_AA >> k) & 1u) { s1 += dphi[start + k]; n1++; }
-                else                          { s0 += dphi[start + k]; n0++; }
-            }
-            if (n0 > 0 && n1 > 0) {
-                best_dphi_off = 0.5f * ((s0 / (float)n0) + (s1 / (float)n1));
-            }
-            if (errs == 0) break;
+        int end = decode(iq, (int)n, best, level, channel, &out[found], w);
+        if (end > 0) found++;
+        s = end > s ? end - 1 : s + 2 * SPS - 1;
+    }
+    return found;
+}
+
+// ---- per-device averaging --------------------------------------------------
+
+#define AGG_PERIOD_MS 5000u
+
+static float channel_mhz(uint8_t ch) { return ch == 37 ? 2402.0f : ch == 38 ? 2426.0f : 2480.0f; }
+
+void cfo_agg_init(cfo_agg_t *a) { memset(a, 0, sizeof(*a)); }
+
+bool cfo_agg_add(cfo_agg_t *a, const cfo_hit_t *h, uint32_t now_ms, cfo_hit_t *out)
+{
+    int hit = -1, spare = 0;
+    for (int i = 0; i < CFO_AGG_SLOTS; i++) {
+        if (a->dev[i].used && memcmp(a->dev[i].mac, h->mac, 6) == 0) {
+            hit = i;
+            break;
+        }
+        if (a->dev[spare].used &&
+            (!a->dev[i].used || now_ms - a->dev[i].seen_ms > now_ms - a->dev[spare].seen_ms)) {
+            spare = i;
         }
     }
-
-    if (best_pos < 0) return false;
-
-    size_t pdu_start = (size_t)best_pos + 32;
-    uint8_t lfsr = lfsr_init_for_ch(channel);
-    uint8_t raw[8]; // 2-byte header + 6-byte AdvA
-    for (int by = 0; by < 8; by++) {
-        uint8_t v = 0;
-        for (int b = 0; b < 8; b++) {
-            size_t idx = pdu_start + (size_t)(by * 8 + b);
-            uint8_t bit = (dphi[idx] > best_dphi_off) ? 1u : 0u;
-            v |= (uint8_t)(bit << b);
-        }
-        raw[by] = ble_dewhiten_byte(v, &lfsr);
+    bool first = hit < 0;
+    if (first) {
+        hit = spare;
+        memset(&a->dev[hit], 0, sizeof(a->dev[hit]));
+        memcpy(a->dev[hit].mac, h->mac, 6);
+        a->dev[hit].used = true;
     }
 
-    // Validate plausible advertising PDU length (6..37 bytes for AdvA + payload).
-    uint8_t pdu_len = raw[1] & 0x3Fu;
-    if (pdu_len < 6 || pdu_len > 37) return false;
+    // A crystal error is a fraction of the carrier: bring every channel to the same one first.
+    float scale = (float)CFO_REF_MHZ / channel_mhz(h->channel);
+    float sigma = (h->sigma_hz ? (float)h->sigma_hz : 1.0f) * scale;
+    float weight = 1.0f / (sigma * sigma);
+    a->dev[hit].seen_ms = now_ms;
+    a->dev[hit].sum_w += weight;
+    a->dev[hit].sum_wv += weight * scale * (float)h->cfo_hz;
+    if (!first && now_ms - a->dev[hit].report_ms < AGG_PERIOD_MS) return false;
 
-    // AdvA is LSB-first on air -> store big-endian (canonical AA:BB:CC:DD:EE:FF).
-    for (int i = 0; i < 6; i++) {
-        out_mac[i] = raw[2 + (5 - i)];
-    }
-
-    // Average power over AA + header + AdvA for RSSI.
-    float psum = 0.0f;
-    for (size_t k = 0; k < 32 + 64; k++) {
-        psum += pwr[(size_t)best_pos + k];
-    }
-    *out_rssi = power_to_dbm(psum / 96.0f);
-
-    float cfo_hz = best_dphi_off * (1000000.0f / (2.0f * PI_F));
-    // Compensate for known receiver crystal offset at 2.4 GHz (~2.402 GHz).
-    float rx_corr_hz = (float)xtal_ppb * 2.402f;
-    cfo_hz -= rx_corr_hz;
-    if (cfo_hz > 250000.0f || cfo_hz < -250000.0f) return false;
-
-    *out_cfo_hz = (int32_t)lroundf(cfo_hz);
+    *out = *h;
+    out->cfo_hz = (int32_t)lroundf(a->dev[hit].sum_wv / a->dev[hit].sum_w);
+    float s = sqrtf(1.0f / a->dev[hit].sum_w);
+    out->sigma_hz = s >= 65535.0f ? 65535u : s > 1.0f ? (uint16_t)lroundf(s) : 1u;
+    a->dev[hit].report_ms = now_ms;
+    a->dev[hit].sum_w = 0.0f;       // start over: a crystal drifts with temperature
+    a->dev[hit].sum_wv = 0.0f;
     return true;
 }

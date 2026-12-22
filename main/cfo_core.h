@@ -1,4 +1,4 @@
-// cfo_core.h — Pure-C BLE advertising GFSK demodulator & PHY CFO estimator.
+// cfo_core.h — Pure-C BLE advertising receiver that measures each transmitter's carrier offset.
 //
 // Zero FreeRTOS / esp_* dependencies so it compiles and tests on the host and
 // is shared directly between Aether (ESP32-C6) and sentinel_s3 (ESP32-S3).
@@ -12,18 +12,51 @@
 extern "C" {
 #endif
 
-// Estimate BLE Advertising PDU Carrier Frequency Offset (Hz) and AdvA MAC
-// from interleaved raw I/Q samples (I0, Q0, I1, Q1, ...).
-//
-// channel: BLE advertising channel (37, 38, or 39) for de-whitening.
-// fs_hz:   sample rate in Hz (must be an integer multiple >= 1 MS/s, e.g. 40000000).
-// xtal_ppb: receiver crystal correction already applied (subtracted from residual).
-//
-// Returns true if a valid BLE advertising Access Address (0x8E89BED6) and PDU
-// header were found, filling out_mac (big-endian wire order), out_cfo_hz, and out_rssi.
-bool cfo_estimate_ble_adv(const int16_t *iq_interleaved, size_t nsamples,
-                          uint32_t fs_hz, uint8_t channel, int32_t xtal_ppb,
-                          uint8_t out_mac[6], int32_t *out_cfo_hz, int8_t *out_rssi);
+#define CFO_IN_HZ     40000000u   // raw capture rate, LO at 2414 MHz
+#define CFO_FS_HZ     4000000u    // per-channel rate after down-conversion
+#define CFO_WIN_MAX   4608u       // complex samples per channel (46080 raw)
+#define CFO_DDC_GAIN  10          // cfo_ddc_pair output amplitude over raw capture amplitude
+#define CFO_AGG_SLOTS 64
+#define CFO_REF_MHZ   2440u       // carrier that cfo_agg_add reports refer to
+
+typedef struct {
+    uint8_t  mac[6];      // most significant byte first
+    int32_t  cfo_hz;      // transmitter minus receiver LO, before any LO correction
+    uint16_t sigma_hz;    // 1-sigma error predicted from the fit residual and length
+    int8_t   rssi_dbm;
+    uint8_t  channel;     // 37, 38 or 39
+    bool     crc_ok;      // the whole PDU was inside the window and its CRC-24 matched
+} cfo_hit_t;
+
+// Channel 37 sits at -12 MHz and channel 38 at +12 MHz of a 2414 MHz LO. raw: interleaved I,Q; n a multiple
+// of 10. Writes n/10 complex samples to each output. Keeps no state: callers pass 10-sample aligned blocks.
+void cfo_ddc_pair(const int16_t *raw_iq, size_t n, int16_t *ch37_iq, int16_t *ch38_iq);
+
+typedef struct cfo_work cfo_work_t;           // scratch, about CFO_WIN_MAX floats per array; caller allocates once
+size_t cfo_work_size(void);
+
+// Finds every BLE advertising packet in a 4 MS/s window. Returns the number of hits written.
+// iq: interleaved I,Q at CFO_DDC_GAIN (only rssi_dbm depends on the gain); at most CFO_WIN_MAX
+// samples are read. The noise floor is taken from the window itself, so a window that one signal
+// fills from end to end yields nothing.
+int cfo_scan_ble(const int16_t *iq, size_t n, uint8_t channel, cfo_hit_t *out, int max, cfo_work_t *w);
+
+// Averages what each device sent since its last report. Zeroed or cfo_agg_init'ed before use.
+typedef struct {
+    struct {
+        uint8_t  mac[6];
+        bool     used;
+        uint32_t seen_ms, report_ms;
+        float    sum_w, sum_wv;   // sum of 1/sigma^2 and of cfo/sigma^2, both at CFO_REF_MHZ
+    } dev[CFO_AGG_SLOTS];
+} cfo_agg_t;
+
+void cfo_agg_init(cfo_agg_t *a);
+// Inverse-variance average per MAC. Returns true and fills *out when this device should be reported:
+// its first hit, then at most once per 5000 ms. When full, the device seen longest ago is replaced.
+// A crystal offset is a fraction of the carrier, so in *out cfo_hz and sigma_hz refer to CFO_REF_MHZ,
+// so values from different channels compare directly.
+bool cfo_agg_add(cfo_agg_t *a, const cfo_hit_t *h, uint32_t now_ms, cfo_hit_t *out);
 
 #ifdef __cplusplus
 }

@@ -16,10 +16,6 @@ extern "C" {
 int sdr_spec_sweep(sentinel_spec_t *spec,
                    sentinel_vtx_t *vtx_out, int vtx_max, int *vtx_count);
 
-// Opportunistic raw-I/Q BLE advertising CFO sniff on channels 37/38/39.
-// Returns number of decoded CFO fingerprints written to out (0..max).
-int sdr_cfo_sniff(int32_t xtal_ppb, sentinel_cfo_t *out, int max);
-
 #ifdef __cplusplus
 }
 #endif
