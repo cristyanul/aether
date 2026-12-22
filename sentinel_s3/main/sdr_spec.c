@@ -21,6 +21,10 @@ extern int32_t esp_sdr_fofs_khz; /* reset kHz sub-offset before whole-MHz sweep 
 static float s_hann[FFT_N];
 static bool  s_hann_init = false;
 
+// Static, not on the stack: with them the sweep's frame passed 3 KB. Only the SDR task sweeps.
+static float s_re[FFT_N], s_im[FFT_N];
+static float s_avg_psd[FFT_N], s_min_psd[FFT_N], s_max_psd[FFT_N];
+
 static void init_hann(void)
 {
     if (s_hann_init) return;
@@ -98,7 +102,7 @@ static int capture_center_psd(uint32_t center_mhz, float avg_psd[FFT_N],
         max_psd[i] = 0.0f;
     }
 
-    float re[FFT_N], im[FFT_N];
+    float *re = s_re, *im = s_im;
     int got = 0;
 
     for (int b = 0; b < NUM_BURSTS; b++) {
@@ -178,7 +182,7 @@ static bool detect_elrs_fhss(sentinel_vtx_t *hit)
     uint16_t hop_mask = 0;
     int8_t best_dbm = -98;
     uint16_t best_mhz = 2440;
-    float re[FFT_N], im[FFT_N], psd[FFT_N];
+    float *re = s_re, *im = s_im, *psd = s_avg_psd;   // free here: the sweep has binned its centres
 
     for (int b = 0; b < 6; b++) {
         if (b > 0) sdr_sleep_ms(8);
@@ -277,7 +281,7 @@ int sdr_spec_sweep(sentinel_spec_t *spec,
 
     // Three overlapping 40 MS/s captures covering 2400..2480 MHz cleanly (±16 MHz useful each)
     static const uint32_t centers[3] = { 2415, 2442, 2468 };
-    float avg_psd[FFT_N], min_psd[FFT_N], max_psd[FFT_N];
+    float *avg_psd = s_avg_psd, *min_psd = s_min_psd, *max_psd = s_max_psd;
     int ok_centers = 0;
 
     for (int c = 0; c < 3; c++) {

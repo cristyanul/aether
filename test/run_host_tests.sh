@@ -36,7 +36,7 @@ run() {
 run awdl    test/awdl_build_test.c   main/decoys_awdl.c
 run thread  test/thread_build_test.c main/decoys_thread.c
 run tracker test/tracker_id_test.c   main/tracker_id.c
-run detect  test/detect_core_test.c  main/detect_core.c
+run detect  test/detect_core_test.c  main/detect_core.c main/sentinel_proto.c
 run jam     test/jam_core_test.c     main/jam_core.c
 run evlog   test/event_log_test.c    main/event_log.c
 run fprint  test/fingerprint_test.c  main/fingerprint.c

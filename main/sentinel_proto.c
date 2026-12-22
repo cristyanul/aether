@@ -83,17 +83,21 @@ static int split_csv(char *s, char *tok[], int max_tok)
 
 static bool parse_hb(char *tok[], int ntok, sentinel_msg_t *out)
 {
-    if (ntok != 6 && ntok != 8) return false;
-    uint32_t uptime = 0, mode = 0, ready = 0, tx_caps = 0, tx_pkts = 0;
+    if (ntok != 6 && ntok != 8 && ntok != 10) return false;
+    uint32_t uptime = 0, mode = 0, ready = 0, tx_caps = 0, tx_pkts = 0, cfo_ms = 0, cfo_hits = 0;
     int32_t xtal = 0, temp = 0;
     if (!parse_u32_range(tok[1], 0, 0xFFFFFFFFu, &uptime)) return false;
     if (!parse_u32_range(tok[2], 0, 255, &mode)) return false;
     if (!parse_i32_range(tok[3], -500000, 500000, &xtal)) return false;
     if (!parse_i32_range(tok[4], -60, 125, &temp)) return false;
     if (!parse_u32_range(tok[5], 0, 1, &ready)) return false;
-    if (ntok == 8) {
+    if (ntok >= 8) {
         if (!parse_u32_range(tok[6], 0, 255, &tx_caps)) return false;
         if (!parse_u32_range(tok[7], 0, 0xFFFFFFFFu, &tx_pkts)) return false;
+    }
+    if (ntok == 10) {
+        if (!parse_u32_range(tok[8], 0, 0xFFFFFFFFu, &cfo_ms)) return false;
+        if (!parse_u32_range(tok[9], 0, 0xFFFFFFFFu, &cfo_hits)) return false;
     }
     out->kind = SENT_MSG_HB;
     out->d.hb.uptime_s  = uptime;
@@ -103,6 +107,8 @@ static bool parse_hb(char *tok[], int ntok, sentinel_msg_t *out)
     out->d.hb.lte_ready = (ready != 0);
     out->d.hb.tx_caps   = (uint8_t)tx_caps;
     out->d.hb.tx_pkts   = tx_pkts;
+    out->d.hb.cfo_window_ms = cfo_ms;
+    out->d.hb.cfo_hits  = cfo_hits;
     return true;
 }
 
@@ -169,8 +175,8 @@ static bool parse_spec(char *tok[], int ntok, sentinel_msg_t *out)
 
 static bool parse_cfo(char *tok[], int ntok, sentinel_msg_t *out)
 {
-    if (ntok != 6) return false;
-    uint32_t radio = 0, ch = 0;
+    if (ntok != 7) return false;
+    uint32_t radio = 0, ch = 0, sigma = 0;
     int32_t cfo = 0, rssi = 0;
     uint8_t mac[6];
     if (!parse_u32_range(tok[1], 0, 1, &radio)) return false;
@@ -178,12 +184,14 @@ static bool parse_cfo(char *tok[], int ntok, sentinel_msg_t *out)
     if (!parse_i32_range(tok[3], -500000, 500000, &cfo)) return false;
     if (!parse_i32_range(tok[4], -127, 20, &rssi)) return false;
     if (!parse_u32_range(tok[5], 0, 200, &ch)) return false;
+    if (!parse_u32_range(tok[6], 1, 65535, &sigma)) return false;
     out->kind = SENT_MSG_CFO;
     out->d.cfo.radio   = (uint8_t)radio;
     memcpy(out->d.cfo.mac, mac, 6);
     out->d.cfo.cfo_hz  = cfo;
     out->d.cfo.rssi    = (int8_t)rssi;
     out->d.cfo.channel = (uint8_t)ch;
+    out->d.cfo.sigma_hz = (uint16_t)sigma;
     return true;
 }
 
@@ -230,6 +238,12 @@ static bool parse_tx(char *tok[], int ntok, sentinel_msg_t *out)
 void sentinel_mac_to_addr(const uint8_t mac[6], uint8_t addr[6])
 {
     for (int i = 0; i < 6; i++) addr[i] = mac[5 - i];
+}
+
+void sentinel_cfo_id(const sentinel_cfo_t *c, uint8_t id[6])
+{
+    if (c->radio == 0) sentinel_mac_to_addr(c->mac, id);
+    else memcpy(id, c->mac, 6);
 }
 
 bool sentinel_parse_line(const char *line, sentinel_msg_t *out)

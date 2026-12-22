@@ -715,6 +715,25 @@ function drawSparkline(spec) {
     }).join('');
 }
 
+// The last poll's S3 counters: the CFO row shows the difference between two heartbeats.
+let cfoPrev = null;
+function showCfoListening(d) {
+    const el = document.getElementById('sent-cfo');
+    const cur = d.connected ? { up: d.uptime_s, ms: d.cfo_window_ms, hits: d.cfo_hits } : null;
+    // Same heartbeat as the last poll: keep what is shown.
+    if (!el || (cur && cfoPrev && cur.up === cfoPrev.up)) return;
+    let text = '—';
+    if (cur && cfoPrev) {
+        const s = cur.up - cfoPrev.up, ms = cur.ms - cfoPrev.ms, hits = cur.hits - cfoPrev.hits;
+        // Negative after an S3 restart. uptime_s is whole seconds, so the share can round past 100.
+        if (s > 0 && ms >= 0 && hits >= 0) {
+            text = Math.min(100, Math.round(ms / (s * 10))) + '% · ' + Math.round(hits * 60 / s) + '/min';
+        }
+    }
+    el.textContent = text;
+    cfoPrev = cur;
+}
+
 async function fetchSentinel() {
     try {
         const res = await fetch('/api/sentinel');
@@ -762,6 +781,7 @@ async function fetchSentinel() {
         }
         const txEl = document.getElementById('sent-tx-counts');
         if (txEl) txEl.textContent = (d.tx_cfo || 0) + ' / ' + (d.tx_bistatic || 0);
+        showCfoListening(d);
         drawSparkline(d.spec);
         drawWaterfall(d.spec);
         const cells = d.cells || [];

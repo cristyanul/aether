@@ -41,6 +41,8 @@ typedef struct {
     uint32_t tx_pkts;
     uint32_t tx_cfo_cnt;
     uint32_t tx_bistatic_cnt;
+    uint32_t cfo_window_ms;
+    uint32_t cfo_hits;
     bistatic_snap_t     bistatic;
     sentinel_selftest_t selftest;
 } sentinel_status_t;

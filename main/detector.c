@@ -113,11 +113,11 @@ void detector_hint_macro_move(void)
     }
 }
 
-void detector_report_cfo(dc_radio_t radio, const uint8_t id[6], int32_t cfo_hz)
+void detector_report_cfo(dc_radio_t radio, const uint8_t id[6], int32_t cfo_hz, uint16_t sigma_hz)
 {
     if (!s_lock || !id) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        dc_ingest_cfo(&s_state, radio, id, cfo_hz, now_ms());
+        dc_ingest_cfo(&s_state, radio, id, cfo_hz, sigma_hz, now_ms());
         xSemaphoreGive(s_lock);
     }
 }

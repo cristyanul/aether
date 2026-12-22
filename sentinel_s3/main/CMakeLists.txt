@@ -4,6 +4,7 @@ set(CELL_SCAN "${NOMODEM}/apps/cell_scan/main")
 idf_component_register(
     SRCS
         "main.c"
+        "sdr_cfo.c"
         "sdr_spec.c"
         "sdr_tx.c"
         "../../main/sentinel_proto.c"
@@ -29,9 +30,14 @@ set_source_files_properties(
     "${CELL_SCAN}/pss.c"
     "${CELL_SCAN}/sss.c"
     "${CELL_SCAN}/synth.c"
+    "sdr_cfo.c"
     "sdr_spec.c"
     "sdr_tx.c"
     "../../main/cfo_core.c"
     "../../main/sdr_tx_core.c"
     PROPERTIES COMPILE_OPTIONS "-O2;-ffast-math"
 )
+
+# No function on the SDR path may have a large stack frame.
+set_property(SOURCE "main.c" "sdr_cfo.c" "sdr_spec.c" "../../main/cfo_core.c"
+    APPEND PROPERTY COMPILE_OPTIONS "-Wframe-larger-than=2048")

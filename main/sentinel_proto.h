@@ -39,7 +39,7 @@ typedef enum {
     SENT_MSG_TX,
 } sentinel_msg_kind_t;
 
-// HB,<uptime_s>,<mode>,<xtal_ppb>,<temp_c>,<lte_ready>[,<tx_caps>,<tx_pkts>]
+// HB,<uptime_s>,<mode>,<xtal_ppb>,<temp_c>,<lte_ready>[,<tx_caps>,<tx_pkts>[,<cfo_window_ms>,<cfo_hits>]]
 typedef struct {
     uint32_t uptime_s;
     uint8_t  mode;
@@ -48,6 +48,8 @@ typedef struct {
     bool     lte_ready;
     uint8_t  tx_caps;
     uint32_t tx_pkts;
+    uint32_t cfo_window_ms;   // air time listened for CFO since the S3 booted, wrapping
+    uint32_t cfo_hits;        // BLE packets measured in it, wrapping
 } sentinel_hb_t;
 
 // CELL,<mhz_x10>,<band>,<pci>,<plmn>,<tac>,<cell_id>,<sig_x10>,<snr_x10>,<width>
@@ -73,13 +75,14 @@ typedef struct {
     int8_t   bins[SENTINEL_SPEC_MAX_BINS];
 } sentinel_spec_t;
 
-// CFO,<radio>,<aa:bb:cc:dd:ee:ff>,<cfo_hz>,<rssi>,<ch>
+// CFO,<radio>,<aa:bb:cc:dd:ee:ff>,<cfo_hz>,<rssi>,<ch>,<sigma_hz>
 typedef struct {
     uint8_t radio;     // 0 = BLE, 1 = Wi-Fi (matches dc_radio_t)
     uint8_t mac[6];
     int32_t cfo_hz;
     int8_t  rssi;
     uint8_t channel;
+    uint16_t sigma_hz; // 1-sigma error of cfo_hz, 1..65535
 } sentinel_cfo_t;
 
 // VTX,<mhz>,<bw_mhz>,<peak_dbm>,<kind>
@@ -120,6 +123,8 @@ bool sentinel_parse_line(const char *line, sentinel_msg_t *out);
 
 // Frame order (AA:BB:..) to NimBLE ble_addr_t.val order (least significant byte first).
 void sentinel_mac_to_addr(const uint8_t mac[6], uint8_t addr[6]);
+// The id the detector knows a CFO report's device by: NimBLE order for BLE, frame order for Wi-Fi.
+void sentinel_cfo_id(const sentinel_cfo_t *c, uint8_t id[6]);
 
 // Format a command frame "$CMD,<cmd>[,<arg>]*<XXXX>\n" into buf.
 // Returns the number of bytes written (excluding NUL), or -1 on error/truncation.

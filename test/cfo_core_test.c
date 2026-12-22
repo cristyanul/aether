@@ -383,6 +383,48 @@ static void test_ddc(void)
     }
 }
 
+// The first run of a capture sits in the ring the output goes back into, as on the S3, so reading a
+// word after it was overwritten shows as wrong samples.
+typedef struct {
+    const uint32_t *ring, *all;
+    uint32_t start;
+    size_t first;              // words held in the ring
+} cap_t;
+
+static void cap_read(const void *ctx, size_t from, size_t n, uint32_t *out)
+{
+    const cap_t *c = ctx;
+    for (size_t k = 0; k < n; k++, from++) {
+        out[k] = from < c->first ? c->ring[(c->start + from) % CFO_RING_WORDS] : c->all[from];
+    }
+}
+
+static void test_ddc_capture(void)
+{
+    static uint32_t all[48000], ring[CFO_RING_WORDS];
+    static int16_t raw[2 * 48000], w37[2 * 4800], w38[2 * 4800], g37[2 * CFO_WIN_MAX], g38[2 * CFO_WIN_MAX];
+    for (int i = 0; i < 48000; i++) {
+        int in = (int)(urand() * 1024) - 512, q = (int)(urand() * 1024) - 512;
+        all[i] = ((uint32_t)(in & 0x3ff) << 10) | (uint32_t)(q & 0x3ff);      // the S3 receive word
+        raw[2 * i] = (int16_t)in;
+        raw[2 * i + 1] = (int16_t)q;
+    }
+    static const struct { size_t count; uint32_t start; } k[] = {
+        { 46080, 0 }, { 46080, 16000 }, { 47000, 7 }, { 12345, 16383 }, { 161, 200 }, { 9, 0 },
+    };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        size_t used = (k[i].count < CFO_WIN_MAX * 10 ? k[i].count : CFO_WIN_MAX * 10) / 10 * 10;
+        cap_t c = { ring, all, k[i].start, k[i].count < 15483 ? k[i].count : 15483 };
+        for (size_t s = 0; s < c.first; s++) ring[(c.start + s) % CFO_RING_WORDS] = all[s];
+        memset(g37, 0, sizeof(g37));
+        memset(g38, 0, sizeof(g38));
+        assert(cfo_ddc_capture(cap_read, &c, k[i].count, ring, c.start, g37, g38) == used / 10);
+        cfo_ddc_pair(raw, used, w37, w38);
+        assert(memcmp(g37, w37, used / 10 * 4) == 0 && memcmp(g38, w38, used / 10 * 4) == 0);
+    }
+    printf("cfo: capture split ok\n");
+}
+
 static cfo_hit_t mk_hit(uint32_t id, int32_t cfo, uint16_t sigma)
 {
     cfo_hit_t h = { .cfo_hz = cfo, .sigma_hz = sigma, .rssi_dbm = -60, .channel = 37, .crc_ok = true };
@@ -448,6 +490,7 @@ int main(void)
     test_bad_crc_dropped();
     test_two_in_a_row();
     test_ddc();
+    test_ddc_capture();
     test_agg();
     test_just_short();
     test_edges();

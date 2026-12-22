@@ -33,6 +33,17 @@ typedef struct {
 // of 10. Writes n/10 complex samples to each output. Keeps no state: callers pass 10-sample aligned blocks.
 void cfo_ddc_pair(const int16_t *raw_iq, size_t n, int16_t *ch37_iq, int16_t *ch38_iq);
 
+// cfo_ddc_pair for an S3 capture whose memory is the only room left for the result. read() copies words
+// [from, from + n) of the capture, I in bits 19:10 and Q in 9:0. ring is a CFO_RING_WORDS buffer that
+// holds the capture's first run from index start; the output is collected there, 2 words for every 10
+// read, so the writing never catches up with the reading. ch37_iq and ch38_iq are written only after
+// the last read, so they may lie over later runs. Uses at most 10 * CFO_WIN_MAX of count words and
+// returns the complex samples written to each channel.
+#define CFO_RING_WORDS 16384u
+typedef void (*cfo_read_fn)(const void *ctx, size_t from, size_t n, uint32_t *out);
+size_t cfo_ddc_capture(cfo_read_fn read, const void *ctx, size_t count, uint32_t *ring, uint32_t start,
+                       int16_t *ch37_iq, int16_t *ch38_iq);
+
 typedef struct cfo_work cfo_work_t;           // scratch, about CFO_WIN_MAX floats per array; caller allocates once
 size_t cfo_work_size(void);
 

@@ -749,6 +749,7 @@ static esp_err_t api_sentinel_get(httpd_req_t *req) {
         "\"mode\":%u,\"xtal_ppb\":%ld,\"temp_c\":%d,\"uptime_s\":%lu,"
         "\"rx_frames\":%lu,\"crc_errors\":%lu,"
         "\"tx_caps\":%u,\"tx_pkts\":%lu,\"tx_cfo\":%lu,\"tx_bistatic\":%lu,"
+        "\"cfo_window_ms\":%lu,\"cfo_hits\":%lu,"
         "\"bistatic\":{\"tx\":%lu,\"rx\":%lu,\"rssi\":%d,\"base_x10\":%d,\"delta_x10\":%d,\"prr\":%u,\"motion\":%s},"
         "\"selftest\":{\"running\":%s,\"passed\":%s,\"rf_ok\":%s,\"rid_ok\":%s,\"rssi\":%d,\"latency_ms\":%lu},\"spec\":",
         ss.connected?"true":"false", ss.lte_ready?"true":"false", ss.lte_anomaly?"true":"false",
@@ -756,6 +757,7 @@ static esp_err_t api_sentinel_get(httpd_req_t *req) {
         (unsigned long)ss.rx_frames, (unsigned long)ss.crc_errors,
         (unsigned)ss.tx_caps, (unsigned long)ss.tx_pkts,
         (unsigned long)ss.tx_cfo_cnt, (unsigned long)ss.tx_bistatic_cnt,
+        (unsigned long)ss.cfo_window_ms, (unsigned long)ss.cfo_hits,
         (unsigned long)ss.bistatic.tx_count, (unsigned long)ss.bistatic.rx_count,
         (int)ss.bistatic.last_rssi, (int)ss.bistatic.baseline_rssi_x10,
         (int)ss.bistatic.delta_db_x10, (unsigned)ss.bistatic.prr_pct,

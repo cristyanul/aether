@@ -81,6 +81,36 @@ void cfo_ddc_pair(const int16_t *raw_iq, size_t n, int16_t *ch37_iq, int16_t *ch
     }
 }
 
+size_t cfo_ddc_capture(cfo_read_fn read, const void *ctx, size_t count, uint32_t *ring, uint32_t start,
+                       int16_t *ch37_iq, int16_t *ch38_iq)
+{
+    enum { BLK = 160 };                                       // raw words per step, a multiple of 10
+    uint32_t word[BLK];
+    int16_t raw[2 * BLK], out37[BLK / 5], out38[BLK / 5];
+    if (count > 10u * CFO_WIN_MAX) count = 10u * CFO_WIN_MAX;
+    count -= count % 10u;
+    for (size_t at = 0; at < count; at += BLK) {
+        size_t n = count - at < BLK ? count - at : BLK;
+        read(ctx, at, n, word);
+        for (size_t k = 0; k < n; k++) {
+            raw[2 * k]     = (int16_t)((int32_t)(word[k] << 12) >> 22);
+            raw[2 * k + 1] = (int16_t)((int32_t)(word[k] << 22) >> 22);
+        }
+        cfo_ddc_pair(raw, n, out37, out38);
+        for (size_t k = 0; k < n / 10; k++) {
+            size_t o = start + at / 5 + 2 * k;
+            memcpy(&ring[o % CFO_RING_WORDS], &out37[2 * k], sizeof(uint32_t));
+            memcpy(&ring[(o + 1) % CFO_RING_WORDS], &out38[2 * k], sizeof(uint32_t));
+        }
+    }
+    for (size_t i = 0; i < count / 10; i++) {                 // everything is read: the channels, apart
+        size_t o = start + 2 * i;
+        memcpy(&ch37_iq[2 * i], &ring[o % CFO_RING_WORDS], sizeof(uint32_t));
+        memcpy(&ch38_iq[2 * i], &ring[(o + 1) % CFO_RING_WORDS], sizeof(uint32_t));
+    }
+    return count / 10;
+}
+
 // ---- tables ----------------------------------------------------------------
 
 static float s_cos[TURN_STEPS];

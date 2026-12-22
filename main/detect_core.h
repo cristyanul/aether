@@ -167,7 +167,7 @@ void dc_hint_macro_move(dc_state_t *s);
 // Sentinel) to a device. If this MAC is fresh and a recently-seen vanished MAC on
 // the same radio matches within +-400 Hz, re-links persistence across MAC rotation.
 void dc_ingest_cfo(dc_state_t *s, dc_radio_t radio, const uint8_t id[6],
-                   int32_t cfo_hz, uint32_t now_ms);
+                   int32_t cfo_hz, uint16_t sigma_hz, uint32_t now_ms);
 
 #ifdef __cplusplus
 }

@@ -111,6 +111,8 @@ void sentinel_get_status(sentinel_status_t *out)
         out->crc_errors  = s_crc_errors;
         out->tx_caps     = s_hb.tx_caps;
         out->tx_pkts     = s_hb.tx_pkts;
+        out->cfo_window_ms = s_hb.cfo_window_ms;
+        out->cfo_hits    = s_hb.cfo_hits;
         out->tx_cfo_cnt  = s_tx_cfo_cnt;
         out->tx_bistatic_cnt = s_tx_bistatic_cnt;
         bistatic_get_snapshot(&s_bistatic, &out->bistatic);
@@ -395,7 +397,9 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
     } else if (m->kind == SENT_MSG_VTX) {
         world_sensor_on_vtx(m->d.vtx.mhz, m->d.vtx.bw_mhz, m->d.vtx.peak_dbm, m->d.vtx.kind);
     } else if (m->kind == SENT_MSG_CFO) {
-        detector_report_cfo((dc_radio_t)m->d.cfo.radio, m->d.cfo.mac, m->d.cfo.cfo_hz);
+        uint8_t id[6];
+        sentinel_cfo_id(&m->d.cfo, id);
+        detector_report_cfo((dc_radio_t)m->d.cfo.radio, id, m->d.cfo.cfo_hz, m->d.cfo.sigma_hz);
     }
 }
 

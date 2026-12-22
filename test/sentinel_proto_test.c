@@ -67,7 +67,7 @@ int main(void)
     assert(m.d.spec.bins[5] == -92);
 
     // 8. CFO message
-    make_framed(frame, sizeof(frame), "CFO,1,aa:bb:cc:dd:ee:ff,-1250,-55,6");
+    make_framed(frame, sizeof(frame), "CFO,1,aa:bb:cc:dd:ee:ff,-1250,-55,6,40");
     assert(sentinel_parse_line(frame, &m));
     assert(m.kind == SENT_MSG_CFO);
     assert(m.d.cfo.radio == 1);
@@ -75,9 +75,15 @@ int main(void)
     assert(m.d.cfo.cfo_hz == -1250);
     assert(m.d.cfo.rssi == -55);
     assert(m.d.cfo.channel == 6);
+    assert(m.d.cfo.sigma_hz == 40);
+    assert(sentinel_parse_line("CFO,0,aa:bb:cc:dd:ee:ff,0,-55,37,65535", &m) && m.d.cfo.sigma_hz == 65535);
+    // sigma is required and 1..65535
+    assert(!sentinel_parse_line("CFO,0,aa:bb:cc:dd:ee:ff,0,-55,37", &m));
+    assert(!sentinel_parse_line("CFO,0,aa:bb:cc:dd:ee:ff,0,-55,37,0", &m));
+    assert(!sentinel_parse_line("CFO,0,aa:bb:cc:dd:ee:ff,0,-55,37,65536", &m));
 
     // Bad MAC rejected
-    assert(!sentinel_parse_line("CFO,1,aa:bb:cc:dd:ee:gg,0,-55,6", &m));
+    assert(!sentinel_parse_line("CFO,1,aa:bb:cc:dd:ee:gg,0,-55,6,40", &m));
 
     // 8b. VTX message
     make_framed(frame, sizeof(frame), "VTX,5800,20,-48,1");
@@ -90,6 +96,14 @@ int main(void)
     assert(sentinel_parse_line(frame, &m));
     assert(m.kind == SENT_MSG_HB);
     assert(m.d.hb.tx_caps == 15 && m.d.hb.tx_pkts == 42);
+    assert(m.d.hb.cfo_window_ms == 0 && m.d.hb.cfo_hits == 0);   // older S3
+
+    // HB with the CFO listening counters; one of the two alone is rejected
+    make_framed(frame, sizeof(frame), "HB,200,2,500,39,1,15,42,4294967295,7");
+    assert(sentinel_parse_line(frame, &m));
+    assert(m.d.hb.tx_pkts == 42 && m.d.hb.cfo_window_ms == 4294967295u && m.d.hb.cfo_hits == 7);
+    assert(!sentinel_parse_line("HB,200,2,500,39,1,15,42,100", &m));
+    assert(!sentinel_parse_line("HB,200,2,500,39,1,15,42,100,x", &m));
 
     // 8d. TX event message
     make_framed(frame, sizeof(frame), "TX,1,2402,3,-12500");

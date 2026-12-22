@@ -364,8 +364,9 @@ void dc_hint_macro_move(dc_state_t *s)
 }
 
 void dc_ingest_cfo(dc_state_t *s, dc_radio_t radio, const uint8_t id[6],
-                   int32_t cfo_hz, uint32_t now_ms)
+                   int32_t cfo_hz, uint16_t sigma_hz, uint32_t now_ms)
 {
+    (void)sigma_hz;   // not weighed yet: the match below is still a fixed window
     if (!s || !id) return;
     dc_dev_t *d = dc_find(s, id);
     if (!d) return;

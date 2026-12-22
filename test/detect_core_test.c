@@ -1,4 +1,5 @@
 #include "detect_core.h"
+#include "sentinel_proto.h"
 #include <stdio.h>
 #include <assert.h>
 #include <string.h>
@@ -385,14 +386,36 @@ static void test_cfo_relinks_rotated_mac(void) {
     dc_sighting_t old_dev = mk(0x10, -55, DC_RADIO_WIFI);
     dc_ingest(&s, &old_dev, 1000);
     dc_find(&s, old_dev.id)->scenes_survived = 2;
-    dc_ingest_cfo(&s, DC_RADIO_WIFI, old_dev.id, -1420, 1000);
+    dc_ingest_cfo(&s, DC_RADIO_WIFI, old_dev.id, -1420, 40, 1000);
 
     // 15 seconds later, brand-new MAC appears with matching crystal CFO (-1300 Hz, diff=120 <= 400)
     dc_sighting_t new_dev = mk(0x11, -54, DC_RADIO_WIFI);
     dc_ingest(&s, &new_dev, 16000);
-    dc_ingest_cfo(&s, DC_RADIO_WIFI, new_dev.id, -1300, 16000);
+    dc_ingest_cfo(&s, DC_RADIO_WIFI, new_dev.id, -1300, 40, 16000);
     CHECK(dc_find(&s, new_dev.id)->scenes_survived == 2);
     CHECK(dc_find(&s, old_dev.id)->scenes_survived == 0);
+}
+
+// The S3 sends AA:BB:.. and the C6 sniffer stores NimBLE order: a CFO report must find that device.
+static void test_cfo_frame_finds_ble_device(void) {
+    dc_state_t s; dc_init(&s);
+    dc_sighting_t sg = mk(0, -55, DC_RADIO_BLE);
+    static const uint8_t nimble[6] = { 0x66, 0x55, 0x44, 0x33, 0x22, 0xc1 };
+    memcpy(sg.id, nimble, 6);
+    dc_ingest(&s, &sg, 1000);
+
+    sentinel_msg_t m;
+    CHECK(sentinel_parse_line("CFO,0,c1:22:33:44:55:66,-9000,-60,37,80", &m));
+    uint8_t id[6];
+    sentinel_cfo_id(&m.d.cfo, id);
+    dc_ingest_cfo(&s, (dc_radio_t)m.d.cfo.radio, id, m.d.cfo.cfo_hz, m.d.cfo.sigma_hz, 1100);
+    CHECK(dc_find(&s, nimble)->has_cfo);
+    CHECK(dc_find(&s, nimble)->cfo_hz == -9000);
+
+    // Wi-Fi ids are already in frame order
+    CHECK(sentinel_parse_line("CFO,1,c1:22:33:44:55:66,0,-60,6,80", &m));
+    sentinel_cfo_id(&m.d.cfo, id);
+    CHECK(id[0] == 0xc1 && id[5] == 0x66);
 }
 
 int main(void) {
@@ -410,6 +433,7 @@ int main(void) {
     test_nonseparated_at_baseline_not_flagged();
     test_macro_move_hint_forces_scene_change();
     test_cfo_relinks_rotated_mac();
+    test_cfo_frame_finds_ble_device();
     if (g_fail) { printf("%d CHECK(s) FAILED\n", g_fail); return 1; }
     printf("OK\n"); return 0;
 }

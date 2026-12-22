@@ -33,6 +33,7 @@
 
 #include "board_xtal.h"
 #include "scan.h"
+#include "sdr_cfo.h"
 #include "sdr_os.h"
 #include "sdr_spec.h"
 #include "sdr_tx.h"
@@ -55,6 +56,8 @@ static const char *TAG = "sentinel-s3";
 #define DECOY_ANNOUNCE_MS   1000    // a new identity reaches the C6 this long before it is on air
 #define DECOY_LIFE_MIN_MS   (8u * 60u * 1000u)
 #define DECOY_LIFE_MAX_MS   (15u * 60u * 1000u)
+#define CFO_DWELL_MS        100     // also the longest a UART request waits for the SDR task
+#define CFO_FRAMES_PER_S    20
 
 #define S3_TX_CAPS_MASK (SENT_TX_CAP_ISM | SENT_TX_CAP_CFO | SENT_TX_CAP_BISTATIC)
 
@@ -180,15 +183,19 @@ static void send_hb(void)
     uint32_t up_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
     int8_t temp_c = read_temp_c();
     uint8_t caps = (esp_sdr_ready && tx_permitted(true)) ? S3_TX_CAPS_MASK : 0u;
+    uint32_t cfo_ms = 0, cfo_hits = 0;
+    sdr_cfo_stats(&cfo_ms, &cfo_hits);
     char payload[128];
-    snprintf(payload, sizeof(payload), "HB,%lu,%u,%ld,%d,%u,%u,%lu",
+    snprintf(payload, sizeof(payload), "HB,%lu,%u,%ld,%d,%u,%u,%lu,%lu,%lu",
              (unsigned long)up_s,
              (unsigned)s_mode,
              (long)s_xtal_ppb,
              (int)temp_c,
              s_lte_ready ? 1u : 0u,
              (unsigned)caps,
-             (unsigned long)s_tx_pkts);
+             (unsigned long)s_tx_pkts,
+             (unsigned long)cfo_ms,
+             (unsigned long)cfo_hits);
     emit_frame(payload);
 }
 
@@ -294,6 +301,28 @@ static void emit_vtx(const sentinel_vtx_t *v)
              (unsigned)v->bw_mhz,
              (int)v->peak_dbm,
              (unsigned)v->kind);
+    emit_frame(payload);
+}
+
+static void on_cfo(const cfo_hit_t *hit)
+{
+    static cfo_agg_t agg;            // zeroed is empty
+    cfo_hit_t r;
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    if (!cfo_agg_add(&agg, hit, now, &r)) return;
+
+    // The link runs at 115200 baud, and with more than CFO_AGG_SLOTS devices around the aggregator no
+    // longer limits the reports: at most CFO_FRAMES_PER_S in any second, the rest are dropped.
+    static uint32_t sent_ms[CFO_FRAMES_PER_S];
+    static unsigned oldest;
+    if (sent_ms[oldest] && now - sent_ms[oldest] < 1000u) return;
+    sent_ms[oldest] = now;
+    oldest = (oldest + 1u) % CFO_FRAMES_PER_S;
+
+    char payload[96];
+    snprintf(payload, sizeof(payload), "CFO,0,%02x:%02x:%02x:%02x:%02x:%02x,%ld,%d,%u,%u",
+             r.mac[0], r.mac[1], r.mac[2], r.mac[3], r.mac[4], r.mac[5],
+             (long)r.cfo_hz, (int)r.rssi_dbm, (unsigned)r.channel, (unsigned)r.sigma_hz);
     emit_frame(payload);
 }
 
@@ -524,6 +553,9 @@ static void sdr_task(void *arg)
         last_lte = esp_timer_get_time() / 1000LL;
     }
 
+    bool cfo_ready = esp_sdr_ready && sdr_cfo_init() == 0;
+    if (esp_sdr_ready && !cfo_ready) ESP_LOGE(TAG, "CFO listening setup failed: it stays off");
+
     for (;;) {
         int64_t now = esp_timer_get_time() / 1000LL;
 
@@ -576,7 +608,13 @@ static void sdr_task(void *arg)
             last_decoy = esp_timer_get_time() / 1000LL;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(100));
+        // Listen whenever there is nothing else to do. The one tick lets core 1's idle task run.
+        if (cfo_ready) {
+            sdr_cfo_dwell(CFO_DWELL_MS, on_cfo);
+            vTaskDelay(1);
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
     }
 }
 
@@ -617,5 +655,6 @@ void app_main(void)
 
     xTaskCreatePinnedToCore(rx_task, "sent_rx", 4096, NULL, 5, NULL, 0);
     xTaskCreatePinnedToCore(hb_task, "sent_hb", 4096, NULL, 4, NULL, 0);
+    // Largest frame on the SDR task's path: cfo_ddc_capture, 1.5 KB (CMake fails a build above 2 KB).
     xTaskCreatePinnedToCore(sdr_task, "sent_sdr", 16384, NULL, 4, NULL, 1);
 }
