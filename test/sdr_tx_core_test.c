@@ -79,20 +79,7 @@ int main(void)
     assert(abs(rx_cfo - (-14000)) < 2500);
     free(iq);
 
-    // 5. CSS alert modulator & decoder round-trip at 16 MS/s
-    enum { MAX_CSS = 16384 };
-    int16_t *css_iq = (int16_t *)malloc((size_t)MAX_CSS * 2u * sizeof(int16_t));
-    assert(css_iq != NULL);
-    size_t css_n = 0;
-    assert(sdr_tx_build_css_alert_iq(0x5u, 0xAu, 0xCAFEu, 16000000u, css_iq, MAX_CSS, &css_n));
-    assert(css_n > 0);
-    uint8_t dk = 0, ds = 0;
-    uint16_t dc = 0;
-    assert(sdr_tx_decode_css_alert_iq(css_iq, css_n, 16000000u, &dk, &ds, &dc));
-    assert(dk == 0x5u && ds == 0xAu && dc == 0xCAFEu);
-    free(css_iq);
-
-    // 6. Bistatic RF sense motion detection state machine
+    // 5. Bistatic RF sense motion detection state machine
     bistatic_state_t bs;
     bistatic_snap_t snap;
     bistatic_init(&bs);

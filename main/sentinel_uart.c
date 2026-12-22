@@ -43,7 +43,6 @@ static uint32_t          s_crc_errors;
 
 // Symbiosis state: ISM TX counters, bistatic RF sense, closed-loop self-test, posture sync
 static uint32_t          s_tx_cfo_cnt;
-static uint32_t          s_tx_css_cnt;
 static uint32_t          s_tx_bistatic_cnt;
 static bistatic_state_t  s_bistatic;
 static sentinel_selftest_t s_selftest;
@@ -108,7 +107,6 @@ void sentinel_get_status(sentinel_status_t *out)
         out->tx_caps     = s_hb.tx_caps;
         out->tx_pkts     = s_hb.tx_pkts;
         out->tx_cfo_cnt  = s_tx_cfo_cnt;
-        out->tx_css_cnt  = s_tx_css_cnt;
         out->tx_bistatic_cnt = s_tx_bistatic_cnt;
         bistatic_get_snapshot(&s_bistatic, &out->bistatic);
         if (s_selftest.running && (uint32_t)(t - s_selftest_start_ms) > SELFTEST_TIMEOUT_MS) {
@@ -151,18 +149,6 @@ bool sentinel_lte_anomaly(void)
         xSemaphoreGive(s_lock);
     }
     return anom;
-}
-
-bool sentinel_can_relay_alert(void)
-{
-    if (!s_lock || !config_get()->sentinel_enabled) return false;
-    bool ok = false;
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
-        bool css_ok = (s_hb.tx_caps & SENT_TX_CAP_CSS) != 0;
-        ok = is_connected_unlocked(now_ms()) && (s_hb.lte_ready || css_ok);
-        xSemaphoreGive(s_lock);
-    }
-    return ok;
 }
 
 void sentinel_sync_posture(uint8_t posture, bool allow_tx, bool s3_tx_en)
@@ -211,11 +197,6 @@ bool sentinel_trigger_selftest(void)
         xSemaphoreGive(s_lock);
     }
     return sentinel_send_cmd("SELFTEST", NULL);
-}
-
-bool sentinel_trigger_css_test(void)
-{
-    return sentinel_send_cmd("CSS_TEST", NULL);
 }
 
 void sentinel_on_bistatic_pilot(uint16_t seq, uint8_t gain, int8_t rssi)
@@ -267,11 +248,6 @@ bool sentinel_send_cmd(const char *cmd, const char *arg)
     if (len <= 0) return false;
     int w = uart_write_bytes(SENT_UART_NUM, buf, (size_t)len);
     return w == len;
-}
-
-bool sentinel_relay_alert(const char *msg)
-{
-    return sentinel_send_cmd("ALERT", msg);
 }
 
 void sentinel_begin_safe(void)
@@ -344,7 +320,6 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
                 break;
             case SENT_MSG_TX:
                 if (m->d.tx.kind == SDR_TX_KIND_CFO_DECOY) s_tx_cfo_cnt++;
-                else if (m->d.tx.kind == SDR_TX_KIND_CSS_ALERT) s_tx_css_cnt++;
                 else if (m->d.tx.kind == SDR_TX_KIND_BISTATIC) {
                     s_tx_bistatic_cnt++;
                     bistatic_on_tx(&s_bistatic, t);

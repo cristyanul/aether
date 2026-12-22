@@ -21,9 +21,6 @@ int sdr_tx_send_bistatic_burst(uint8_t ch, uint16_t seq, uint8_t gain);
 // Transmit a low-power closed-loop self-test burst (2 bistatic pilots + 2 RemoteID).
 int sdr_tx_send_selftest_burst(uint16_t seq);
 
-// Transmit a 2.4 GHz ISM Chirp Spread Spectrum (CSS) alert burst at 2450 MHz.
-int sdr_tx_send_css_alert(uint8_t kind, uint8_t severity, uint16_t code, uint8_t gain);
-
 #ifdef __cplusplus
 }
 #endif

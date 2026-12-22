@@ -113,7 +113,7 @@ int main(void)
     assert(sscanf(star + 1, "%4X", &got) == 1 && got == exp);
 
     // Sanitize newline / '*' in arg
-    len = sentinel_format_cmd(cmd, sizeof(cmd), "ALERT", "jam\r\n*evil");
+    len = sentinel_format_cmd(cmd, sizeof(cmd), "REGION", "1\r\n*evil");
     assert(len > 0);
     assert(strchr(cmd, '\r') == NULL);
     // Exactly one '*' before CRC

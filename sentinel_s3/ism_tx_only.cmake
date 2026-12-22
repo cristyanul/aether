@@ -1,7 +1,7 @@
 # ISM-only transmit enforcement (post-build):
 # Aether's ESP32-S3 SDR Sentinel allows guarded 2.4 GHz ISM TX (esp_sdr_tx_* /
-# esp_sdr_dac_*) for CFO-synthesized decoys, bistatic RF sensing, closed-loop
-# self-test, and 2.4 GHz CSS alerts.
+# esp_sdr_dac_*) for CFO-synthesized decoys, bistatic RF sensing and closed-loop
+# self-test.
 # Licensed cellular/LTE uplink TX code MUST NEVER be linked into this image.
 execute_process(COMMAND ${NM} ${ELF} OUTPUT_VARIABLE syms RESULT_VARIABLE rc)
 if(NOT rc EQUAL 0)

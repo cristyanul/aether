@@ -52,7 +52,7 @@ static const char *TAG = "sentinel-s3";
 #define LTE_PERIOD_MS       180000
 #define DECOY_PERIOD_MS     1500
 
-#define S3_TX_CAPS_MASK (SENT_TX_CAP_ISM | SENT_TX_CAP_CFO | SENT_TX_CAP_CSS | SENT_TX_CAP_BISTATIC)
+#define S3_TX_CAPS_MASK (SENT_TX_CAP_ISM | SENT_TX_CAP_CFO | SENT_TX_CAP_BISTATIC)
 
 // Regional LTE FDD downlink band profiles (0=EU, 1=NA, 2=APAC)
 static const int32_t s_eu_lte_ranges[][2] = {
@@ -123,9 +123,6 @@ static volatile bool     s_bistatic_now = false;
 static volatile uint8_t  s_bistatic_ch  = 37;
 static volatile uint8_t  s_bistatic_g   = 3;
 static volatile bool     s_selftest_now = false;
-static volatile bool     s_css_now      = false;
-static volatile uint16_t s_css_code     = 0;
-static volatile uint8_t  s_css_kind     = 1;
 static volatile uint16_t s_tx_seq       = 1;
 
 static void emit_frame(const char *payload)
@@ -181,15 +178,6 @@ static void emit_tx_evt(uint8_t kind, uint16_t mhz, uint8_t gain, int32_t cfo_hz
     snprintf(payload, sizeof(payload), "TX,%u,%u,%u,%ld",
              (unsigned)kind, (unsigned)mhz, (unsigned)gain, (long)cfo_hz);
     emit_frame(payload);
-}
-
-static uint16_t hash_alert_code(const char *s)
-{
-    uint16_t h = 0x5A3Cu;
-    while (s && *s) {
-        h = (uint16_t)((h << 5) ^ (h >> 2) ^ (uint8_t)(*s++));
-    }
-    return h;
 }
 
 static uint8_t nprb_to_mhz(int nprb)
@@ -401,15 +389,6 @@ static void handle_cmd_line(const char *line)
         s_bistatic_now = true;
     } else if (strncmp(buf, "CMD,SELFTEST", 12) == 0) {
         s_selftest_now = true;
-    } else if (strncmp(buf, "CMD,CSS_TEST", 12) == 0) {
-        s_css_kind = 1;
-        s_css_code = 0xCAFEu;
-        s_css_now  = true;
-    } else if (strncmp(buf, "CMD,ALERT,", 10) == 0) {
-        ESP_LOGW(TAG, "ALERT relay from C6: %s", buf + 10);
-        s_css_kind = 2;
-        s_css_code = hash_alert_code(buf + 10);
-        s_css_now  = true;
     }
 }
 
@@ -540,14 +519,6 @@ static void sdr_task(void *arg)
                 s_tx_seq += 3u;
                 s_tx_pkts += 3u;
                 emit_tx_evt(SDR_TX_KIND_BISTATIC, (uint16_t)sdr_tx_ble_ch_to_mhz(ch), g, 0);
-            }
-        }
-
-        if (esp_sdr_ready && s_css_now && s_ism_tx_en) {
-            s_css_now = false;
-            if (sdr_tx_send_css_alert(s_css_kind, 2u, s_css_code, 4u) == 0) {
-                s_tx_pkts++;
-                emit_tx_evt(SDR_TX_KIND_CSS_ALERT, (uint16_t)SDR_CSS_CENTER_MHZ, 4u, 0);
             }
         }
 

@@ -24,7 +24,6 @@ extern "C" {
 // TX capability bitmask carried in extended HB frames.
 #define SENT_TX_CAP_ISM       (1u << 0)
 #define SENT_TX_CAP_CFO       (1u << 1)
-#define SENT_TX_CAP_CSS       (1u << 2)
 #define SENT_TX_CAP_BISTATIC  (1u << 3)
 
 typedef enum {
@@ -90,7 +89,7 @@ typedef struct {
 
 // TX,<kind>,<mhz>,<gain>,<cfo_hz>
 typedef struct {
-    uint8_t  kind;     // 1=CFO_DECOY, 2=CSS_ALERT, 3=BISTATIC, 4=SELFTEST
+    uint8_t  kind;     // 1=CFO_DECOY, 3=BISTATIC, 4=SELFTEST
     uint16_t mhz;
     uint8_t  gain;
     int32_t  cfo_hz;

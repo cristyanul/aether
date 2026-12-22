@@ -190,18 +190,3 @@ int sdr_tx_send_selftest_burst(uint16_t seq)
     free(iq);
     return last_rc;
 }
-
-int sdr_tx_send_css_alert(uint8_t kind, uint8_t severity, uint16_t code, uint8_t gain)
-{
-    enum { MAX_CSS_IQ = 20480 };
-    int16_t *iq = (int16_t *)malloc((size_t)MAX_CSS_IQ * 2u * sizeof(int16_t));
-    if (!iq) return -6;
-
-    size_t n = 0;
-    int rc = -7;
-    if (sdr_tx_build_css_alert_iq(kind, severity, code, 40000000u, iq, MAX_CSS_IQ, &n)) {
-        rc = tx_fire_iq(SDR_CSS_CENTER_MHZ, gain, iq, n);
-    }
-    free(iq);
-    return rc;
-}

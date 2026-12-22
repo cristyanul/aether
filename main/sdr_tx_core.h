@@ -1,4 +1,4 @@
-// sdr_tx_core.h — Pure-C 2.4 GHz ISM waveform synthesizer, CSS modem & bistatic RF sense.
+// sdr_tx_core.h — Pure-C 2.4 GHz ISM waveform synthesizer & bistatic RF sense.
 //
 // Zero FreeRTOS / esp_* dependencies so it compiles and tests on host, C6, and S3.
 // All frequencies are strictly gated to the unlicensed 2.4 GHz ISM band (2402..2480 MHz).
@@ -24,19 +24,8 @@ extern "C" {
 #define SDR_BISTATIC_MAGIC0     'A'
 #define SDR_BISTATIC_MAGIC1     'S'
 
-// CSS (LoRa-like Chirp Spread Spectrum) parameters for 2.4 GHz ISM alerts.
-#define SDR_CSS_BW_HZ           1600000u
-#define SDR_CSS_SF              6u
-#define SDR_CSS_CHIPS           (1u << SDR_CSS_SF)  // 64 chips/symbol (40 us/symbol)
-#define SDR_CSS_PREAMBLE_SYMS   4u
-#define SDR_CSS_SYNC_SYMS       2u
-#define SDR_CSS_DATA_SYMS       6u                  // 36 bits: 4 kind + 4 sev + 16 code + 12 CRC
-#define SDR_CSS_TOTAL_SYMS      (SDR_CSS_PREAMBLE_SYMS + SDR_CSS_SYNC_SYMS + SDR_CSS_DATA_SYMS)
-#define SDR_CSS_CENTER_MHZ      2450u
-
 // TX event kinds for $TX,<kind>,<mhz>,<gain>,<cfo_hz>
 #define SDR_TX_KIND_CFO_DECOY   1u
-#define SDR_TX_KIND_CSS_ALERT   2u
 #define SDR_TX_KIND_BISTATIC    3u
 #define SDR_TX_KIND_SELFTEST    4u
 
@@ -68,16 +57,6 @@ bool   sdr_tx_parse_bistatic_ad(const uint8_t *ad, size_t ad_len,
                                 uint16_t *seq, uint8_t *gain, uint8_t *flags);
 size_t sdr_tx_fill_selftest_rid_ad(uint16_t seq, uint8_t out[31]);
 bool   sdr_tx_is_selftest_rid(const uint8_t *ad, size_t ad_len);
-
-// 2.4 GHz ISM Chirp Spread Spectrum (CSS) alert modulator & demodulator.
-// Encodes 4-bit kind, 4-bit severity, 16-bit code + CRC-12 across 6 SF6 symbols.
-bool sdr_tx_build_css_alert_iq(uint8_t kind, uint8_t severity, uint16_t code,
-                               uint32_t fs_hz,
-                               int16_t *iq_out, size_t max_samples, size_t *out_samples);
-
-bool sdr_tx_decode_css_alert_iq(const int16_t *iq_in, size_t nsamples,
-                                uint32_t fs_hz,
-                                uint8_t *kind, uint8_t *severity, uint16_t *code);
 
 // Bistatic RF sensing (S3 pilot TX -> C6 RX RSSI channel sounding).
 typedef struct {

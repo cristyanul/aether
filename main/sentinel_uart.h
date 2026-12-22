@@ -40,7 +40,6 @@ typedef struct {
     uint8_t  tx_caps;
     uint32_t tx_pkts;
     uint32_t tx_cfo_cnt;
-    uint32_t tx_css_cnt;
     uint32_t tx_bistatic_cnt;
     bistatic_snap_t     bistatic;
     sentinel_selftest_t selftest;
@@ -51,15 +50,12 @@ void sentinel_get_status(sentinel_status_t *out);
 int  sentinel_get_cells(lte_cell_rec_t *out, int max);
 bool sentinel_get_spec(sentinel_spec_t *out);
 bool sentinel_lte_anomaly(void);
-bool sentinel_can_relay_alert(void);
 void sentinel_begin_safe(void);
 void sentinel_on_scene_change(void);
 bool sentinel_send_cmd(const char *cmd, const char *arg);
-bool sentinel_relay_alert(const char *msg);
 void sentinel_sync_posture(uint8_t posture, bool allow_tx, bool s3_tx_en);
 bool sentinel_trigger_bistatic(uint8_t ch, uint8_t gain);
 bool sentinel_trigger_selftest(void);
-bool sentinel_trigger_css_test(void);
 void sentinel_on_bistatic_pilot(uint16_t seq, uint8_t gain, int8_t rssi);
 bool sentinel_on_selftest_rid(int8_t rssi);
 

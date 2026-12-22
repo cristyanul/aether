@@ -4,7 +4,6 @@
 #include "alert_core.h"
 #include "config.h"
 #include "detect_core.h"   // dc_tracker_t / dc_radio_t
-#include "sentinel_uart.h"
 #include "esp_http_client.h"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -41,7 +40,6 @@ static void post(const char *msg)
 {
     aether_cfg_t cfg;
     config_snapshot(&cfg);
-    bool delivered = false;
     if (cfg.alert_webhook[0] != '\0') {
         esp_http_client_config_t hcfg = {
             .url        = cfg.alert_webhook,
@@ -53,13 +51,9 @@ static void post(const char *msg)
             esp_http_client_set_header(cl, "Content-Type", "text/plain");
             esp_http_client_set_post_field(cl, msg, (int)strlen(msg));
             esp_err_t err = esp_http_client_perform(cl);
-            if (err == ESP_OK) delivered = true;
-            else ESP_LOGW(TAG, "alert POST failed: %s", esp_err_to_name(err));
+            if (err != ESP_OK) ESP_LOGW(TAG, "alert POST failed: %s", esp_err_to_name(err));
             esp_http_client_cleanup(cl);
         }
-    }
-    if (!delivered && sentinel_can_relay_alert()) {
-        sentinel_relay_alert(msg);
     }
 }
 
@@ -67,7 +61,7 @@ static bool enabled(void)
 {
     aether_cfg_t cfg;
     config_snapshot(&cfg);
-    return cfg.alert_enabled && (cfg.alert_webhook[0] != '\0' || sentinel_can_relay_alert());
+    return cfg.alert_enabled && cfg.alert_webhook[0] != '\0';
 }
 
 void remote_alert_follower(uint8_t radio, uint8_t tracker_kind, int8_t rssi, uint16_t minutes)

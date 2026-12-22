@@ -67,7 +67,6 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn-sent-safe')?.addEventListener('click', () => sendSentinelCmd('SAFE'));
     document.getElementById('btn-sent-bistatic')?.addEventListener('click', () => sendSentinelCmd('BISTATIC'));
     document.getElementById('btn-sent-selftest')?.addEventListener('click', () => sendSentinelCmd('SELFTEST'));
-    document.getElementById('btn-sent-css')?.addEventListener('click', () => sendSentinelCmd('CSS_TEST'));
     document.getElementById('btn-log-csv')?.addEventListener('click', downloadLogCsv);
     document.getElementById('btn-events-csv')?.addEventListener('click', downloadEventsCsv);
     document.getElementById('btn-export-geojson')?.addEventListener('click', exportGeoJson);
@@ -761,7 +760,7 @@ async function fetchSentinel() {
             else stEl.textContent = '—';
         }
         const txEl = document.getElementById('sent-tx-counts');
-        if (txEl) txEl.textContent = (d.tx_cfo || 0) + ' / ' + (d.tx_css || 0) + ' / ' + (d.tx_bistatic || 0);
+        if (txEl) txEl.textContent = (d.tx_cfo || 0) + ' / ' + (d.tx_bistatic || 0);
         drawSparkline(d.spec);
         drawWaterfall(d.spec);
         const cells = d.cells || [];
