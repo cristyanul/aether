@@ -97,6 +97,27 @@ int main(void)
     assert(m.kind == SENT_MSG_TX);
     assert(m.d.tx.kind == 1 && m.d.tx.mhz == 2402 && m.d.tx.gain == 3 && m.d.tx.cfo_hz == -12500);
 
+    assert(!m.d.tx.has_mac);
+
+    // 8e. TX with the decoy's address, and the announcement that transmits nothing
+    static const uint8_t decoy[6] = { 0xc6, 0x0a, 0xe7, 0x10, 0x00, 0x11 };
+    make_framed(frame, sizeof(frame), "TX,1,2402,3,-12500,c6:0a:e7:10:00:11");
+    assert(sentinel_parse_line(frame, &m));
+    assert(m.d.tx.has_mac && memcmp(m.d.tx.mac, decoy, 6) == 0);
+    make_framed(frame, sizeof(frame), "TX,5,0,0,0,c6:0a:e7:10:00:11");
+    assert(sentinel_parse_line(frame, &m));
+    assert(m.d.tx.kind == SENT_TX_KIND_DECOY_ID && m.d.tx.mhz == 0 && m.d.tx.has_mac);
+    assert(!sentinel_parse_line("TX,1,0,3,0", &m));
+    assert(!sentinel_parse_line("TX,1,0,3,0,c6:0a:e7:10:00:11", &m));
+    assert(!sentinel_parse_line("TX,5,0,0,0", &m));
+    assert(!sentinel_parse_line("TX,5,2399,0,0,c6:0a:e7:10:00:11", &m));
+    assert(!sentinel_parse_line("TX,1,2402,3,0,c6:0a:e7:10:00", &m));
+
+    // 8f. Frame order to NimBLE order
+    uint8_t addr[6];
+    sentinel_mac_to_addr(decoy, addr);
+    assert(memcmp(addr, (uint8_t[6]){ 0x11, 0x00, 0x10, 0xe7, 0x0a, 0xc6 }, 6) == 0);
+
     // 9. Unknown message type & empty line
     assert(!sentinel_parse_line("", &m));
     assert(!sentinel_parse_line("FOO,1,2", &m));

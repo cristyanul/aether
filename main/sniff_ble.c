@@ -32,6 +32,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     data = d->data;
     len  = d->length_data;
 
+    if (sentinel_is_own_decoy(addr->val)) return 0;  // our S3's decoy, not somebody else's device
+
     // Intercept S3↔C6 symbiosis frames before polluting follower/world/drone tables.
     if (len > 0 && data) {
         uint16_t b_seq = 0;

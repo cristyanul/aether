@@ -58,6 +58,7 @@ bool sentinel_trigger_bistatic(uint8_t ch, uint8_t gain);
 bool sentinel_trigger_selftest(void);
 void sentinel_on_bistatic_pilot(uint16_t seq, uint8_t gain, int8_t rssi);
 bool sentinel_on_selftest_rid(int8_t rssi);
+bool sentinel_is_own_decoy(const uint8_t addr[6]);   // NimBLE byte order; callable from the NimBLE host task
 
 #ifdef __cplusplus
 }

@@ -16,6 +16,7 @@
 #include "detector.h"
 #include "events.h"
 #include "jam_detect.h"
+#include "own_decoys.h"
 #include "remote_alert.h"
 #include "swarm.h"
 #include "world_sensor.h"
@@ -51,6 +52,10 @@ static bool              s_posture_synced;
 static uint8_t           s_last_posture;
 static bool              s_last_allow_tx;
 static bool              s_last_s3_tx_en;
+
+// Written by the UART task, read by the NimBLE host task.
+static portMUX_TYPE      s_decoy_mux = portMUX_INITIALIZER_UNLOCKED;
+static own_decoys_t      s_decoys;
 
 #define SELFTEST_TIMEOUT_MS 5000u
 
@@ -278,6 +283,15 @@ void sentinel_on_scene_change(void)
     }
 }
 
+bool sentinel_is_own_decoy(const uint8_t addr[6])
+{
+    portENTER_CRITICAL(&s_decoy_mux);
+    // Clock read inside the lock, so it can never be older than a stored time.
+    bool own = own_decoys_match(&s_decoys, addr, now_ms());
+    portEXIT_CRITICAL(&s_decoy_mux);
+    return own;
+}
+
 static void handle_msg(const sentinel_msg_t *m, uint32_t t)
 {
     bool macro_move = false;
@@ -285,6 +299,16 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
     bool send_region = false;
     uint8_t new_anom = 0;
     lte_cell_rec_t top = {0};
+
+    // Outside s_lock: a lock timeout must not leave one of our decoys looking like a stranger.
+    if (m->kind == SENT_MSG_TX && m->d.tx.has_mac &&
+        (m->d.tx.kind == SDR_TX_KIND_CFO_DECOY || m->d.tx.kind == SENT_TX_KIND_DECOY_ID)) {
+        uint8_t addr[6];
+        sentinel_mac_to_addr(m->d.tx.mac, addr);
+        portENTER_CRITICAL(&s_decoy_mux);
+        own_decoys_note(&s_decoys, addr, t);
+        portEXIT_CRITICAL(&s_decoy_mux);
+    }
 
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
         s_last_rx_ms = t;

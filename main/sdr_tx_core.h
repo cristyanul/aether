@@ -24,7 +24,7 @@ extern "C" {
 #define SDR_BISTATIC_MAGIC0     'A'
 #define SDR_BISTATIC_MAGIC1     'S'
 
-// TX event kinds for $TX,<kind>,<mhz>,<gain>,<cfo_hz>
+// TX event kinds for $TX,<kind>,<mhz>,<gain>,<cfo_hz>[,<mac>] (kind 5 is in sentinel_proto.h)
 #define SDR_TX_KIND_CFO_DECOY   1u
 #define SDR_TX_KIND_BISTATIC    3u
 #define SDR_TX_KIND_SELFTEST    4u

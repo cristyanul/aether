@@ -22,6 +22,7 @@
 #include "driver/temperature_sensor.h"
 #include "driver/uart.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -51,6 +52,10 @@ static const char *TAG = "sentinel-s3";
 #define CFO_PERIOD_MS       10000
 #define LTE_PERIOD_MS       180000
 #define DECOY_PERIOD_MS     1500
+#define DECOY_SLOTS         8
+#define DECOY_ANNOUNCE_MS   1000    // a new identity reaches the C6 this long before it is on air
+#define DECOY_LIFE_MIN_MS   (8u * 60u * 1000u)
+#define DECOY_LIFE_MAX_MS   (15u * 60u * 1000u)
 
 #define S3_TX_CAPS_MASK (SENT_TX_CAP_ISM | SENT_TX_CAP_CFO | SENT_TX_CAP_BISTATIC)
 
@@ -188,12 +193,40 @@ static void send_hb(void)
     emit_frame(payload);
 }
 
-static void emit_tx_evt(uint8_t kind, uint16_t mhz, uint8_t gain, int32_t cfo_hz)
+// mac: frame order, NULL when the report names no address.
+static void emit_tx_evt(uint8_t kind, uint16_t mhz, uint8_t gain, int32_t cfo_hz,
+                        const uint8_t *mac)
 {
     char payload[96];
-    snprintf(payload, sizeof(payload), "TX,%u,%u,%u,%ld",
-             (unsigned)kind, (unsigned)mhz, (unsigned)gain, (long)cfo_hz);
+    int o = snprintf(payload, sizeof(payload), "TX,%u,%u,%u,%ld",
+                     (unsigned)kind, (unsigned)mhz, (unsigned)gain, (long)cfo_hz);
+    if (mac) {
+        snprintf(payload + o, sizeof(payload) - (size_t)o, ",%02x:%02x:%02x:%02x:%02x:%02x",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
     emit_frame(payload);
+}
+
+typedef struct {
+    uint8_t  mac[6];         // random static, frame order
+    int32_t  cfo_hz;         // the crystal: kept when the address changes, as on a real phone
+    uint16_t company_id;
+    int64_t  born_ms;
+    uint32_t life_ms;        // 0 until the first identity, so the slot starts expired
+    int64_t  announced_ms;
+} decoy_slot_t;
+
+// The address is sent twice because UART frames get lost: the announcement tells
+// the C6 before the first advert, and every decoy report repeats it, so one lost
+// announcement heals with the first report.
+static void decoy_new_identity(decoy_slot_t *s, int64_t now)
+{
+    esp_fill_random(s->mac, sizeof(s->mac));
+    s->mac[0] |= 0xC0;
+    s->born_ms = now;
+    s->life_ms = DECOY_LIFE_MIN_MS + esp_random() % (DECOY_LIFE_MAX_MS - DECOY_LIFE_MIN_MS + 1u);
+    emit_tx_evt(SENT_TX_KIND_DECOY_ID, 0u, 0u, 0, s->mac);
+    s->announced_ms = esp_timer_get_time() / 1000LL;
 }
 
 static uint8_t nprb_to_mhz(int nprb)
@@ -482,13 +515,15 @@ static void sdr_task(void *arg)
     int64_t last_decoy = 0;
     uint8_t decoy_idx  = 0;
 
-    static const int32_t k_decoy_cfos[8] = {
-        -18000, -12500, -6800, -2100, 2400, 7200, 13100, 18200
-    };
-    static const uint16_t k_decoy_cids[8] = {
+    static const uint16_t k_decoy_cids[DECOY_SLOTS] = {
         0x004C, 0x0075, 0x00E0, 0x0006, 0x000F, 0x0059, 0x0157, 0x02E5
     };
     static const uint8_t k_ble_chs[3] = { 37, 38, 39 };
+    static decoy_slot_t slots[DECOY_SLOTS];
+    for (int i = 0; i < DECOY_SLOTS; i++) {
+        slots[i].cfo_hz     = (int32_t)(esp_random() % 40001u) - 20000;   // +/-20 kHz
+        slots[i].company_id = k_decoy_cids[i];
+    }
 
     // Light up the spectrum bars immediately on boot (twice, 1.5 s apart)
     // so the C6 catches $SPEC even when booting simultaneously with the S3.
@@ -530,7 +565,7 @@ static void sdr_task(void *arg)
             s_selftest_now = false;   // a refused request is dropped, not kept pending
             if (tx_permitted(true) && sdr_tx_send_selftest_burst(s_tx_seq++) == 0) {
                 s_tx_pkts += 4u;
-                emit_tx_evt(SDR_TX_KIND_SELFTEST, 2402u, 0u, 0);
+                emit_tx_evt(SDR_TX_KIND_SELFTEST, 2402u, 0u, 0, NULL);
             }
         }
 
@@ -541,21 +576,25 @@ static void sdr_task(void *arg)
             if (tx_permitted(true) && sdr_tx_send_bistatic_burst(ch, s_tx_seq, g) == 0) {
                 s_tx_seq += 3u;
                 s_tx_pkts += 3u;
-                emit_tx_evt(SDR_TX_KIND_BISTATIC, (uint16_t)sdr_tx_ble_ch_to_mhz(ch), g, 0);
+                emit_tx_evt(SDR_TX_KIND_BISTATIC, (uint16_t)sdr_tx_ble_ch_to_mhz(ch), g, 0, NULL);
             }
         }
 
         if (esp_sdr_ready && (now - last_decoy >= DECOY_PERIOD_MS) &&
             tx_permitted(false)) {
-            uint8_t idx = decoy_idx & 7u;
-            uint8_t ch  = k_ble_chs[decoy_idx % 3u];
-            uint8_t mac[6] = { 0xC6, 0x0A, 0xE7, 0x10, 0x00, (uint8_t)(0x10u + idx) };
-            int32_t cfo = k_decoy_cfos[idx];
-            if (sdr_tx_send_cfo_decoy(ch, mac, cfo, k_decoy_cids[idx], 3u) == 0) {
-                s_tx_pkts++;
-                emit_tx_evt(SDR_TX_KIND_CFO_DECOY, (uint16_t)sdr_tx_ble_ch_to_mhz(ch), 3u, cfo);
+            decoy_slot_t *s = &slots[decoy_idx % DECOY_SLOTS];
+            int64_t t = esp_timer_get_time() / 1000LL;   // `now` predates any scan this pass ran
+            if (t - s->born_ms >= (int64_t)s->life_ms) decoy_new_identity(s, t);
+            // A slot just renewed waits: this turn is skipped and it goes out on the next.
+            if (esp_timer_get_time() / 1000LL - s->announced_ms >= DECOY_ANNOUNCE_MS) {
+                uint8_t ch = k_ble_chs[decoy_idx % 3u];
+                if (sdr_tx_send_cfo_decoy(ch, s->mac, s->cfo_hz, s->company_id, 3u) == 0) {
+                    s_tx_pkts++;
+                    emit_tx_evt(SDR_TX_KIND_CFO_DECOY, (uint16_t)sdr_tx_ble_ch_to_mhz(ch), 3u,
+                                s->cfo_hz, s->mac);
+                }
+                decoy_idx++;
             }
-            decoy_idx++;
             last_decoy = esp_timer_get_time() / 1000LL;
         }
 

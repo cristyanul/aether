@@ -206,11 +206,15 @@ static bool parse_vtx(char *tok[], int ntok, sentinel_msg_t *out)
 
 static bool parse_tx(char *tok[], int ntok, sentinel_msg_t *out)
 {
-    if (ntok != 5) return false;
+    if (ntok != 5 && ntok != 6) return false;
     uint32_t kind = 0, mhz = 0, gain = 0;
     int32_t cfo = 0;
+    uint8_t mac[6] = {0};
     if (!parse_u32_range(tok[1], 1, 15, &kind)) return false;
-    if (!parse_u32_range(tok[2], 2400, 2500, &mhz)) return false;
+    bool announce = (kind == SENT_TX_KIND_DECOY_ID);
+    if (!parse_u32_range(tok[2], 0, 2500, &mhz)) return false;
+    if (mhz < 2400 && !(announce && mhz == 0)) return false;
+    if (ntok == 6 ? !parse_mac(tok[5], mac) : announce) return false;
     if (!parse_u32_range(tok[3], 0, 17, &gain)) return false;
     if (!parse_i32_range(tok[4], -100000, 100000, &cfo)) return false;
     out->kind = SENT_MSG_TX;
@@ -218,7 +222,14 @@ static bool parse_tx(char *tok[], int ntok, sentinel_msg_t *out)
     out->d.tx.mhz    = (uint16_t)mhz;
     out->d.tx.gain   = (uint8_t)gain;
     out->d.tx.cfo_hz = cfo;
+    out->d.tx.has_mac = (ntok == 6);
+    memcpy(out->d.tx.mac, mac, 6);
     return true;
+}
+
+void sentinel_mac_to_addr(const uint8_t mac[6], uint8_t addr[6])
+{
+    for (int i = 0; i < 6; i++) addr[i] = mac[5 - i];
 }
 
 bool sentinel_parse_line(const char *line, sentinel_msg_t *out)

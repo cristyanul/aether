@@ -26,6 +26,9 @@ extern "C" {
 #define SENT_TX_CAP_CFO       (1u << 1)
 #define SENT_TX_CAP_BISTATIC  (1u << 3)
 
+// TX frame kind: a decoy identity announced before first use; nothing was transmitted.
+#define SENT_TX_KIND_DECOY_ID 5u
+
 typedef enum {
     SENT_MSG_NONE = 0,
     SENT_MSG_HB,
@@ -87,12 +90,14 @@ typedef struct {
     uint8_t  kind;     // 1=analog, 2=digital, 3=RC/FHSS
 } sentinel_vtx_t;
 
-// TX,<kind>,<mhz>,<gain>,<cfo_hz>
+// TX,<kind>,<mhz>,<gain>,<cfo_hz>[,<aa:bb:cc:dd:ee:ff>]
 typedef struct {
-    uint8_t  kind;     // 1=CFO_DECOY, 3=BISTATIC, 4=SELFTEST
-    uint16_t mhz;
+    uint8_t  kind;     // 1=CFO_DECOY, 3=BISTATIC, 4=SELFTEST, 5=DECOY_ID
+    uint16_t mhz;      // 0 only for DECOY_ID
     uint8_t  gain;
     int32_t  cfo_hz;
+    bool     has_mac;  // always true for DECOY_ID
+    uint8_t  mac[6];   // frame order, most significant byte first
 } sentinel_tx_evt_t;
 
 typedef struct {
@@ -112,6 +117,9 @@ uint16_t sentinel_crc16(const uint8_t *data, size_t len);
 
 // Parse one NUL-terminated line from the S3 Sentinel. Returns true on success.
 bool sentinel_parse_line(const char *line, sentinel_msg_t *out);
+
+// Frame order (AA:BB:..) to NimBLE ble_addr_t.val order (least significant byte first).
+void sentinel_mac_to_addr(const uint8_t mac[6], uint8_t addr[6]);
 
 // Format a command frame "$CMD,<cmd>[,<arg>]*<XXXX>\n" into buf.
 // Returns the number of bytes written (excluding NUL), or -1 on error/truncation.
