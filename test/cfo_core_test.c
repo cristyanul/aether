@@ -304,8 +304,10 @@ static void test_edges(void)
         scan_exact(1500, &p);
     }
 
-    // Header byte 0 and length that no AdvA-first legacy PDU has.
+    // Header byte 0 and length that no AdvA-first legacy PDU has. The window ends a few samples after the
+    // address, so no CRC is checked and only header_ok can reject. The first entry is legal: it must be found.
     static const uint8_t bad[][2] = {
+        { 0x42, 6 },
         { 0x42, 0 }, { 0x42, 5 }, { 0x42, 38 }, { 0x42, 63 }, { 0x42, 255 }, { 0x40, 5 },
         { 0x41, 6 }, { 0x41, 13 }, { 0x43, 12 }, { 0x45, 34 }, { 0x47, 20 }, { 0x4F, 20 },
     };
@@ -316,10 +318,11 @@ static void test_edges(void)
         for (int k = 0; k < p.nbits; k++) p.cum[k + 1] = p.cum[k] + (p.bit[k] ? 1 : -1);
         p.t0 = 500 / 4e6;
         clear();
-        add_packet(s_re, s_im, 3000, 4e6, &p, 0, 2000);
-        add_noise(s_re, s_im, 3000, 4e6, 2000, 20);
-        quantise(s_re, s_im, 3000, s_iq, 32768);
-        assert(scan_exact(3000, &p) == 0);
+        size_t n = 500 + 104 * 4 + 4;
+        add_packet(s_re, s_im, n, 4e6, &p, 0, 2000);
+        add_noise(s_re, s_im, n, 4e6, 2000, 20);
+        quantise(s_re, s_im, n, s_iq, 32768);
+        assert(scan_exact(n, &p) == (i == 0));
     }
     printf("cfo: edges ok\n");
 }
