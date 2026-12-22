@@ -812,7 +812,9 @@ static esp_err_t api_sentinel_cmd_post(httpd_req_t *req) {
     if (strcmp(cmd, "BISTATIC") == 0 || strcmp(cmd, "SELFTEST") == 0) {
         const aether_cfg_t *cfg = config_get();
         const char *blocked = NULL;
-        if (cfg->posture == POSTURE_SILENT_SENSOR)
+        if (!cfg->sentinel_enabled)
+            blocked = "{\"status\":\"Blocked: the S3 sentinel is switched off\"}";
+        else if (cfg->posture == POSTURE_SILENT_SENSOR)
             blocked = "{\"status\":\"Blocked: Silent posture does not transmit\"}";
         else if (!cfg->s3_ism_tx_enabled)
             blocked = "{\"status\":\"Blocked: S3 transmit is switched off\"}";

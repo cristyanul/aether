@@ -150,7 +150,14 @@ static bool tx_permitted(bool manual)
     s3_tx_perm_t p = s_perm;
     portEXIT_CRITICAL(&s_perm_mux);
     // Clock read after the copy, so it can never be older than p.rx_ms.
-    return s3_tx_permitted(&p, (uint32_t)(esp_timer_get_time() / 1000), manual);
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    // The age is modular: kept, a dead permission would look fresh again every 49.7 days.
+    if (p.valid && (uint32_t)(now - p.rx_ms) > S3_TX_PERM_TTL_MS) {
+        portENTER_CRITICAL(&s_perm_mux);
+        if (s_perm.rx_ms == p.rx_ms) s_perm.valid = false;   // not if a newer POSTURE landed
+        portEXIT_CRITICAL(&s_perm_mux);
+    }
+    return s3_tx_permitted(&p, now, manual);
 }
 
 static int8_t read_temp_c(void)

@@ -112,6 +112,17 @@ static void build_decoy_fields(struct ble_hs_adv_fields *f, uint8_t *mfg)
 #endif
 }
 
+// The posture gate both advertising paths obey.
+static airtime_budget_t current_airtime(const aether_cfg_t *cfg)
+{
+    return airtime_compute_posture((aether_posture_t)cfg->posture,
+                                   cfg->airtime_adaptive,
+                                   jam_detect_alert(),
+                                   detector_alert(),
+                                   sentinel_lte_anomaly(),
+                                   world_sensor_drone_active());
+}
+
 #ifdef CONFIG_BT_NIMBLE_EXT_ADV
 // =========================================================================
 // BLE 5 path: several CONCURRENT extended-advertising instances
@@ -219,12 +230,7 @@ static void aether_run(void)
             continue;
         }
 
-        airtime_budget_t ab = airtime_compute_posture((aether_posture_t)cfg->posture,
-                                                      cfg->airtime_adaptive,
-                                                      jam_detect_alert(),
-                                                      detector_alert(),
-                                                      sentinel_lte_anomaly(),
-                                                      world_sensor_drone_active());
+        airtime_budget_t ab = current_airtime(cfg);
         if (!ab.allow_tx || ab.pause_nonessential_tx) {
             if (advertising) {
                 for (uint8_t i = 0; i < AETHER_INSTANCES; i++) {
@@ -303,8 +309,9 @@ static void aether_run(void)
     for (;;) {
         const aether_cfg_t *cfg = config_get();
 
-        // Live toggle: stop advertising and idle while disabled.
-        if (!cfg->ble_enabled) {
+        // Live toggle and posture gate: stop advertising and idle.
+        airtime_budget_t ab = current_airtime(cfg);
+        if (!cfg->ble_enabled || !ab.allow_tx || ab.pause_nonessential_tx) {
             ble_gap_adv_stop();
             s_rate = 0;
             vTaskDelay(pdMS_TO_TICKS(500));

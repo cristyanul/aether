@@ -156,15 +156,14 @@ void app_main(void)
         config_snapshot(&c);
         bool jam = c.jam_detect_enabled && jam_detect_alert();
         // Runs with the web UI open too: the S3 goes silent without fresh POSTUREs.
-        if (c.sentinel_enabled) {
-            airtime_budget_t ab = airtime_compute_posture(
-                (aether_posture_t)c.posture, c.airtime_adaptive,
-                jam, c.detect_enabled && detector_alert(),
-                sentinel_lte_anomaly(), world_sensor_drone_active());
-            sentinel_sync_posture(c.posture,
-                                  ab.allow_tx && !ab.pause_nonessential_tx,
-                                  c.s3_ism_tx_enabled);
-        }
+        // A switched-off sentinel is told so at once, not left to run until its permission expires.
+        airtime_budget_t ab = airtime_compute_posture(
+            (aether_posture_t)c.posture, c.airtime_adaptive,
+            jam, c.detect_enabled && detector_alert(),
+            sentinel_lte_anomaly(), world_sensor_drone_active());
+        sentinel_sync_posture(c.posture,
+                              c.sentinel_enabled && ab.allow_tx && !ab.pause_nonessential_tx,
+                              c.sentinel_enabled && c.s3_ism_tx_enabled);
         if (ui_active) {
             uint32_t now = esp_log_timestamp();
             if (now - last_maint_log >= 3000) {
