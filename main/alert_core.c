@@ -9,11 +9,18 @@ void alert_init(alert_state_t *s) { memset(s, 0, sizeof(*s)); }
 bool alert_should_send(alert_state_t *s, uint8_t kind, uint32_t now_ms, uint32_t cooldown_ms)
 {
     if (kind >= ALERT_KIND_COUNT) return false;
+    if (kind == ALERT_JAM_END) {
+        bool told = s->jam_told;
+        s->jam_told = false;
+        return told;
+    }
+    if (kind == ALERT_JAM) s->jam_told = false;
     // Wraparound-safe: (now - (last + cooldown)) < 0 means still cooling down.
     if (s->sent[kind] && (int32_t)(now_ms - (s->last_ms[kind] + cooldown_ms)) < 0)
         return false;
     s->sent[kind]    = true;
     s->last_ms[kind] = now_ms;
+    if (kind == ALERT_JAM) s->jam_told = true;
     return true;
 }
 
@@ -76,12 +83,24 @@ static void drop(alert_queue_t *q, int i)
     memmove(&q->q[i], &q->q[i + 1], (size_t)(q->n - i) * sizeof(q->q[0]));
 }
 
-bool alert_queue_push(alert_queue_t *q, const char *msg, uint32_t now_ms)
+static bool waits_twice(const alert_queue_t *q, uint8_t kind)
+{
+    int n = 0;
+    for (int i = 0; i < q->n; i++) n += q->q[i].kind == kind;
+    return n >= 2;
+}
+
+bool alert_queue_push(alert_queue_t *q, uint8_t kind, const char *msg, uint32_t now_ms)
 {
     bool room = q->n < ALERT_QUEUE_LEN;
-    if (!room) drop(q, 0);
+    if (!room) {
+        int i = 0;
+        while (i < q->n && !waits_twice(q, q->q[i].kind)) i++;
+        drop(q, i < q->n ? i : 0);
+    }
     alert_item_t *it = &q->q[q->n++];
     snprintf(it->msg, sizeof(it->msg), "%s", msg);
+    it->kind = kind;
     it->tries = 0;
     it->next_ms = it->created_ms = now_ms;
     return room;
@@ -126,7 +145,19 @@ bool alert_session_due(alert_queue_t *q, uint32_t now_ms, bool held, uint32_t be
                        uint32_t since_session_ms)
 {
     return !held && beacon_age_ms <= ALERT_BEACON_AGE_MS && since_session_ms >= ALERT_SESSION_GAP_MS &&
-           alert_queue_due(q, now_ms) != NULL;
+           !alert_join_waiting(q, now_ms) && alert_queue_due(q, now_ms) != NULL;
+}
+
+bool alert_join_waiting(const alert_queue_t *q, uint32_t now_ms)
+{
+    return q->join_fails && q->join_at_ms - now_ms - 1u < ALERT_JOIN_WAIT_MAX_MS;
+}
+
+static void join_failed(alert_queue_t *q, uint32_t now_ms)
+{
+    if (q->join_fails < 5) q->join_fails++;
+    uint32_t wait = ALERT_JOIN_WAIT_MS << (q->join_fails - 1);
+    q->join_at_ms = now_ms + (wait < ALERT_JOIN_WAIT_MAX_MS ? wait : ALERT_JOIN_WAIT_MAX_MS);
 }
 
 static void record(alert_queue_t *q, alert_item_t *it, bool ok, uint32_t now_ms, alert_outcome_t *last)
@@ -142,14 +173,12 @@ void alert_session_run(alert_queue_t *q, const alert_link_t *l, alert_outcome_t 
     uint32_t start = l->now_ms();
     alert_link_result_t joined = l->open(ALERT_CONNECT_MS);
     if (joined == ALERT_LINK_NOT_STARTED) return;
-    if (joined == ALERT_LINK_FAILED) {
-        l->lock();
-        uint32_t now = l->now_ms();
-        alert_item_t *it;
-        while ((it = alert_queue_due(q, now)) != NULL) record(q, it, false, now, last);
-        l->unlock();
-        return;
-    }
+    l->lock();
+    if (joined == ALERT_LINK_FAILED) join_failed(q, l->now_ms());
+    else q->join_fails = 0;
+    q->no_room = joined == ALERT_LINK_NO_ROOM;
+    l->unlock();
+    if (joined != ALERT_LINK_UP) return;
     // A POST starts only with its full time left; what is left stays queued, without a try used.
     while (l->ok() && l->now_ms() - start + ALERT_POST_MS <= ALERT_SESSION_MS) {
         alert_item_t copy;
@@ -171,6 +200,26 @@ void alert_session_run(alert_queue_t *q, const alert_link_t *l, alert_outcome_t 
         l->unlock();
     }
     l->close();
+}
+
+uint32_t alert_beacon_age(uint32_t at_ms, uint32_t heard_ms)
+{
+    // A beacon can arrive a moment after `at_ms` was taken.
+    return heard_ms - at_ms <= 1000u ? 0 : at_ms - heard_ms;
+}
+
+bool alert_ssid_same(const char *want, const char *got, size_t got_len)
+{
+    size_t i = 0;
+    for (;;) {
+        bool curly_w = strncmp(want, "\xe2\x80\x99", 3) == 0;
+        bool curly_g = got_len - i >= 3 && memcmp(got + i, "\xe2\x80\x99", 3) == 0;
+        if (i == got_len || !*want) return i == got_len && !*want;
+        char w = curly_w ? '\'' : *want, g = curly_g ? '\'' : got[i];
+        if (w != g) return false;
+        want += curly_w ? 3 : 1;
+        i += curly_g ? 3 : 1;
+    }
 }
 
 uint8_t alert_beacon_channel(const uint8_t *ies, size_t len, uint8_t heard_on)

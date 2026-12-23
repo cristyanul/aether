@@ -26,7 +26,8 @@ function jamBand(mask) {
 
 const ALERT_STATES = {
     idle: 'None', queued: 'Queued', waiting: 'Waiting for your Wi-Fi to come into range',
-    sent: 'Sent', failed: 'Failed'
+    sent: 'Sent', failed: 'Failed', no_memory: 'Waiting: not enough free memory for HTTPS',
+    no_join: 'Could not join your Wi-Fi: check the password, or a fake network with the same name is near.'
 };
 
 const COMPANION_STATES = {
@@ -155,6 +156,9 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     document.getElementById('btn-close').addEventListener('click', closePage);
     document.getElementById('btn-alert-test').addEventListener('click', sendTestAlert);
+    // maxlength counts characters, the device counts bytes.
+    document.getElementById('sta_ssid').addEventListener('input', e => e.target.setCustomValidity(
+        new TextEncoder().encode(e.target.value).length > 32 ? 'The network name is longer than 32 bytes' : ''));
     document.getElementById('btn-pair').addEventListener('click', pairPhone);
     document.getElementById('btn-new-pin').addEventListener('click', newPin);
     document.getElementById('btn-forget').addEventListener('click', newPin);

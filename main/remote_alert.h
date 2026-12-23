@@ -15,5 +15,5 @@ void remote_alert_drone(const char *src, const char *label, uint16_t freq_mhz, i
 void remote_alert_rogue_ap(const char *ssid, uint8_t channel, int8_t rssi);
 bool remote_alert_ready(void);          // switched on and fully configured
 void remote_alert_test(void);
-const char *remote_alert_state(void);   // "idle", "waiting", "queued", "sent", "failed"
+const char *remote_alert_state(void);   // "idle", "waiting", "queued", "sent", "failed", "no_join", "no_memory"
 bool remote_alert_listening(void);      // an alert waits for its network to be heard

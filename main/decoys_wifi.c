@@ -105,14 +105,21 @@ static uint8_t band_channel(void)
     return weighted_channel();
 }
 
+// Every channel in turn, while an alert waits for its network: a rare one is heard soon too.
+static uint8_t sweep_channel(void)
+{
+    static uint8_t n;
+    return (uint8_t)(1 + n++ % 13);
+}
+
 // With several swarm nodes in range, bias this node's channel toward its assigned
 // coverage subset ~half the time, so the fleet collectively watches the whole band
 // (the promiscuous detector rides this channel). Falls back to realistic 1/6/11
 // weighting when solo or swarm is off.
 static uint8_t coverage_channel(const aether_cfg_t *cfg) {
-    // An alert waits for its network: every channel in turn, so that a rare one is heard soon too.
-    static uint8_t sweep;
-    if (remote_alert_listening()) return (uint8_t)(1 + sweep++ % 13);
+    // Only every 4th hop sweeps: a flood or deauth is still found on the usual channels.
+    static uint8_t hop;
+    if (remote_alert_listening() && hop++ % 4 == 0) return sweep_channel();
     if (cfg->swarm_enabled) {
         int nodes = swarm_node_count();
         if (nodes > 1 && (esp_random() % 100) < 50) {
@@ -325,10 +332,16 @@ static void task_wifi(void *arg) {
         if (!cfg->wifi_enabled) {
             s_rate = 0;
             // Nothing else changes the channel now, and the alert network must be heard before it is joined.
-            if (!s_paused && remote_alert_listening()) {
-                esp_wifi_set_channel(coverage_channel(cfg), WIFI_SECOND_CHAN_NONE);
+            // 300 ms in every 2 s: each second still hears `home`, where the jam detector learned its quiet
+            // level. 0: the sniffer is there; a session or the web UI may delay the way back.
+            static uint8_t home;
+            wifi_second_chan_t second;
+            if (!s_paused && !home && remote_alert_listening() && esp_wifi_get_channel(&home, &second) == ESP_OK) {
+                esp_wifi_set_channel(sweep_channel(), WIFI_SECOND_CHAN_NONE);
+                vTaskDelay(pdMS_TO_TICKS(300));
             }
-            vTaskDelay(pdMS_TO_TICKS(1000));
+            if (!s_paused && home && esp_wifi_set_channel(home, WIFI_SECOND_CHAN_NONE) == ESP_OK) home = 0;
+            vTaskDelay(pdMS_TO_TICKS(1700));
             continue;
         }
         if (s_paused) {                      // Wi-Fi mode switch in progress — keep off the radio

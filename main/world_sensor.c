@@ -12,7 +12,7 @@
 #include "config.h"
 #include "events.h"
 #include "remote_alert.h"
-#include "alert_core.h"   // alert_clean_text
+#include "alert_core.h"   // alert_clean_text, alert_ssid_same
 #include "swarm.h"
 
 static const char *TAG = "aether-world";
@@ -44,7 +44,8 @@ static void note_alert_net(const uint8_t bssid[6], uint8_t heard_on, bool encryp
                            const char *ssid, size_t ssid_len, const uint8_t *ies, size_t ies_len)
 {
     const char *want = config_get()->sta_ssid;
-    if (!want[0] || !encrypted || !ssid || ssid_len != strnlen(want, 32) || memcmp(ssid, want, ssid_len)) return;
+    if (!want[0] || !encrypted || !ssid || ssid_len > 32 || memchr(ssid, 0, ssid_len) ||
+        !alert_ssid_same(want, ssid, ssid_len)) return;
     uint8_t channel = alert_beacon_channel(ies, ies_len, heard_on);
     if (!channel) return;
     uint32_t t = now_ms();
@@ -57,10 +58,11 @@ static void note_alert_net(const uint8_t bssid[6], uint8_t heard_on, bool encryp
     taskEXIT_CRITICAL(&s_net_mux);
 }
 
-bool world_sensor_alert_net(uint8_t bssid[6], uint8_t *channel, uint32_t *heard_ms)
+bool world_sensor_alert_net(uint8_t bssid[6], uint8_t *channel, uint32_t *heard_ms, char ssid[33])
 {
     taskENTER_CRITICAL(&s_net_mux);
-    bool heard = s_net.ssid[0] && strcmp(s_net.ssid, config_get()->sta_ssid) == 0;
+    bool heard = s_net.ssid[0] && alert_ssid_same(config_get()->sta_ssid, s_net.ssid, strlen(s_net.ssid));
+    if (ssid) memcpy(ssid, s_net.ssid, sizeof(s_net.ssid));
     memcpy(bssid, s_net.bssid, 6);
     *channel = s_net.channel;
     *heard_ms = s_net.ms;

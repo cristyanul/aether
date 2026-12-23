@@ -20,9 +20,10 @@
 
 static const char *TAG = "aether-alert";
 #define ALERT_COOLDOWN_MS 60000u
-// mbedTLS takes its 16 KB receive buffer (CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN) in one piece; the rest is
+// What one HTTPS request needs: in one piece, and in all. The emulated peak was 33 KB, plus 10 KB of
 // margin. Not measured on hardware.
 #define TLS_MIN_BLOCK     (20 * 1024)
+#define TLS_MIN_FREE      (43 * 1024)
 
 static StaticSemaphore_t  s_lock_mem;
 static SemaphoreHandle_t  s_lock;    // the cooldowns, the queue, the task handle
@@ -52,17 +53,31 @@ static uint32_t network_age_ms(void)
 {
     uint8_t bssid[6], channel;
     uint32_t heard;
-    if (!world_sensor_alert_net(bssid, &channel, &heard)) return ALERT_NEVER;
-    int32_t age = (int32_t)((wifi_uplink_held() ? wifi_uplink_held_at_ms() : now_ms()) - heard);
-    return age > 0 ? (uint32_t)age : 0;   // a beacon can arrive just after the radio was taken
+    if (!world_sensor_alert_net(bssid, &channel, &heard, NULL)) return ALERT_NEVER;
+    return alert_beacon_age(wifi_uplink_held() ? wifi_uplink_held_at_ms() : now_ms(), heard);
 }
 
 // ---------------------------------------------------------------- the session
 
+// Asked once the address has arrived: the station's own buffers are taken by then.
+static bool room_to_post(void)
+{
+    if (strncasecmp(s_cfg.alert_webhook, "https:", 6) != 0) return true;
+    size_t block = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), all = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    if (block >= TLS_MIN_BLOCK && all >= TLS_MIN_FREE) return true;
+    ESP_LOGW(TAG, "not enough memory for HTTPS (%u free, largest block %u): alerts wait", (unsigned)all,
+             (unsigned)block);
+    return false;
+}
+
 static alert_link_result_t link_open(uint32_t timeout_ms)
 {
-    if (wifi_uplink_open(timeout_ms)) return ALERT_LINK_UP;
-    return wifi_uplink_tried() && !wifi_uplink_aborted() ? ALERT_LINK_FAILED : ALERT_LINK_NOT_STARTED;
+    if (!wifi_uplink_open(timeout_ms)) {
+        return wifi_uplink_tried() && !wifi_uplink_aborted() ? ALERT_LINK_FAILED : ALERT_LINK_NOT_STARTED;
+    }
+    if (room_to_post()) return ALERT_LINK_UP;
+    wifi_uplink_close();
+    return ALERT_LINK_NO_ROOM;
 }
 
 static int link_post(const char *msg)
@@ -106,8 +121,10 @@ static void delivery_task(void *arg)
         uint32_t age = network_age_ms();
         uint32_t since = had_session ? now_ms() - session_ms : ALERT_NEVER;
         lock();
-        if (!ready) s_queue.n = 0;   // switched off: what waited is not sent later
-        s_listening = s_queue.n && !held && age > ALERT_BEACON_AGE_MS;
+        if (!ready) memset(&s_queue, 0, sizeof(s_queue));   // switched off: what waited is not sent later
+        // The user is at the device and may be changing the password: try again as soon as the page closes.
+        if (held) s_queue.join_at_ms = now_ms();
+        s_listening = s_queue.n && !held && age > ALERT_BEACON_AGE_MS && !alert_join_waiting(&s_queue, now_ms());
         bool due = alert_session_due(&s_queue, now_ms(), held, age, since);
         unlock();
         if (!due) continue;
@@ -115,11 +132,6 @@ static void delivery_task(void *arg)
         had_session = true;
         session_ms = now_ms();
         config_snapshot(&s_cfg);
-        size_t block = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-        if (strncasecmp(s_cfg.alert_webhook, "https:", 6) == 0 && block < TLS_MIN_BLOCK) {
-            ESP_LOGW(TAG, "not enough memory for HTTPS (largest block %u): alerts wait", (unsigned)block);
-            continue;
-        }
         alert_session_run(&s_queue, &LINK, &s_last);
     }
 }
@@ -145,10 +157,10 @@ static void raise_alert(uint8_t kind, const char *msg)
     lock();
     bool send = kind == ALERT_KIND_COUNT || alert_should_send(&s_alert, kind, now, ALERT_COOLDOWN_MS);
     if (kind == ALERT_KIND_COUNT) {
-        for (int i = 0; i < s_queue.n; i++) if (!strcmp(s_queue.q[i].msg, msg)) web = false;
+        for (int i = 0; i < s_queue.n; i++) if (s_queue.q[i].kind == kind) web = false;
     }
     if (send && web) {
-        if (!alert_queue_push(&s_queue, msg, now)) ESP_LOGW(TAG, "queue full: oldest alert dropped");
+        if (!alert_queue_push(&s_queue, kind, msg, now)) ESP_LOGW(TAG, "queue full: an older alert dropped");
         if (!s_task && xTaskCreate(delivery_task, "aether_alert", 8192, NULL, 3, &s_task) != pdPASS) {
             s_task = NULL;
             ESP_LOGE(TAG, "no memory for the delivery task");
@@ -220,8 +232,11 @@ const char *remote_alert_state(void)
     bool near = network_age_ms() <= ALERT_BEACON_AGE_MS;
     lock();
     int n = s_queue.n;
+    bool no_join = s_queue.join_fails >= ALERT_JOIN_FAILS_SHOWN, no_room = s_queue.no_room;
     alert_outcome_t last = s_last;
     unlock();
+    if (n && no_join) return "no_join";
+    if (n && no_room) return "no_memory";
     if (n) return near ? "queued" : "waiting";
     return last == ALERT_SENT ? "sent" : last == ALERT_FAILED ? "failed" : "idle";
 }

@@ -17,12 +17,14 @@ typedef enum {
 typedef struct {
     uint32_t last_ms[ALERT_KIND_COUNT];
     bool     sent[ALERT_KIND_COUNT];
+    bool     jam_told;   // the last ALERT_JAM went, so its "ended" goes too
 } alert_state_t;
 
 void alert_init(alert_state_t *s);
 
 // True if an alert of `kind` should be sent now: first-ever, or at least
 // `cooldown_ms` since the last of that kind. Records the send time. Wraparound-safe.
+// ALERT_JAM_END has no cooldown of its own: it goes exactly when the ALERT_JAM before it went.
 bool alert_should_send(alert_state_t *s, uint8_t kind, uint32_t now_ms, uint32_t cooldown_ms);
 
 // Control characters in radio text become '?' before it is logged or sent.
@@ -40,13 +42,22 @@ void alert_clean_text(char *s);
 #define ALERT_CONNECT_MS    20000u   // to join and get an address
 #define ALERT_POST_MS       10000u
 #define ALERT_SESSION_MS    45000u
+#define ALERT_JOIN_WAIT_MS     60000u    // wait after a failed join, doubled after each further one
+#define ALERT_JOIN_WAIT_MAX_MS 900000u
+#define ALERT_JOIN_FAILS_SHOWN 3         // failed joins in a row before the user is told
 #define ALERT_NEVER         UINT32_MAX
 
-typedef struct { char msg[160]; uint8_t tries; uint32_t next_ms; uint32_t created_ms; } alert_item_t;
-typedef struct { alert_item_t q[ALERT_QUEUE_LEN]; int n; } alert_queue_t;   // oldest first
+typedef struct { char msg[160]; uint8_t kind, tries; uint32_t next_ms; uint32_t created_ms; } alert_item_t;
+typedef struct {
+    alert_item_t q[ALERT_QUEUE_LEN]; int n;   // oldest first
+    uint8_t  join_fails;                      // failed joins in a row, counted to 5
+    uint32_t join_at_ms;                      // no join before this, while join_fails
+    bool     no_room;                         // the last join left too little memory for TLS
+} alert_queue_t;
 
-// False when the queue was full and the oldest message was dropped.
-bool alert_queue_push(alert_queue_t *q, const char *msg, uint32_t now_ms);
+// False when the queue was full and a message was dropped: the oldest of a kind that waits twice or more,
+// so that a stream of one kind cannot push out the others.
+bool alert_queue_push(alert_queue_t *q, uint8_t kind, const char *msg, uint32_t now_ms);
 alert_item_t *alert_queue_due(alert_queue_t *q, uint32_t now_ms);   // oldest item due now, or NULL
 // Success removes the item. Failure: retry after 60, 120, 240, 480 s, dropped after the 5th.
 void alert_queue_result(alert_queue_t *q, alert_item_t *it, bool ok, uint32_t now_ms);
@@ -55,12 +66,16 @@ alert_item_t *alert_queue_find(alert_queue_t *q, const alert_item_t *copy);
 // What to send: the message, with its age when it is more than 2 minutes old.
 void alert_queue_text(const alert_item_t *it, uint32_t now_ms, char *out, size_t n);
 
+// Whether a failed join is still being waited out.
+bool alert_join_waiting(const alert_queue_t *q, uint32_t now_ms);
+
 // Whether a session starts now. `held`: the web UI has the radio. The ages are ALERT_NEVER if there is none.
 bool alert_session_due(alert_queue_t *q, uint32_t now_ms, bool held, uint32_t beacon_age_ms,
                        uint32_t since_session_ms);
 
-// NOT_STARTED costs no try: the radio was never taken for this session.
-typedef enum { ALERT_LINK_UP, ALERT_LINK_FAILED, ALERT_LINK_NOT_STARTED } alert_link_result_t;
+// No join costs a message a try: only a POST does. NOT_STARTED: the radio was not taken, or the web UI took
+// it. NO_ROOM: joined and left again, too little memory to send.
+typedef enum { ALERT_LINK_UP, ALERT_LINK_FAILED, ALERT_LINK_NOT_STARTED, ALERT_LINK_NO_ROOM } alert_link_result_t;
 typedef enum { ALERT_NONE, ALERT_SENT, ALERT_FAILED } alert_outcome_t;   // FAILED: a message was given up
 
 typedef struct {
@@ -76,6 +91,13 @@ typedef struct {
 
 // One session: join, send everything due, leave. Takes the lock itself and never holds it on the network.
 void alert_session_run(alert_queue_t *q, const alert_link_t *l, alert_outcome_t *last);
+
+// How long before `at_ms` the beacon of `heard_ms` came: unsigned, so weeks without one never look recent.
+uint32_t alert_beacon_age(uint32_t at_ms, uint32_t heard_ms);
+
+// Whether a network name in the air is the one typed. A curly apostrophe counts as a straight one: phones
+// put it into hotspot names, and keyboards type the other.
+bool alert_ssid_same(const char *want, const char *got, size_t got_len);
 
 // The channel a beacon names for itself, else the one it was heard on (the two can differ by a channel or
 // two). 0 when neither is a 2.4 GHz channel.

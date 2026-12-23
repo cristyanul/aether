@@ -32,6 +32,10 @@ static const char *TAG = "aether-uplink";
 // apart from Wi-Fi itself restarting.
 #define SETTLE_MS 200
 
+// Without a one-channel country the join may call the name out on other channels too: then the beacon has to
+// be this fresh, so that the network very likely answers on the first one.
+#define FRESH_BEACON_MS 10000u
+
 static SemaphoreHandle_t  s_radio;     // whoever holds it may change the radio mode
 static EventGroupHandle_t s_ev;
 static esp_timer_handle_t s_limit;
@@ -128,7 +132,8 @@ static bool join(void)
     config_snapshot(&cfg);
     uint8_t bssid[6], channel;
     uint32_t heard;
-    if (!cfg.sta_ssid[0] || !cfg.sta_pass[0] || !world_sensor_alert_net(bssid, &channel, &heard) ||
+    char ssid[33];   // as the network writes it
+    if (!cfg.sta_ssid[0] || !cfg.sta_pass[0] || !world_sensor_alert_net(bssid, &channel, &heard, ssid) ||
         now_ms() - heard > ALERT_BEACON_AGE_MS) return false;
 
     wifi_second_chan_t second;
@@ -137,7 +142,7 @@ static bool join(void)
         esp_wifi_get_promiscuous(&s_promiscuous) != ESP_OK) return false;
 
     wifi_config_t wc = { 0 };
-    memcpy(wc.sta.ssid, cfg.sta_ssid, strnlen(cfg.sta_ssid, sizeof(wc.sta.ssid)));
+    memcpy(wc.sta.ssid, ssid, strnlen(ssid, sizeof(wc.sta.ssid)));
     memcpy(wc.sta.password, cfg.sta_pass, strnlen(cfg.sta_pass, sizeof(wc.sta.password)));
     memcpy(wc.sta.bssid, bssid, 6);
     wc.sta.bssid_set = true;
@@ -149,6 +154,7 @@ static bool join(void)
     // The join scans, with a probe request that carries the network's name. When the access point does not
     // answer on `channel` the driver goes on to the other channels, unless there are none.
     wifi_country_t one = s_country;
+    if (channel > 11) memcpy(one.cc, "DE", 3);   // the default code ends at 11
     one.schan = channel;
     one.nchan = 1;
     one.policy = WIFI_COUNTRY_POLICY_MANUAL;
@@ -165,7 +171,17 @@ static bool join(void)
 
     esp_err_t err = esp_wifi_stop();
     if (err == ESP_OK) err = esp_wifi_set_mac(WIFI_IF_STA, mac);
-    if (err == ESP_OK) err = esp_wifi_set_country(&one);
+    if (err == ESP_OK) {
+        err = esp_wifi_set_country(&one);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "joining on channel %u only", channel);
+        } else if (now_ms() - heard <= FRESH_BEACON_MS) {
+            ESP_LOGI(TAG, "joining with a scan that starts on channel %u (%s)", channel, esp_err_to_name(err));
+            err = ESP_OK;
+        } else {
+            s_tried = false;   // nothing was called out: not a failed join
+        }
+    }
     if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_STA, &wc);
     if (err == ESP_OK) err = esp_wifi_start();
     if (err == ESP_OK) {
@@ -195,6 +211,7 @@ bool wifi_uplink_open(uint32_t timeout_ms)
     EventBits_t got = xEventGroupWaitBits(s_ev, GOT_IP | LOST | ABORT, pdFALSE, pdFALSE,
                                           pdMS_TO_TICKS(timeout_ms));
     if ((got & GOT_IP) && wifi_uplink_ok()) return true;
+    if (got & ABORT) s_aborted = true;   // the web UI may not have taken the mutex yet
     wifi_uplink_close();
     return false;
 }

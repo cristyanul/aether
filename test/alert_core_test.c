@@ -88,10 +88,10 @@ static void test_queue_order_and_overflow(void) {
     char m[16];
     for (int i = 0; i < ALERT_QUEUE_LEN; i++) {
         snprintf(m, sizeof(m), "m%d", i);
-        CHECK(alert_queue_push(&q, m, 1000 + i));
+        CHECK(alert_queue_push(&q, ALERT_FOLLOWER, m, 1000 + i));
     }
     CHECK(q.n == 8 && strcmp(alert_queue_due(&q, 2000)->msg, "m0") == 0);
-    CHECK(!alert_queue_push(&q, "m8", 1100));           // full: the oldest goes
+    CHECK(!alert_queue_push(&q, ALERT_FOLLOWER, "m8", 1100));           // full: the oldest goes
     CHECK(q.n == 8 && strcmp(q.q[0].msg, "m1") == 0 && strcmp(q.q[7].msg, "m8") == 0);
     alert_queue_result(&q, &q.q[0], true, 2000);
     CHECK(q.n == 7 && strcmp(alert_queue_due(&q, 2000)->msg, "m2") == 0);
@@ -103,7 +103,7 @@ static void test_queue_retries(void) {
     static const uint32_t start[3] = { 1000, UINT32_MAX - 90000u, 0x90000000u };
     for (int s = 0; s < 3; s++) {
         alert_queue_t q = {0};
-        alert_queue_push(&q, "x", start[s]);
+        alert_queue_push(&q, ALERT_FOLLOWER, "x", start[s]);
         uint32_t now = start[s] + (s == 2 ? 2600000000u : 0);
         for (int i = 0; i < 4; i++) {
             alert_item_t *it = alert_queue_due(&q, now);
@@ -119,15 +119,15 @@ static void test_queue_retries(void) {
     }
     // A waiting retry does not hold back a newer message.
     alert_queue_t q = {0};
-    alert_queue_push(&q, "old", 0);
+    alert_queue_push(&q, ALERT_FOLLOWER, "old", 0);
     alert_queue_result(&q, &q.q[0], false, 10);
-    alert_queue_push(&q, "new", 20);
+    alert_queue_push(&q, ALERT_FOLLOWER, "new", 20);
     CHECK(strcmp(alert_queue_due(&q, 30)->msg, "new") == 0);
 }
 
 static void test_late_text(void) {
     alert_queue_t q = {0};
-    alert_queue_push(&q, "aether: test alert", UINT32_MAX - 1000u);   // the age survives the wrap
+    alert_queue_push(&q, ALERT_FOLLOWER, "aether: test alert", UINT32_MAX - 1000u);   // the age survives the wrap
     char out[ALERT_TEXT_LEN];
     alert_queue_text(&q.q[0], q.q[0].created_ms + 120000u, out, sizeof(out));
     CHECK(strcmp(out, "aether: test alert") == 0);
@@ -137,7 +137,7 @@ static void test_late_text(void) {
     char longmsg[300];
     memset(longmsg, 'a', sizeof(longmsg) - 1);
     longmsg[sizeof(longmsg) - 1] = '\0';
-    alert_queue_push(&q, longmsg, 0);
+    alert_queue_push(&q, ALERT_FOLLOWER, longmsg, 0);
     CHECK(strlen(q.q[1].msg) == sizeof(q.q[1].msg) - 1);              // cut to fit
     char small[32];
     alert_queue_text(&q.q[1], 180000u, small, sizeof(small));
@@ -147,7 +147,7 @@ static void test_late_text(void) {
 static void test_session_due(void) {
     alert_queue_t q = {0};
     CHECK(!alert_session_due(&q, 1000, false, 0, ALERT_NEVER));       // nothing to send
-    alert_queue_push(&q, "x", 1000);
+    alert_queue_push(&q, ALERT_FOLLOWER, "x", 1000);
     CHECK(alert_session_due(&q, 1000, false, 0, ALERT_NEVER));
     CHECK(alert_session_due(&q, 1000, false, 60000, 60000));
     CHECK(!alert_session_due(&q, 1000, true, 0, ALERT_NEVER));        // web UI has the radio
@@ -173,7 +173,7 @@ static void test_beacon_channel(void) {
 static struct {
     uint32_t now, connect_ms, post_ms;
     int      status;             // what the server answers
-    bool     network, held, lost, aborted, up;
+    bool     network, held, lost, aborted, up, no_room, abort_in_open;
     int      opens, closes, posts, locked, abort_at_post, lose_at_post;
     char     last[ALERT_TEXT_LEN];
 } f;
@@ -184,9 +184,11 @@ static alert_link_result_t f_open(uint32_t timeout_ms) {
     CHECK(timeout_ms == ALERT_CONNECT_MS && !f.up && !f.locked);
     f.opens++;
     f.aborted = f.lost = false;
+    if (f.abort_in_open) { f.held = f.aborted = true; f.abort_in_open = false; }   // BOOT during the join
     if (f.held) return ALERT_LINK_NOT_STARTED;
     if (!f.network) { f.now += timeout_ms; return ALERT_LINK_FAILED; }
     f.now += f.connect_ms;
+    if (f.no_room) return ALERT_LINK_NO_ROOM;   // joined, then left: too little memory
     f.up = true;
     return ALERT_LINK_UP;
 }
@@ -236,7 +238,7 @@ static void f_start(void) { f_reset(); f_had_session = false; }
 static void test_network_absent_then_appears(void) {
     f_start();
     f.network = false;
-    alert_queue_push(&fq, "a", f.now);
+    alert_queue_push(&fq, ALERT_FOLLOWER, "a", f.now);
     f_run_for(3600000);
     CHECK(f.opens == 0 && fq.n == 1 && fq.q[0].tries == 0 && f_last == ALERT_NONE);   // waiting costs no try
     f.network = true;
@@ -248,7 +250,7 @@ static void test_network_absent_then_appears(void) {
 static void test_server_500_then_200(void) {
     f_start();
     f.status = 500;
-    alert_queue_push(&fq, "a", f.now);
+    alert_queue_push(&fq, ALERT_FOLLOWER, "a", f.now);
     f_run_for(2000);
     CHECK(f.posts == 1 && fq.n == 1 && fq.q[0].tries == 1 && f_last == ALERT_NONE);
     f_run_for(50000);
@@ -260,25 +262,126 @@ static void test_server_500_then_200(void) {
     // Never a 2xx: five tries, then dropped.
     f_start();
     f.status = 302;
-    alert_queue_push(&fq, "a", f.now);
+    alert_queue_push(&fq, ALERT_FOLLOWER, "a", f.now);
     f_run_for(3600000);
     CHECK(f.posts == 5 && fq.n == 0 && f_last == ALERT_FAILED);
 }
 
+// A failed join is not a try: a fake access point with the network's name empties nothing, and costs
+// less and less sensing time.
 static void test_join_fails(void) {
+    static const uint32_t wait_min[] = { 1, 2, 4, 8, 15, 15, 15 };
     f_start();
-    alert_queue_push(&fq, "a", f.now);
-    alert_queue_push(&fq, "b", f.now);
     f.network = false;                       // heard, but it does not take us
-    f_session_ms = 0;
+    alert_queue_push(&fq, ALERT_FOLLOWER, "a", f.now);
+    alert_queue_push(&fq, ALERT_DRONE, "b", f.now);
+    uint32_t last_open = 0;
+    int opens = 0;
+    for (int i = 0; i < 7; ) {
+        f.now += 1000;
+        uint32_t since = opens ? f.now - last_open : ALERT_NEVER;
+        if (!alert_session_due(&fq, f.now, false, 0, since)) continue;
+        if (opens) {
+            uint32_t waited = f.now - last_open - ALERT_CONNECT_MS;
+            CHECK(waited >= wait_min[i] * 60000u && waited <= wait_min[i] * 60000u + 1000u);
+            i++;
+        }
+        last_open = f.now;
+        opens++;
+        alert_session_run(&fq, &LINK, &f_last);
+        CHECK(f.posts == 0 && fq.n == 2 && fq.q[0].tries == 0 && fq.q[1].tries == 0 && f_last == ALERT_NONE);
+        CHECK(fq.join_fails == (opens < 5 ? opens : 5));
+        CHECK(alert_join_waiting(&fq, f.now));
+    }
+    // A join that works resets it.
+    f.network = true;
+    f.now += ALERT_JOIN_WAIT_MAX_MS;
+    CHECK(!alert_join_waiting(&fq, f.now));
     alert_session_run(&fq, &LINK, &f_last);
-    CHECK(f.posts == 0 && fq.n == 2 && fq.q[0].tries == 1 && fq.q[1].tries == 1);
+    CHECK(f.posts == 2 && fq.n == 0 && fq.join_fails == 0 && f_last == ALERT_SENT);
+
+    // Weeks later the old wait is long over, also across the wrap of the counter.
+    fq.join_fails = 5;
+    fq.join_at_ms = 1000;
+    CHECK(!alert_join_waiting(&fq, 1000u + 30u * 86400000u));
+    fq.join_at_ms = 500;
+    CHECK(alert_join_waiting(&fq, UINT32_MAX - 1000u));
+}
+
+static void test_boot_during_join(void) {
+    f_start();
+    f.abort_in_open = true;
+    alert_queue_push(&fq, ALERT_FOLLOWER, "a", f.now);
+    f_run_for(2000);
+    CHECK(f.opens == 1 && f.posts == 0 && fq.n == 1 && fq.q[0].tries == 0 && fq.join_fails == 0);
+    f.held = false;
+    f_run_for(60000);
+    CHECK(f.posts == 1 && fq.n == 0);
+}
+
+static void test_no_memory(void) {
+    f_start();
+    f.no_room = true;
+    fq.join_fails = 3;                       // the join itself worked
+    fq.join_at_ms = f.now;
+    alert_queue_push(&fq, ALERT_FOLLOWER, "a", f.now);
+    f_run_for(2000);
+    CHECK(f.opens == 1 && f.posts == 0 && f.closes == 0 && fq.n == 1 && fq.q[0].tries == 0);
+    CHECK(fq.no_room && fq.join_fails == 0 && f_last == ALERT_NONE);
+    f.no_room = false;
+    f_run_for(60000);
+    CHECK(f.posts == 1 && fq.n == 0 && !fq.no_room && f_last == ALERT_SENT);
+}
+
+static void test_follower_survives_drones(void) {
+    alert_queue_t q = {0};
+    alert_state_t st; alert_init(&st);
+    alert_queue_push(&q, ALERT_FOLLOWER, "follower", 0);
+    for (uint32_t t = 1000; t <= 36000000u; t += 1000) {
+        if (alert_should_send(&st, ALERT_DRONE, t, 60000)) alert_queue_push(&q, ALERT_DRONE, "drone", t);
+    }
+    CHECK(q.n == ALERT_QUEUE_LEN && strcmp(q.q[0].msg, "follower") == 0 && q.q[1].kind == ALERT_DRONE);
+    // Each kind keeps its newest: the one that goes is the oldest of a kind that waits twice.
+    alert_queue_push(&q, ALERT_CELL, "cell", 36000001u);
+    CHECK(q.n == ALERT_QUEUE_LEN && q.q[0].kind == ALERT_FOLLOWER && q.q[7].kind == ALERT_CELL);
+}
+
+// "ended" goes exactly when its "started" went, whatever the cooldown said.
+static void test_jam_pairs(void) {
+    alert_state_t s; alert_init(&s);
+    CHECK(alert_should_send(&s, ALERT_JAM, 1000, 60000));
+    CHECK(alert_should_send(&s, ALERT_JAM_END, 5000, 60000));
+    CHECK(!alert_should_send(&s, ALERT_JAM, 20000, 60000));       // another band, within the minute
+    CHECK(!alert_should_send(&s, ALERT_JAM_END, 70000, 60000));   // so no end for it either
+    CHECK(alert_should_send(&s, ALERT_JAM, 71000, 60000));
+    CHECK(alert_should_send(&s, ALERT_JAM_END, 72000, 60000));    // 67 s after the last "ended" or not
+    CHECK(alert_should_send(&s, ALERT_JAM, 131000, 60000));
+    CHECK(alert_should_send(&s, ALERT_JAM_END, 131500, 60000));
+}
+
+static void test_beacon_age(void) {
+    CHECK(alert_beacon_age(65000, 60000) == 5000);
+    CHECK(alert_beacon_age(60000, 60500) == 0);                    // heard just after the radio was taken
+    CHECK(alert_beacon_age(1000u + 30u * 86400000u, 1000) > ALERT_BEACON_AGE_MS);
+    CHECK(alert_beacon_age(1000u + 49u * 86400000u, 1000) > ALERT_BEACON_AGE_MS);
+    CHECK(alert_beacon_age(500, UINT32_MAX - 499u) == 1000);
+}
+
+static void test_ssid_same(void) {
+    CHECK(alert_ssid_same("Home", "Home", 4));
+    CHECK(!alert_ssid_same("Home", "Home2", 5));
+    CHECK(!alert_ssid_same("Home2", "Home", 4));
+    CHECK(!alert_ssid_same("home", "Home", 4));
+    CHECK(alert_ssid_same("Ana's", "Ana\xe2\x80\x99s", 7));      // an iPhone writes the curly one
+    CHECK(alert_ssid_same("Ana\xe2\x80\x99s", "Ana's", 5));
+    CHECK(!alert_ssid_same("Ana's", "Ana\xe2\x80\x99s", 5));     // cut inside the character
+    CHECK(!alert_ssid_same("Ana", "Ana\0x", 5));
 }
 
 static void test_eight_at_once(void) {
     f_start();
     char m[8];
-    for (int i = 0; i < 8; i++) { snprintf(m, sizeof(m), "m%d", i); alert_queue_push(&fq, m, f.now); }
+    for (int i = 0; i < 8; i++) { snprintf(m, sizeof(m), "m%d", i); alert_queue_push(&fq, ALERT_FOLLOWER, m, f.now); }
     f_run_for(2000);
     CHECK(f.opens == 1 && f.posts == 8 && fq.n == 0 && strcmp(f.last, "m7") == 0);
 
@@ -286,7 +389,7 @@ static void test_eight_at_once(void) {
     f_start();
     f.connect_ms = 15000;
     f.post_ms = 9000;
-    for (int i = 0; i < 8; i++) { snprintf(m, sizeof(m), "m%d", i); alert_queue_push(&fq, m, f.now); }
+    for (int i = 0; i < 8; i++) { snprintf(m, sizeof(m), "m%d", i); alert_queue_push(&fq, ALERT_FOLLOWER, m, f.now); }
     f_run_for(1000);
     CHECK(f.posts == 3 && fq.n == 5 && fq.q[0].tries == 0);
     CHECK(f.now - f_session_ms <= ALERT_SESSION_MS);
@@ -297,7 +400,7 @@ static void test_eight_at_once(void) {
     f_start();
     f.status = -1;
     f.lose_at_post = 1;
-    for (int i = 0; i < 3; i++) alert_queue_push(&fq, "m", f.now + i);
+    for (int i = 0; i < 3; i++) alert_queue_push(&fq, ALERT_FOLLOWER, "m", f.now + i);
     f_run_for(1000);
     CHECK(f.posts == 1 && fq.n == 3 && fq.q[0].tries == 1 && fq.q[1].tries == 0 && f.closes == 1);
 }
@@ -305,9 +408,9 @@ static void test_eight_at_once(void) {
 static void test_web_ui_in_the_middle(void) {
     f_start();
     f.abort_at_post = 2;
-    alert_queue_push(&fq, "a", f.now);
-    alert_queue_push(&fq, "b", f.now + 1);
-    alert_queue_push(&fq, "c", f.now + 2);
+    alert_queue_push(&fq, ALERT_FOLLOWER, "a", f.now);
+    alert_queue_push(&fq, ALERT_FOLLOWER, "b", f.now + 1);
+    alert_queue_push(&fq, ALERT_FOLLOWER, "c", f.now + 2);
     f_run_for(2000);
     CHECK(f.posts == 2 && fq.n == 2 && fq.q[0].tries == 0 && fq.q[1].tries == 0);
     f_run_for(600000);
@@ -320,9 +423,9 @@ static void test_web_ui_in_the_middle(void) {
 static void test_queue_full_during_post(void) {
     // The message being sent is pushed out of a full queue meanwhile: its result touches no other one.
     f_start();
-    alert_queue_push(&fq, "first", f.now);
+    alert_queue_push(&fq, ALERT_FOLLOWER, "first", f.now);
     alert_item_t copy = fq.q[0];
-    for (int i = 0; i < 8; i++) alert_queue_push(&fq, "x", f.now + 1);
+    for (int i = 0; i < 8; i++) alert_queue_push(&fq, ALERT_FOLLOWER, "x", f.now + 1);
     CHECK(alert_queue_find(&fq, &copy) == NULL);
     CHECK(alert_queue_find(&fq, &fq.q[3]) != NULL);
 }
@@ -344,6 +447,12 @@ int main(void) {
     test_network_absent_then_appears();
     test_server_500_then_200();
     test_join_fails();
+    test_boot_during_join();
+    test_no_memory();
+    test_follower_survives_drones();
+    test_jam_pairs();
+    test_beacon_age();
+    test_ssid_same();
     test_eight_at_once();
     test_web_ui_in_the_middle();
     test_queue_full_during_post();

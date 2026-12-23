@@ -127,6 +127,8 @@ static void log_verdict(jam_log_t *log, bool jammed, const jam_status_t *st, uin
         // (at the rising edge duration is just 1 s).
         journal_append(st, t);
         events_record_jam(st->band, st->peak_energy, st->peak_rate, st->duration_s);
+        // From here, so that no "ended" leaves without its "started".
+        remote_alert_jam(st->band, st->peak_energy, st->peak_rate, st->duration_s);
     }
 }
 
@@ -209,8 +211,6 @@ static void jam_task(void *arg)
         } else if (!now_jammed && was_jammed) {
             ESP_LOGW(TAG, "jamming cleared (band=%u ED_peak=%ddBm wifi_rate=%u/s dur=%us)",
                      episode_st.band, episode_st.peak_energy, episode_st.peak_rate, episode_st.duration_s);
-            remote_alert_jam(episode_st.band, episode_st.peak_energy,
-                             episode_st.peak_rate, episode_st.duration_s);
         }
         log_verdict(&log, now_jammed, &episode_st, t);
         was_jammed = now_jammed;

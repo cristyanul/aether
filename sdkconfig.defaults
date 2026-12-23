@@ -48,3 +48,6 @@ CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=5120
 # Alerts over HTTPS verify the server with the common root certificates only (the full set is twice as big).
 # The device has no clock and MBEDTLS_HAVE_TIME_DATE stays off: certificate dates are not checked.
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN=y
+# TLS holds its record buffers only while it uses them: one HTTPS request peaked at 33 KB instead of 50 KB on
+# an emulated C3 against four public servers. Not measured on hardware.
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
