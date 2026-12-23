@@ -29,14 +29,17 @@ static struct { char ssid[33]; uint8_t bssid[6]; uint8_t channel; uint32_t ms; }
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
+// The clock of everything under s_lock, read with it held. It stands still while the page is open, also for
+// what still comes in: heard after the moment the page looks at, a device would count as long gone.
+static uint32_t sense_ms(void) { return s_frozen ? s_frozen_ms : now_ms(); }
+
 void world_sensor_set_frozen(bool frozen)
 {
     if (!s_lock) { s_frozen = frozen; return; }
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (frozen && !s_frozen) s_frozen_ms = now_ms();
-        s_frozen = frozen;
-        xSemaphoreGive(s_lock);
-    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);   // held for moments only, and a missed thaw would stop the clock
+    if (frozen && !s_frozen) s_frozen_ms = now_ms();
+    s_frozen = frozen;
+    xSemaphoreGive(s_lock);
 }
 
 // Runs in the Wi-Fi task. An open access point with the right name is never joined, so it is not noted
@@ -95,7 +98,7 @@ static void report_drone(drone_rec_t *r)
 static void note_recorder(rec_hit_t hit, uint8_t radio, const uint8_t mac[6], int8_t rssi)
 {
     if (!hit.sure || xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) != pdTRUE) return;
-    bool tell = rec_ingest(&s_recorders, hit, radio, mac, rssi, now_ms());
+    bool tell = rec_ingest(&s_recorders, hit, radio, mac, rssi, sense_ms());
     uint8_t sure = s_recorders.m[hit.maker].sure;
     xSemaphoreGive(s_lock);
     uint8_t want = config_get()->recorder_alert;
@@ -112,8 +115,9 @@ void world_sensor_on_wifi_sender(const uint8_t mac[6], int8_t rssi)
 void world_sensor_get_recorders(rec_state_t *out, uint32_t *at_ms)
 {
     memset(out, 0, sizeof(*out));
-    *at_ms = s_frozen ? s_frozen_ms : now_ms();
+    *at_ms = 0;
     if (!s_lock || xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) != pdTRUE) return;
+    *at_ms = sense_ms();
     *out = s_recorders;
     xSemaphoreGive(s_lock);
 }
@@ -126,7 +130,7 @@ void world_sensor_on_ble(const uint8_t mac[6], bool random_addr, int8_t rssi,
     bool new_drone = false;
     drone_rec_t rec = {0};
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
-        uint32_t t = now_ms();
+        uint32_t t = sense_ms();
         tech_classify_ble(&s_tech, mac, rssi, adv, len, t);
         new_drone = drone_ingest_ble(&s_drones, mac, rssi, adv, len, t);
         if (new_drone) rec = *drone_newest(&s_drones);
@@ -150,7 +154,7 @@ void world_sensor_on_wifi_beacon(const uint8_t bssid[6], int8_t rssi,
     note_alert_net(bssid, channel, encrypted, ssid, ssid_len, ies, ies_len);
 
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
-        uint32_t t = now_ms();
+        uint32_t t = sense_ms();
         tech_classify_wifi_beacon_ex(&s_tech, bssid, rssi, channel, encrypted,
                                      ssid, ssid_len, ies, ies_len, t, &evil_raised);
         if (evil_raised && ssid && ssid_len > 0) {
@@ -183,7 +187,7 @@ void world_sensor_on_wifi_action(const uint8_t src[6], int8_t rssi,
     drone_rec_t rec = {0};
 
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
-        uint32_t t = now_ms();
+        uint32_t t = sense_ms();
         new_drone = drone_ingest_wifi_nan(&s_drones, src, rssi, channel, body, body_len, t);
         if (new_drone) rec = *drone_newest(&s_drones);
         xSemaphoreGive(s_lock);
@@ -199,7 +203,7 @@ void world_sensor_on_vtx(uint16_t freq_mhz, uint8_t bw_mhz,
     bool is_new = false;
     drone_rec_t rec = {0};
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
-        is_new = drone_ingest_vtx(&s_drones, freq_mhz, bw_mhz, peak_dbm, kind, now_ms());
+        is_new = drone_ingest_vtx(&s_drones, freq_mhz, bw_mhz, peak_dbm, kind, sense_ms());
         if (is_new) rec = *drone_newest(&s_drones);
         xSemaphoreGive(s_lock);
     }
@@ -212,7 +216,7 @@ void world_sensor_on_spec(const sentinel_spec_t *sp)
     bool is_new = false;
     drone_rec_t rec = {0};
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
-        is_new = drone_ingest_spec(&s_drones, sp, now_ms());
+        is_new = drone_ingest_spec(&s_drones, sp, sense_ms());
         if (is_new) rec = *drone_newest(&s_drones);
         xSemaphoreGive(s_lock);
     }
@@ -223,7 +227,7 @@ void world_sensor_on_154_pan(uint16_t pan_id)
 {
     if (!s_lock) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
-        tech_note_154_pan(&s_tech, pan_id, now_ms());
+        tech_note_154_pan(&s_tech, pan_id, sense_ms());
         xSemaphoreGive(s_lock);
     }
 }
@@ -232,7 +236,7 @@ void world_sensor_on_targeted_deauth(void)
 {
     if (!s_lock) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
-        tech_note_targeted_deauth(&s_tech, now_ms());
+        tech_note_targeted_deauth(&s_tech, sense_ms());
         xSemaphoreGive(s_lock);
     }
 }
@@ -243,7 +247,7 @@ void world_sensor_get_summary(tech_summary_t *out)
     memset(out, 0, sizeof(*out));
     if (!s_lock) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        tech_get_summary(&s_tech, out, s_frozen ? s_frozen_ms : now_ms());
+        tech_get_summary(&s_tech, out, sense_ms());
         xSemaphoreGive(s_lock);
     }
 }
@@ -253,7 +257,7 @@ int world_sensor_get_drones(drone_rec_t *out, int max)
     if (!s_lock || !out || max <= 0) return 0;
     int n = 0;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        n = drone_get_active(&s_drones, out, max, s_frozen ? s_frozen_ms : now_ms());
+        n = drone_get_active(&s_drones, out, max, sense_ms());
         xSemaphoreGive(s_lock);
     }
     return n;
@@ -264,7 +268,7 @@ bool world_sensor_drone_active(void)
     if (!s_lock) return false;
     bool a = false;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
-        a = drone_any_active(&s_drones, now_ms());
+        a = drone_any_active(&s_drones, sense_ms());
         xSemaphoreGive(s_lock);
     }
     return a;

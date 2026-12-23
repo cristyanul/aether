@@ -354,8 +354,10 @@ static void detector_task(void *arg)
         bool got = (xQueueReceive(s_queue, &sg, pdMS_TO_TICKS(1000)) == pdTRUE);
         if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) continue;
         uint32_t t = now_ms();
-        if (s_paused) detector_wifi_busy();
-        if (s_paused) s_state.safe_until_ms = window_held(s_state.safe_until_ms, last_ms, t);
+        if (s_paused) {
+            detector_wifi_busy();
+            s_state.safe_until_ms = window_held(s_state.safe_until_ms, last_ms, t);
+        }
         last_ms = t;
         uint32_t walk = walk_store_session();
         if (walk && walk != walk_seen) {   // a new recording starts from what the core holds
