@@ -91,7 +91,7 @@ void spec_acc_init(spec_acc_t *a)
     memset(a, 0, sizeof(*a));
 }
 
-void spec_acc_add(spec_acc_t *a, const int16_t *iq, size_t n)
+void spec_acc_add(spec_acc_t *a, const int16_t *iq, size_t n, float scale)
 {
     if (!s_ready) build_tables();
     float re[N], im[N];
@@ -111,7 +111,7 @@ void spec_acc_add(spec_acc_t *a, const int16_t *iq, size_t n)
         fft(re, im);
 
         for (int i = 0; i < N; i++) {
-            re[i] = re[i] * re[i] + im[i] * im[i];           // re now holds the power
+            re[i] = (re[i] * re[i] + im[i] * im[i]) * scale; // re now holds the power
             a->sum[(i + N / 2) & (N - 1)] += re[i];
         }
         a->nseg++;
@@ -121,7 +121,7 @@ void spec_acc_add(spec_acc_t *a, const int16_t *iq, size_t n)
     }
 }
 
-void spec_acc_set_thr(spec_acc_t *a, float factor)
+float spec_acc_set_thr(spec_acc_t *a, float factor, float cap)
 {
     // thr[] is the sort space, then holds the one threshold.
     for (int k = 0; k < N; k++) {
@@ -130,9 +130,11 @@ void spec_acc_set_thr(spec_acc_t *a, float factor)
         for (; j > 0 && a->thr[j - 1] > v; j--) a->thr[j] = a->thr[j - 1];
         a->thr[j] = v;
     }
-    float t = factor * a->thr[N / 4];
+    float own = factor * a->thr[N / 4];
+    float t = cap > 0.0f && cap < own ? cap : own;
     for (int k = 0; k < N; k++) a->thr[k] = t;
     a->has_thr = true;
+    return own;
 }
 
 float spec_acc_avg(const spec_acc_t *a, int bin)

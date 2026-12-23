@@ -258,16 +258,16 @@ static void run_spec(void)
     }
     spec_acc_t *acc = (spec_acc_t *)s_bank[1];
     spec_acc_init(acc);
-    spec_acc_add(acc, iq, SPEC_FFT_N);       // builds the tables, as the first capture after boot does
+    spec_acc_add(acc, iq, SPEC_FFT_N, 1.0f); // builds the tables, as the first capture after boot does
     spec_acc_init(acc);
     uint32_t t0 = esp_cpu_get_cycle_count();
-    spec_acc_add(acc, iq, LEN);
+    spec_acc_add(acc, iq, LEN, 1.0f);
     uint32_t plain = instr_since(t0);
     t0 = esp_cpu_get_cycle_count();
-    spec_acc_set_thr(acc, 25.1f);
+    spec_acc_set_thr(acc, 25.1f, 0.0f);
     uint32_t sort = instr_since(t0);
     t0 = esp_cpu_get_cycle_count();
-    spec_acc_add(acc, iq, LEN);
+    spec_acc_add(acc, iq, LEN, 1.0f);
     uint32_t busy = instr_since(t0);
     for (int k = 0; k < SPEC_FFT_N; k++) assert(k == 96 || spec_acc_avg(acc, k) <= spec_acc_avg(acc, 96));
     assert(spec_acc_occupancy(acc, 96) == 1.0f && spec_acc_occupancy(acc, 20) == 0.0f);

@@ -37,6 +37,7 @@ static lte_state_t       s_lte;
 static volatile bool     s_region_changed;
 static sentinel_spec_t   s_spec;
 static bool              s_spec_valid;
+static uint32_t          s_spec_ms;
 static sentinel_hb_t     s_hb;
 static uint32_t          s_last_rx_ms;
 static bool              s_ever_rx;
@@ -152,7 +153,8 @@ bool sentinel_get_spec(sentinel_spec_t *out)
     if (!s_lock || !out) return false;
     bool ok = false;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (s_spec_valid) { *out = s_spec; ok = true; }
+        // Older than 15 s (the S3 reports about every 3 s) is not the present: the page shows none.
+        if (s_spec_valid && now_ms() - s_spec_ms <= 15000u) { *out = s_spec; ok = true; }
         xSemaphoreGive(s_lock);
     }
     return ok;
@@ -352,6 +354,7 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
             case SENT_MSG_SPEC:
                 s_spec = m->d.spec;
                 s_spec_valid = true;
+                s_spec_ms = t;
                 break;
             case SENT_MSG_CFO:
             case SENT_MSG_VTX:

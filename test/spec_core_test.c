@@ -84,17 +84,17 @@ static void test_noise(void)
     double mean, sd;
     make_tone(0, 0);
     spec_acc_init(&s_acc);
-    spec_acc_add(&s_acc, s_iq, LEN);
+    spec_acc_add(&s_acc, s_iq, LEN, 1.0f);
     assert(s_acc.nseg == 254 && s_acc.nseg_thr == 0);
     stats(0, DC - 3, DC + 3, SPEC_FFT_N - 1, &mean, &sd);      // mean removal empties DC
     assert(sd / mean <= 0.08);
     printf("spec: noise, spread of the averages %.1f %%\n", 100.0 * sd / mean);
 
     assert(spec_acc_occupancy(&s_acc, 10) == 0.0f);            // no threshold yet
-    spec_acc_set_thr(&s_acc, 25.1f);
+    spec_acc_set_thr(&s_acc, 25.1f, 0.0f);
     assert(s_acc.has_thr && s_acc.thr[0] == s_acc.thr[127]);
     assert(s_acc.thr[0] > 0.9 * 25.1 * mean && s_acc.thr[0] < 1.01 * 25.1 * mean);
-    spec_acc_add(&s_acc, s_iq, LEN);
+    spec_acc_add(&s_acc, s_iq, LEN, 1.0f);
     assert(s_acc.nseg == 508 && s_acc.nseg_thr == 254);
     for (int k = 0; k < SPEC_FFT_N; k++) assert(spec_acc_occupancy(&s_acc, k) == 0.0f);
 }
@@ -103,7 +103,7 @@ static void test_tone(void)
 {
     make_tone(100, 10e6);
     spec_acc_init(&s_acc);
-    spec_acc_add(&s_acc, s_iq, LEN);
+    spec_acc_add(&s_acc, s_iq, LEN, 1.0f);
     int best = 0;
     for (int k = 1; k < SPEC_FFT_N; k++)
         if (spec_acc_avg(&s_acc, k) > spec_acc_avg(&s_acc, best)) best = k;
@@ -116,11 +116,60 @@ static void test_weak_tone(void)
     double amp = sqrt(0.501 * 2.0 * SIGMA * SIGMA * 47.625) / 63.5, mean, sd;
     make_tone(amp, 10e6);
     spec_acc_init(&s_acc);
-    spec_acc_add(&s_acc, s_iq, LEN);
+    spec_acc_add(&s_acc, s_iq, LEN, 1.0f);
     stats(DC + 20, DC + 29, DC + 35, DC + 44, &mean, &sd);
     double z = (spec_acc_avg(&s_acc, DC + 32) - mean) / sd;
     printf("spec: tone 3 dB under the noise, %.1f standard deviations above its neighbours\n", z);
     assert(z >= 5.0);
+}
+
+// A video link 40 MHz wide fills its capture: only the threshold of the sweep before shows it.
+static void test_filled_capture(void)
+{
+    make_tone(0, 0);                                           // the sweep before: noise
+    spec_acc_init(&s_acc);
+    spec_acc_add(&s_acc, s_iq, LEN, 1.0f);
+    float before = spec_acc_set_thr(&s_acc, 25.1f, 0.0f);
+    assert(before > 0 && before == s_acc.thr[0]);
+
+    double amp = SIGMA * sqrt(pow(10.0, 2.5));                 // 25 dB over the noise, edge to edge
+    for (int with = 1; with >= 0; with--) {
+        spec_acc_init(&s_acc);
+        for (int c = 0; c < 3; c++) {
+            for (int n = 0; n < 2 * LEN; n++) {
+                double v = amp * nrand();
+                s_iq[n] = (int16_t)lround(v > 511 ? 511 : v < -511 ? -511 : v);
+            }
+            spec_acc_add(&s_acc, s_iq, LEN, 1.0f);
+            if (c) continue;
+            float own = spec_acc_set_thr(&s_acc, 25.1f, with ? before : 0.0f);
+            assert(own > 100 * before);                        // its own threshold, whatever caps it
+            assert(s_acc.thr[0] == (with ? before : own));
+        }
+        for (int k = 0; k < SPEC_FFT_N; k++) {
+            float o = spec_acc_occupancy(&s_acc, k);
+            assert(with ? o >= 0.98f : o == 0.0f);
+        }
+    }
+    spec_acc_set_thr(&s_acc, 25.1f, 1e30f);                    // a higher cap changes nothing
+    assert(s_acc.thr[0] > 100 * before);
+}
+
+// A capture at a tenth of the amplitude counted a hundredfold reads as the one at full amplitude.
+static void test_scale(void)
+{
+    make_tone(100, 10e6);
+    spec_acc_init(&s_acc);
+    spec_acc_add(&s_acc, s_iq, LEN, 1.0f);
+    float full = spec_acc_avg(&s_acc, DC + 32);
+    spec_acc_set_thr(&s_acc, 25.1f, 0.0f);                     // of the noise: the tone is far over it
+    for (int n = 0; n < 2 * LEN; n++) s_iq[n] = (int16_t)lround(s_iq[n] / 10.0);
+    static spec_acc_t low;
+    spec_acc_init(&low);
+    spec_acc_add(&low, s_iq, LEN, 100.0f);
+    assert(fabsf(spec_acc_avg(&low, DC + 32) / full - 1.0f) < 0.05f);
+    spec_acc_add(&s_acc, s_iq, LEN, 100.0f);                   // judged against the threshold set before
+    assert(spec_acc_occupancy(&s_acc, DC + 32) == 1.0f && spec_acc_occupancy(&s_acc, DC - 32) == 0.0f);
 }
 
 // Occupancy after four captures, the first of which sets the threshold.
@@ -129,8 +178,8 @@ static void run_wide(int gap, float *lo, float *hi)
     spec_acc_init(&s_acc);
     for (int c = 0; c < 4; c++) {
         make_wide(gap);
-        spec_acc_add(&s_acc, s_iq, LEN);
-        if (c == 0) spec_acc_set_thr(&s_acc, 25.1f);
+        spec_acc_add(&s_acc, s_iq, LEN, 1.0f);
+        if (c == 0) spec_acc_set_thr(&s_acc, 25.1f, 0.0f);
     }
     *lo = 1.0f;
     *hi = 0.0f;
@@ -164,11 +213,11 @@ static void test_edges(void)
         s_iq[2 * n + 1] = (int16_t)lround(-200.0 + SIGMA * nrand());
     }
     spec_acc_init(&s_acc);
-    spec_acc_add(&s_acc, s_iq, SPEC_FFT_N - 1);                // too short: nothing, and no division by zero
+    spec_acc_add(&s_acc, s_iq, SPEC_FFT_N - 1, 1.0f);                // too short: nothing, and no division by zero
     assert(s_acc.nseg == 0 && spec_acc_avg(&s_acc, 0) == 0.0f);
-    spec_acc_add(&s_acc, s_iq, SPEC_FFT_N);
+    spec_acc_add(&s_acc, s_iq, SPEC_FFT_N, 1.0f);
     assert(s_acc.nseg == 1);
-    spec_acc_add(&s_acc, s_iq, LEN);
+    spec_acc_add(&s_acc, s_iq, LEN, 1.0f);
     assert(spec_acc_avg(&s_acc, DC) < spec_acc_avg(&s_acc, DC + 32));
 }
 
@@ -178,6 +227,8 @@ int main(void)
     test_tone();
     test_weak_tone();
     test_occupancy();
+    test_filled_capture();
+    test_scale();
     test_edges();
     printf("OK\n");
     return 0;
