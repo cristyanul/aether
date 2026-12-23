@@ -66,8 +66,8 @@ done
 run decwifi -I"$OUT/idf" test/decoys_wifi_test.c main/decoys_awdl.c main/persona.c main/swarm_plan.c \
     main/chan_plan.c main/airtime_arb.c
 run ltesch  test/lte_sched_test.c    sentinel_s3/main/lte_sched.c
-run vtx     -O2 test/vtx_core_test.c sentinel_s3/main/vtx_core.c
-run ltescg  -O2 test/lte_scan_guard_test.c sentinel_s3/main/lte_sched.c main/lte_guard.c main/sentinel_proto.c   # weeks of simulated scans
+run vtx     -O2 test/vtx_core_test.c sentinel_s3/main/vtx_core.c main/spec_core.c
+run ltescg  -O2 -flto test/lte_scan_guard_test.c sentinel_s3/main/lte_sched.c main/lte_guard.c main/sentinel_proto.c   # weeks of simulated scans
 
 if ! command -v node >/dev/null 2>&1; then
     echo "SKIP: webui (node not found)"

@@ -47,9 +47,9 @@ Words used: **CFO** (carrier frequency offset) is the small frequency error of a
 | Jammer, delay | 1.4 to 7 s of missing frames | 13 s; S3 alone 20 s | 2 to 14 | One access point must not be missed by chance; 8 loud measurements in a row | bound: calculation for 10 to 2 frames/s; reached: simulation, `test/jam_core_test.c` |
 | Weakest jammer, 802.15.4 | 6.6 dB below the noise | 25 dB above the quiet level | 32 dB | Ordinary traffic swings by 20 dB (*estimate*, claimed for an earlier version) | calculation |
 | Jammer on one Wi-Fi channel | visible | never reported | unlimited | It looks like a microwave oven, or an access point switched off | reading of the code |
-| Drone control link that hops (ELRS) | 3 hops: 24 to 120 ms | 95 % of links within 26 to 40 s at 150 to 500 Hz, 53 s at 100 Hz, 89 s at 50 Hz | about 400 to 1,400 | One look of 48 ms every 3.3 s | simulation, `test/vtx_core_test.c`; packet lengths are *estimates* |
+| Drone control link that hops (ELRS) | 3 hops: 24 to 120 ms | 95 % of strong links within 23 to 40 s at 150 to 500 Hz, 50 s at 100 Hz, 79 s at 50 Hz | about 400 to 1,500 | One look of 64 ms every 3.3 s | simulation, `test/vtx_core_test.c`; packet lengths are *estimates* |
 | Drone Remote ID over Wi-Fi | every frame received | every frame received while the C6 is on its channel | 1 per frame | The channel changes | test, `test/drone_detect_test.c` |
-| Drone video at 2375 and 2505 MHz | one look | three looks in a row, about 7 to 10 s | - | Phones send there in bursts | calculation, and `test/vtx_core_test.c` |
+| Drone video at 2375 and 2505 MHz | one look | three looks in a row, about 7 to 10 s, up to about 15 s | - | Phones send there in bursts | calculation, and `test/vtx_core_test.c` |
 
 ### The calculations
 
@@ -154,10 +154,14 @@ Switching jam detection off during an alarm sends no "ended" alert.
 
 - No 5 GHz, 5.8 GHz or sub-GHz. A drone that uses only those, and sends no Remote ID on 2.4 GHz, is invisible.
 - Every 3 s the S3 captures only a few thousandths of a second of the 2.4 GHz band. A short burst in between is missed.
-- Outside 2.4 GHz it checks two spots, 2375 and 2505 MHz. A spot must be loud in three looks in a row, so a video signal there is reported after about 7 to 10 s.
+- Outside 2.4 GHz it checks two spots, 2375 and 2505 MHz. A spot must be loud in three looks in a row, so a video signal there is reported after about 7 to 10 s, or up to about 15 s when a look is lost.
 - Phones on LTE band 7, yours too, send from 2500 MHz up. Short uploads raise nothing. An upload that lasts longer than about 7 s, or bursts that happen to meet three looks in a row, can still raise a false drone alarm.
-- A drone control link that hops (ELRS) is reported when three channels were each heard twice in a row. Strong links are found in 95 % of runs within 40 s at 150 to 500 packets a second, 53 s at 100 and 89 s at 50 (simulation, `test/vtx_core_test.c`).
-- Bluetooth earphones hop too. Music raised no false drone alarm in 2,000 runs of 11 minutes, a phone call in 9. **Next to busy Wi-Fi a call uses fewer channels and is mistaken more often: in about 10 % of such runs with 40 channels, about 33 % with 20** (same simulation).
+- A drone control link that hops (ELRS) is reported when three channels were each heard twice in a row, and the signals lie where ELRS has its channels: 0.4 MHz above a whole MHz. All numbers here come from a simulation with calculated signals (`test/vtx_core_test.c`), none from a real transmitter.
+  - Strong links (25 dB above the noise in 1 MHz) are found in 95 % of runs within 40 s at 150 to 500 packets a second, 50 s at 100 and 79 s at 50.
+  - Weak links (18 dB) take longer: 171 s at 500 packets a second, 95 s at 333, 43 to 46 s at 150 and 250, 56 s at 100, 82 s at 50. Below about 16 dB they are missed.
+  - Under a phone call or a busy Bluetooth connection that is stronger than the link, it takes about 100 to 160 s.
+  - **Not found:** the fast ELRS modes that change channel every 2 to 4 ms (F1000, F500, D500, D250), and control links of other makers whose channels lie on whole MHz.
+- Bluetooth and Zigbee hop or share channels too, but on whole MHz. Phone calls (also with 40 or 20 channels next to busy Wi-Fi), music, game controllers, Bluetooth Low Energy connections and three Zigbee networks raised a false drone alarm in at most 3 of 2,000 runs of 11 minutes each (same simulation). It allows the 150 kHz of frequency error that the Bluetooth specification permits. A device outside the specification can raise more.
 - Remote ID over Wi-Fi is read to the end of the frame, but only while the C6 is on the drone's channel.
 - A wide video signal at medium strength (about -45 to -55 dBm on the S3's uncalibrated scale) can be missed when the S3's converter noise is high. That noise is not measured (one-time simulation).
 - "Known drone name or maker" is a guess from the network name or address. A camera or gimbal of a drone maker can trigger it.

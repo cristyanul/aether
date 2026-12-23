@@ -20,7 +20,7 @@ extern int32_t esp_sdr_fofs_khz; /* reset kHz sub-offset before whole-MHz sweep 
 
 #define CAPTURES    3           // of a whole bank, 16380 samples each, per sweep centre; cost at sweep()
 #define OOB_N       4096        // one capture at each out-of-band spot
-#define FHSS_N      512
+#define FHSS_N      1024        // 26 us
 #define SPEC_BINS   16          // 2400..2480 MHz, 5 MHz per bin
 #define OCC_FACTOR  25.1f       // busy: 14 dB above the first capture's floor
 
@@ -214,10 +214,8 @@ static int cmp_i8(const void *a, const void *b)
 }
 
 // Time-spaced narrowband-hop ELRS / FHSS detector.
-// Captures 12 bursts at uneven times over 48 ms (vtx_core.c) at 2440 MHz / 40 MS/s. Folds inner ±16 MHz into
-// 16 x 2 MHz sub-bins (peak FFT bin per sub-bin) and requires a sharp narrowband spike (>= 18 dB above median
-// floor and >= 12 dB above ±4 MHz shoulders, rejecting 20 MHz Wi-Fi) that stays for two bursts in a row, in
-// >= 3 distinct sub-bins over the last sweeps. Bluetooth Classic hops too, but leaves a channel sooner.
+// Captures 14 bursts at uneven times over 64 ms at 2440 MHz / 40 MS/s. vtx_core.c finds the narrow signal in
+// each and decides over the last sweeps.
 static bool detect_elrs_fhss(sentinel_vtx_t *hit)
 {
     if (!hit) return false;
@@ -242,42 +240,20 @@ static bool detect_elrs_fhss(sentinel_vtx_t *hit)
         const int16_t *iq = stage_capture(FHSS_N, &n, &over);
         last = esp_timer_get_time();
         if (!iq) {
-            (void)fhss_burst(&s_fhss, -1);
+            fhss_no_burst(&s_fhss);
             continue;
         }
         spec_acc_init(&s_scratch->acc);
         spec_acc_add(&s_scratch->acc, iq, n, gain_scale());
         read_psd(2);                         // suppresses LO leakage at DC ±2
 
-        // Fold inner ±16 MHz (2424..2456 MHz) into 16 x 2 MHz sub-bins using peak power.
-        float sub[16] = {0};
-        float df = 40.0f / (float)SPEC_FFT_N;
-        for (int i = 0; i < SPEC_FFT_N; i++) {
-            float f = 2420.0f + ((float)i + 0.5f) * df;
-            if (f < 2424.0f || f >= 2456.0f) continue;
-            int bi = (int)((f - 2424.0f) / 2.0f);
-            if (bi >= 0 && bi < 16 && psd[i] > sub[bi]) sub[bi] = psd[i];
-        }
-
-        int8_t db[16], sorted[16];
-        for (int i = 0; i < 16; i++) {
-            db[i] = pwr_to_dbm(sub[i]);
-            sorted[i] = db[i];
-        }
-        qsort(sorted, 16, sizeof(int8_t), cmp_i8);
-        int8_t floor_dbm = sorted[8];
-
-        // Strongest sub-bin in 2..13 so ±4 MHz shoulders (pk-2, pk+2) are in bounds.
-        int pk = 2;
-        for (int i = 3; i <= 13; i++) {
-            if (db[i] > db[pk]) pk = i;
-        }
-        bool sharp = (int)db[pk] >= (int)floor_dbm + 18 &&
-                     (int)db[pk] >= (int)db[pk - 2] + 12 &&
-                     (int)db[pk] >= (int)db[pk + 2] + 12;
-        if (fhss_burst(&s_fhss, sharp ? pk : -1) && db[pk] > best_dbm) {
-            best_dbm = db[pk];
-            best_mhz = (uint16_t)(2425 + pk * 2);
+        int khz = 0;
+        float power = 0.0f;
+        if (!fhss_peak(psd, &khz, &power)) {
+            fhss_no_burst(&s_fhss);
+        } else if (fhss_burst(&s_fhss, khz) && pwr_to_dbm(power) > best_dbm) {
+            best_dbm = pwr_to_dbm(power);
+            best_mhz = (uint16_t)(2440 + khz / 1000);
         }
     }
 
@@ -296,13 +272,13 @@ static bool detect_elrs_fhss(sentinel_vtx_t *hit)
 // Cost of one sweep, not measured on hardware. Estimated from instruction counts in QEMU
 // (tools/s3_core_test.sh) at one per cycle and 240 MHz, with 4.4 ms assumed for every retune. spec_acc_add of
 // 16380 samples: 3.9 million instructions, 4.5 with a threshold, so the three centres take 162 ms. Words into
-// I,Q 10 ms (counted from the loop), out-of-band and FHSS 11 ms, retunes, waits and air time 95 ms: about
-// 280 ms for a quiet sweep and 300 ms next to a router. The FHSS window is 49 ms of that: the work on its 12
-// bursts falls into the pauses between them. A gain change costs a retune pair and a retaken
-// capture, so the first sweep next to a sudden loud signal takes about 340 ms, and the first after boot about
-// 320 ms with its looks at low gain. The float unit's stalls come on top; if the device needs more than
-// 350 ms, lower CAPTURES to 2. With a sweep about every 3 s the S3 is away from listening about 9 % of the
-// time, 3.5 % before the captures grew.
+// I,Q 10 ms (counted from the loop), out-of-band 6 ms, retunes, waits and air time 118 ms: about 296 ms for a
+// quiet sweep and 316 ms next to a router. The FHSS window is 65 ms of that: the work on a burst, about 1.2 ms,
+// falls into the pause of at least 3.1 ms after it. A gain change costs a retune pair and a retaken capture, so
+// the first sweep next to a sudden loud signal takes about 356 ms, and the first after boot about 336 ms with
+// its looks at low gain. The float unit's stalls come on top; if the device needs more than 350 ms as a rule,
+// lower CAPTURES to 2. With a sweep about every 3 s the S3 is away from listening about 10 % of the time, 3.5 %
+// before the captures grew.
 static int sweep(sentinel_spec_t *spec, sentinel_vtx_t *vtx_out, int vtx_max, int *vtx_count)
 {
     memset(spec, 0, sizeof(*spec));
@@ -331,7 +307,10 @@ static int sweep(sentinel_spec_t *spec, sentinel_vtx_t *vtx_out, int vtx_max, in
             }
             // A lost centre would read as a quiet band: no report, unless it stays lost.
             if (s_lost[c] < LOST_SWEEPS) s_lost[c]++;
-            if (s_lost[c] < LOST_SWEEPS) return -1;
+            if (s_lost[c] < LOST_SWEEPS) {
+                memset(s_spot, 0, sizeof(s_spot));   // not looked at in this sweep: no longer in a row
+                return -1;
+            }
             continue;
         }
         s_lost[c] = 0;
@@ -408,7 +387,7 @@ static int sweep(sentinel_spec_t *spec, sentinel_vtx_t *vtx_out, int vtx_max, in
     }
     looked_us = now_us;
 
-    // Detect time-spaced narrowband-hop ELRS / FHSS (12 bursts in 48 ms).
+    // Detect time-spaced narrowband-hop ELRS / FHSS (14 bursts in 64 ms).
     if (vtx_out && found < vtx_max) {
         if (detect_elrs_fhss(&vtx_out[found])) {
             found++;
