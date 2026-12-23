@@ -13,6 +13,12 @@
 #define LTE_SCHED_PIECE_MS      450u        // target length of one background piece
 #define LTE_SCHED_PIECE_POINTS  5           // times 6 cells: within the 32 that scan_run's caller holds
 #define LTE_SCHED_SAVE_MS       600000u     // the stored list is written at most this often
+// A piece's points are done this soon after a spectrum report, so that the details of a cell first found
+// there (up to four of them) still leave the next report within 5 s.
+#define LTE_SCHED_WINDOW_MS     1550u
+#define LTE_SCHED_EMPTY_PASSES  2           // in a row, before the raster is swept from the start again
+#define LTE_SCHED_RESWEEP_MS    3600000u    // at most that often
+#define LTE_SCHED_XTAL_MS       900000u     // the crystal is measured again after this
 
 typedef enum { LTE_SCHED_IDLE, LTE_SCHED_RANGE, LTE_SCHED_CARRIER, LTE_SCHED_PASS_END } lte_sched_kind_t;
 
@@ -31,6 +37,7 @@ typedef struct {
 typedef struct {
     int32_t  khz;
     uint8_t  missed;                        // passes in a row without a cell here
+    uint8_t  young;                         // passes until a find of the sweep counts as heard
     uint8_t  ncells;
     bool     visit;                         // still to be visited in this pass
     bool     heard;                         // a cell was found here since the visit began
@@ -48,8 +55,14 @@ typedef struct {
     int      n;
     int      range;                         // where the background sweep goes on
     int32_t  cursor;
-    bool     swept;                         // the whole raster since boot or the region change
-    bool     began_empty;                   // no carrier was known then
+    bool     swept;                         // the whole raster since this sweep began
+    bool     began_empty;                   // no carrier was known to go by then
+    uint32_t sweep_ms;                      // when a sweep of that kind last began
+    uint8_t  empty_passes;                  // in a row without any cell
+    bool     pass_heard;
+    bool     on_air;                        // a cell was found since the last pass that found none
+    bool     xtal_ok;                       // the crystal has been measured since boot
+    uint32_t xtal_ms;                       // when
     bool     in_pass;
     bool     scan_asked;
     uint32_t pass_due_ms;
@@ -70,14 +83,20 @@ void lte_sched_region(lte_sched_t *s, uint32_t region, const int32_t (*ranges)[2
                       uint32_t now_ms);
 // A quick pass now. One that is already running answers the request.
 void lte_sched_scan_now(lte_sched_t *s);
-// The next thing to do. Every step other than IDLE is reported back with lte_sched_done().
-lte_sched_step_t lte_sched_next(lte_sched_t *s, uint32_t now_ms);
-// Whether the spectrum, last reported spec_age_ms ago, goes before this step.
-bool lte_sched_spec_first(const lte_sched_t *s, lte_sched_step_t step, uint32_t spec_age_ms);
+// The next thing to do, spec_age_ms after the last spectrum report: nothing is started that would hold
+// the next one back. Every step other than IDLE is reported back with lte_sched_done().
+lte_sched_step_t lte_sched_next(lte_sched_t *s, uint32_t now_ms, uint32_t spec_age_ms);
+// The sweep from an empty list is running: no SCAN frames until it is complete.
+bool lte_sched_first_sweep(const lte_sched_t *s);
 // Every cell a scan found, before its step is done. True: send it as a CELL frame.
 bool lte_sched_cell(lte_sched_t *s, int32_t khz, int pci, int32_t cfo_hz);
-// ncells: what the scan found. After a PASS_END, the number of CELL frames for the SCAN frame.
-uint32_t lte_sched_done(lte_sched_t *s, lte_sched_step_t step, uint32_t dur_ms, int ncells,
+// ncells: what the scan found. After a PASS_END, the number of CELL frames for the SCAN frame, or -1
+// for no SCAN frame. Always -1 after other steps.
+int32_t lte_sched_done(lte_sched_t *s, lte_sched_step_t step, uint32_t dur_ms, int ncells,
                         uint32_t now_ms);
-// True: write *out to flash now.
+// Whether this pass measures the crystal, and that it did.
+bool lte_sched_xtal_due(const lte_sched_t *s, uint32_t now_ms);
+void lte_sched_xtal_done(lte_sched_t *s, uint32_t now_ms);
+// True: write *out to flash now. Never while nothing is heard: carriers dropping out then would leave
+// next to nothing for the next boot.
 bool lte_sched_save(lte_sched_t *s, uint32_t now_ms, lte_sched_list_t *out);

@@ -973,7 +973,7 @@ static void test_copy_of_home_tower(void)
         lte_init(&s);
         lte_begin_safe(&s, 0, SAFE_MS);
         int k = 0;
-        for (; k < 15; k++) scan_place(&s, k, 1, 10, 100);
+        for (; k < 20; k++) scan_place(&s, k, 1, 10, 100);
         sentinel_cell_t copy = mk_cell(3, 100, -300);
         copy.pci = 450;
         copy.mhz_x10 = 18100;
@@ -989,7 +989,7 @@ static void test_copy_of_home_tower(void)
 
         lte_init(&s);
         lte_begin_safe(&s, 0, SAFE_MS);
-        for (k = 0; k < 15; k++) scan_place(&s, k, 1, 10, 100);
+        for (k = 0; k < 20; k++) scan_place(&s, k, 1, 10, 100);
         copy.sig_db_x10 = blind.sig_db_x10 = -560;
         bool following = false;
         for (int place = 1; place <= 5; place++) {
@@ -1224,6 +1224,30 @@ static void test_held_flag_ends_with_tower(void)
     }
 }
 
+// A tower first heard on a frequency nobody used here is a first look, not a new tower, until the
+// 20th scan since boot or a move. Within 300 kHz of a used frequency it is one at once.
+static void test_first_look(void)
+{
+    static const struct { int scans; uint16_t mhz; bool flagged; } k[] = {
+        { 18, 18100, false }, { 19, 18100, true }, { 10, 18405, true }, { 10, 18406, false },
+    };
+    for (int i = 0; i < 4; i++) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        int n = 0;
+        for (; n < k[i].scans; n++) scan_place(&s, n, 1, 6, 100);
+        sentinel_cell_t c = mk_cell(50, 999, -300);
+        c.mhz_x10 = k[i].mhz;
+        uint8_t got = 0;
+        for (int j = 0; j < 4; j++, n++) {
+            lte_ingest_cell(&s, &c, scan_t(n));
+            got |= scan_place(&s, n, 1, 6, 100);
+        }
+        assert(got == (k[i].flagged ? (LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH) : 0));
+    }
+}
+
 // A baseline saved without its frequency matches on band and PCI, then takes the frequency seen.
 static void test_import_without_frequency(void)
 {
@@ -1380,6 +1404,7 @@ int main(void)
     test_flag_expires_without_scans();
     test_tower_changes_frequency();
     test_held_flag_ends_with_tower();
+    test_first_look();
     sim_fake_misses_scans(95);
     sim_fake_misses_scans(80);
     sim_fake_misses_scans(60);

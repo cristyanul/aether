@@ -55,6 +55,7 @@ run pcaprng test/pcap_ring_test.c    main/pcap_ring.c
 run sdrtx   test/sdr_tx_core_test.c  main/sdr_tx_core.c main/cfo_core.c
 run owndec  test/own_decoys_test.c   main/own_decoys.c
 run ltesch  test/lte_sched_test.c    sentinel_s3/main/lte_sched.c
+run ltescg  -O2 test/lte_scan_guard_test.c sentinel_s3/main/lte_sched.c main/lte_guard.c main/sentinel_proto.c   # weeks of simulated scans
 
 echo
 if [ "$fail" -ne 0 ]; then

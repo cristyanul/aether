@@ -54,7 +54,7 @@ flowchart LR
 - **Evil-Twin AP detection** (open spoof matching a known encrypted SSID).
 - **802.15.4 PAN discovery** via promiscuous RX ring buffer with 180 s aging.
 - **Follower & Jam detection** with forensic event timeline, CSV export, and optional webhook / UART relay alerts.
-- **Receive-only LTE / Stingray Guard** (`$CELL` and `$SCAN` telemetry): judges whole scans, so a change of the strongest tower is not movement. Flags strong new cells, TAC mismatches, and cells that survive two moves (four where few towers are heard), plus a zero-GPS macro-move hint when the towers usually heard here fall silent or others replace them. The S3 re-checks the carriers it knows every 3 minutes and sweeps the rest of the bands in short pieces in between, so it keeps measuring the 2.4 GHz air.
+- **Receive-only LTE / Stingray Guard** (`$CELL` and `$SCAN` telemetry): judges whole scans, so a change of the strongest tower is not movement. Flags strong new cells, TAC mismatches, and cells that survive two moves (four where few towers are heard), plus a zero-GPS macro-move hint when the towers usually heard here fall silent or others replace them. The S3 re-checks the carriers it knows every 3 minutes and sweeps the rest of the bands in short pieces in between, so it keeps measuring the 2.4 GHz air. While it knows none (first boot, another region or country) the first scan result takes one full sweep, about 12 minutes by an estimate not measured on hardware.
 
 ### Operating Postures
 - **Silent Sensor** (default) — 0 decoy TX; full passive sensing across all radios + S3 SDR.

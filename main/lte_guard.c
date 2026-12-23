@@ -3,6 +3,7 @@
 #include "lte_guard.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 _Static_assert(sizeof(lte_baseline_rec_t) == 20, "stored in NVS: older blobs have this stride");
@@ -21,6 +22,10 @@ _Static_assert(sizeof(lte_baseline_rec_t) == 20, "stored in NVS: older blobs hav
 #define LTE_QUIET_SCANS         5        // after a move, before a cell can be called strange again
 #define LTE_RECENT_SCANS        20       // towers gone longer than this no longer say we are moving
 #define LTE_SHORT_SCANS         3        // incomplete in a row: a report that just never arrives
+// A first cell on a frequency where none was heard here is a first look at a carrier, not a new
+// tower, until this many scans since the reference was started over.
+#define LTE_FIRST_LOOK_SCANS    20
+#define LTE_SAME_CARRIER_X10    3        // 300 kHz: as far apart as the S3 takes two points for one
 #define LTE_CELL_STALE_MS       (10u * 60u * 1000u)
 #define LTE_FLAG_TTL_MS         (60u * 60u * 1000u)
 #define LTE_P_START             32768u   // detection rate of a new reference cell: 0.5
@@ -271,6 +276,17 @@ static bool known_here(const lte_state_t *s, const lte_cell_rec_t *but, uint32_t
     return false;
 }
 
+// Whether another cell of this place, gone ones included, was heard on this frequency.
+static bool carrier_heard(const lte_state_t *s, const lte_cell_rec_t *but)
+{
+    for (int i = 0; i < s->ncells; i++) {
+        const lte_cell_rec_t *r = &s->cells[i];
+        if (r == but || !(r->in_ref || r->sighted) || !r->mhz_x10) continue;
+        if (abs(r->mhz_x10 - but->mhz_x10) <= LTE_SAME_CARRIER_X10) return true;
+    }
+    return false;
+}
+
 static void expire_flags(lte_state_t *s, uint32_t now_ms)
 {
     for (int i = 0; i < s->ncells; i++) {
@@ -411,7 +427,9 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
                 else         r->owed = true;
             }
         } else if (newcomers) {
-            if (r->is_new && !r->baseline) {
+            // A returning cell was heard here on its own frequency.
+            if (r->is_new && !r->baseline &&
+                (r->returned || s->since_move >= LTE_FIRST_LOOK_SCANS || carrier_heard(s, r))) {
                 if (r->sig_x10 >= ref_sig + LTE_STRONG_MARGIN_X10) r->held |= LTE_ANOM_STRONG_UNKNOWN;
                 if (!r->returned && s->tac_evidence >= LTE_TAC_EVIDENCE && r->sig_x10 > ref_sig) {
                     r->tac_pending = true;

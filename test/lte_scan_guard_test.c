@@ -1,0 +1,307 @@
+// The S3's schedule (lte_sim.h) feeding the C6's tower guard through the wire format. 200 runs each,
+// fixed seeds. The radio is a model, not a measurement: each tower is heard at its own rate per visit,
+// +/-2 dB around its own signal.
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "lte_guard.h"
+#include "lte_sim.h"
+
+#define RUNS    200
+#define PLMN    22601u
+#define ALARMS  (LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH | LTE_ANOM_FOLLOWING_CELL)
+#define FAKE    450
+
+static uint32_t s_rng;
+static uint32_t rnd(void) { s_rng ^= s_rng << 13; s_rng ^= s_rng >> 17; s_rng ^= s_rng << 5; return s_rng; }
+static double unit(void) { return rnd() / 4294967296.0; }
+static double gauss(void) { double v = -6; for (int i = 0; i < 12; i++) v += unit(); return v; }
+static int noise_x10(void) { return (int)(rnd() % 41u) - 20; }
+static void seed(int scenario, int run)
+{
+    s_rng = 0x9E3779B9u * (uint32_t)(scenario * 1000 + run + 1);
+    for (int i = 0; i < 8; i++) rnd();
+}
+
+static lte_state_t C;                       // the C6
+static int      s_sig[MAX_CELLS];
+static uint16_t s_tac[MAX_CELLS];
+static uint8_t  s_alarms;                   // every flag raised since the last reset
+static int      s_moves;
+static uint64_t s_fake_first;               // SCAN frame that carried the fake first, counted from 1
+static uint64_t s_fake_flagged;             // SCAN frame that raised its alarm
+static uint64_t s_flag_el;                  // and when
+
+static void wire(const char *payload, sentinel_msg_t *m)
+{
+    char line[192];
+    snprintf(line, sizeof(line), "$%s*%04X", payload,
+             (unsigned)sentinel_crc16((const uint8_t *)payload, strlen(payload)));
+    bool ok = sentinel_parse_line(line, m);
+    assert(ok);
+}
+
+// As emit_cell in sentinel_s3/main/main.c.
+static void send_cell(int32_t khz, int pci, uint16_t tac, uint32_t cell_id, int sig_x10)
+{
+    int mhz = khz / 1000;
+    int band = mhz < 1900 ? 3 : mhz < 2000 ? 2 : mhz < 2400 ? 1 : 7;
+    char payload[160];
+    snprintf(payload, sizeof(payload), "CELL,%u,%d,%d,%u,%u,%u,%d,%d,%u", (unsigned)(khz / 100), band, pci,
+             cell_id ? PLMN : 0u, (unsigned)(cell_id ? tac : 0), (unsigned)cell_id, sig_x10, 100, 10u);
+    sentinel_msg_t m;
+    wire(payload, &m);
+    lte_ingest_cell(&C, &m.d.cell, (uint32_t)W.el);
+}
+
+static void on_cell(int i)
+{
+    send_cell(W.air[i].khz, W.air[i].pci, s_tac[i], 1000u + (uint32_t)W.air[i].pci, s_sig[i] + noise_x10());
+}
+
+static void on_scan(uint32_t n)
+{
+    char payload[24];
+    snprintf(payload, sizeof(payload), "SCAN,%u", (unsigned)n);
+    sentinel_msg_t m;
+    wire(payload, &m);
+    s_alarms |= lte_on_scan_end(&C, m.d.scan_end.ncells, (uint32_t)W.el) & ALARMS;
+    s_moves += lte_take_macro_move(&C);
+    for (int i = 0; i < W.nair; i++) {
+        if (W.air[i].pci == FAKE && W.in_scan[i] && !s_fake_first) s_fake_first = (uint64_t)W.scans;
+    }
+    for (int i = 0; i < C.ncells && !s_fake_flagged; i++) {
+        if (C.cells[i].pci == FAKE && (C.cells[i].anom_flags & (LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH))) {
+            s_fake_flagged = (uint64_t)W.scans;
+            s_flag_el = W.el;
+        }
+    }
+}
+
+static bool hears(const air_t *a) { return (int)(rnd() % 100u) < a->pct; }
+
+static int add_tower(int32_t khz, int pci)
+{
+    int i = sim_add(khz, pci, 0);
+    W.air[i].pct = 60 + (int)(rnd() % 36u);
+    s_sig[i] = -550 - (int)(rnd() % 300u);
+    s_tac[i] = (uint16_t)(100 + pci / 40);
+    return i;
+}
+
+// Eight carriers with 1 to 4 towers.
+static void add_towers(const int32_t khz[8], int pci)
+{
+    for (int c = 0; c < 8; c++) {
+        for (int i = 0; i <= c % 4; i++) add_tower(khz[c], pci + 10 * c + i);
+    }
+}
+
+static const int32_t NA_HOME[8] = { 1935000, 1955000, 1975000, 2112000, 2140000, 2625000, 2650000, 2680000 };
+
+static void world(void)
+{
+    memset(&W, 0, sizeof(W));
+    W.hears = hears;
+    W.on_cell = on_cell;
+    W.on_scan = on_scan;
+    s_alarms = 0;
+    s_moves = 0;
+    s_fake_first = s_fake_flagged = s_flag_el = 0;
+}
+
+// The C6 as after a reboot at home, with the towers it learned there once.
+static void boot_c6_at_home(void)
+{
+    lte_init(&C);
+    lte_begin_safe(&C, 0, 180000u);
+    for (int i = 0; i < W.nair; i++) on_cell(i);
+    lte_on_scan_end(&C, 0, 1000u);
+    lte_baseline_rec_t saved[LTE_MAX_BASELINE];
+    int n = lte_export_baseline(&C, saved, LTE_MAX_BASELINE);
+    assert(n > 0);
+    lte_init(&C);
+    lte_import_baseline(&C, saved, n, 0);
+}
+
+static lte_sched_list_t home_list(void)
+{
+    lte_sched_list_t l = { .region = 0, .n = 8 };
+    memcpy(l.khz, HOME, sizeof(HOME));
+    return l;
+}
+
+// The S3 has no list yet, after an update, and the C6 knows the place.
+static void sim_after_update(void)
+{
+    int alarmed = 0, moved = 0;
+    for (int run = 0; run < RUNS; run++) {
+        seed(1, run);
+        world();
+        add_towers(HOME, 100);
+        boot_c6_at_home();
+        sim_boot(NULL, 1000);
+        sim_run(6 * HOUR);
+        alarmed += s_alarms != 0;
+        moved += s_moves != 0;
+    }
+    printf("empty list at home, 6 h:            alarms in %d/200 runs, a move in %d/200\n", alarmed, moved);
+    assert(alarmed <= 2);
+    assert(moved <= 10);
+}
+
+static void sim_elsewhere(bool region)
+{
+    int alarmed = 0, moved = 0;
+    for (int run = 0; run < RUNS; run++) {
+        seed(region ? 2 : 3, run);
+        world();
+        add_towers(HOME, 100);
+        boot_c6_at_home();
+        lte_sched_list_t l = home_list();
+        sim_boot(&l, 1000);
+        sim_run(1 * HOUR);
+        assert(!s_alarms);
+        for (int i = 0; i < W.nair; i++) W.air[i].on = false;
+        if (region) {
+            add_towers(NA_HOME, 200);
+            W.region = 1;
+            lte_sched_region(&W.s, 1, NA, 3, W.t);
+            lte_new_region(&C);
+            W.frames = 0;
+            memset(W.sent, 0, sizeof(W.sent));
+        } else {
+            add_towers(AWAY, 200);
+        }
+        s_moves = 0;
+        sim_run(6 * HOUR);
+        alarmed += s_alarms != 0;
+        moved += s_moves != 0;
+    }
+    printf("%-35s alarms in %d/200 runs, a move in %d/200\n",
+           region ? "region change, 6 h:" : "another country, 6 h:", alarmed, moved);
+    assert(alarmed <= 5);
+}
+
+static void sim_fake(int32_t khz)
+{
+    bool known = khz == HOME[3];
+    int flagged = 0;
+    for (int run = 0; run < RUNS; run++) {
+        seed(known ? 4 : 5, run);
+        world();
+        add_towers(HOME, 100);
+        boot_c6_at_home();
+        lte_sched_list_t l = home_list();
+        sim_boot(&l, 1000);
+        sim_run(3 * HOUR);
+        int i = add_tower(khz, FAKE);
+        W.air[i].pct = 95;                 // that strong, it is heard about every time
+        s_sig[i] = -300;                   // 25 dB over the strongest a tower here can be
+        s_tac[i] = 999;
+        uint64_t t0 = W.el;
+        sim_run(known ? HOUR : 70 * MIN);
+        flagged += s_fake_flagged && (known ? s_fake_flagged - s_fake_first <= 2 : s_flag_el - t0 <= 70 * MIN);
+    }
+    printf("fake on %-27s flagged in %d/200 runs\n", known ? "a known carrier, within 2:" : "an unused one, in 70 min:", flagged);
+    assert(flagged >= (known ? 195 : 190));
+}
+
+// lte_guard_test.c's town: towers on a jittered grid on three carriers, path loss with exponent 3.5,
+// shadowing that changes every 500 m. A scan_run point holds 6 cells.
+#define SPACING_KM 2.5
+#define TX_DB      (-60)
+#define REACH      6
+#define FOLLOWER   503
+
+static uint32_t mix(uint32_t a) { a ^= a >> 16; a *= 0x45d9f3bu; a ^= a >> 16; a *= 0x45d9f3bu; return a ^ (a >> 16); }
+
+static uint32_t s_town_seed;
+static double   s_x, s_y, s_heading;
+static int      s_leg;                      // 3 minute legs walked
+
+static int heard_cell(int32_t khz, int pci, uint16_t tac, uint32_t cell_id, int sig_x10)
+{
+    if (!lte_sched_cell(&W.s, khz, pci, 0)) return 1;
+    W.frames++;
+    bool decoded = rnd() % 2u;
+    send_cell(khz, pci, tac, decoded ? cell_id : 0, sig_x10);
+    return 1;
+}
+
+static int town(int32_t khz)
+{
+    if (khz != 1840000 && khz != 1850000 && khz != 1860000) return 0;
+    // 20 scans parked, then 30 km/h with a wandering heading.
+    for (int leg = (int)(W.el / 180000u) - 19; s_leg < leg; s_leg++) {
+        s_heading += gauss() * 0.3;
+        s_x += cos(s_heading) * 1.5;
+        s_y += sin(s_heading) * 1.5;
+    }
+    int n = 0;
+    if (khz == 1840000 && W.el >= 5 * 180000u) n += heard_cell(khz, FOLLOWER, 100, 1503, -600 + noise_x10());
+    int gx = (int)floor(s_x / SPACING_KM), gy = (int)floor(s_y / SPACING_KM);
+    for (int i = -REACH; i <= REACH; i++) {
+        for (int j = -REACH; j <= REACH; j++) {
+            int a = gx + i, b = gy + j;
+            uint32_t h = mix((uint32_t)a * 73856093u ^ (uint32_t)b * 19349663u ^ s_town_seed);
+            if (khz != 1840000 + 10000 * (int32_t)((h >> 8) % 3)) continue;
+            double tx = (a + (h % 1000) / 1000.0) * SPACING_KM;
+            double ty = (b + (h / 1000 % 1000) / 1000.0) * SPACING_KM;
+            double dist = hypot(tx - s_x, ty - s_y);
+            if (dist < 0.05) dist = 0.05;
+            uint32_t cx = (uint32_t)(int)floor(s_x / 0.5), cy = (uint32_t)(int)floor(s_y / 0.5);
+            double shadow = 0;
+            for (uint32_t k = 0; k < 6; k++) {
+                shadow += mix(h * 7919u + cx * 104729u + cy * 1299709u + s_town_seed + k * 31u) / 4294967296.0;
+            }
+            double db = TX_DB - 35 * log10(dist) + (shadow - 3) / 0.707 * 7 + gauss();
+            if (unit() >= 1 / (1 + exp(-(db + 80) / 2)) || n == LTE_SCHED_PCIS) continue;
+            n += heard_cell(khz, ((a + 2200) % 22) * 22 + (b + 2200) % 22,
+                            (uint16_t)(100 + ((int)floor(tx / 6) & 15) * 16 + ((int)floor(ty / 6) & 15)),
+                            1 + (h & 0xffffff), (int)(db * 10));
+        }
+    }
+    return n;
+}
+
+static void sim_town_follower(void)
+{
+    int flagged = 0;
+    for (int run = 0; run < RUNS; run++) {
+        seed(6, run);
+        world();
+        W.more = town;
+        s_town_seed = rnd();
+        s_x = s_y = 0;
+        s_heading = unit() * 6.283;
+        s_leg = 0;
+        lte_init(&C);
+        lte_begin_safe(&C, 0, 180000u);
+        lte_sched_list_t l = { .region = 0, .n = 3, .khz = { 1840000, 1850000, 1860000 } };
+        sim_boot(&l, 1000);
+        bool got = false;
+        while (W.el < 3 * HOUR) {
+            sim_next_scan();
+            for (int i = 0; i < C.ncells; i++) {
+                got = got || (C.cells[i].pci == FOLLOWER && (C.cells[i].anom_flags & LTE_ANOM_FOLLOWING_CELL));
+            }
+        }
+        flagged += got;
+    }
+    printf("town drive, follower:               flagged in %d/200 trips\n", flagged);
+    assert(flagged >= 190);
+}
+
+int main(void)
+{
+    sim_after_update();
+    sim_elsewhere(true);
+    sim_elsewhere(false);
+    sim_fake(HOME[3]);
+    sim_fake(1870000);
+    sim_town_follower();
+    printf("OK\n");
+    return 0;
+}

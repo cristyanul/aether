@@ -7,11 +7,11 @@
 
 // Operators use the same few carriers in a whole country, so a scan of those is short and what is
 // left of the time goes to the rest of the raster.
-#define FAST_PCT        50u         // LTE's share while there is nothing to go by
+#define FIRST_PCT       50u         // LTE's share during the sweep from an empty list
 #define SWEEP_PCT       15u         // the background sweep's share after that
-#define CATCHUP_MS      500u        // lateness of the caller's loop that a later piece makes up
+#define CATCHUP_MS      3000u       // one spectrum period: the wait for a report is made up after it
 #define POINT_MS_START  150u        // vendor figure, replaced by the measured time
-#define SPEC_EARLY_MS   1000u
+#define SPEC_FRESH_MS   500u        // this soon after a report even a step longer than the window starts
 #define SAME_CELL_KHZ   300         // as scan_run within one call
 
 static bool due(uint32_t now_ms, uint32_t at_ms)
@@ -67,6 +67,7 @@ static void advance(lte_sched_t *s)
         if (s->cursor > s->ranges[s->range][1]) {
             if (++s->range == s->nranges) {
                 s->range = 0;
+                if (lte_sched_first_sweep(s)) s->scan_asked = true;   // its SCAN frame now
                 s->swept = true;
             }
             s->cursor = s->ranges[s->range][0];
@@ -78,16 +79,27 @@ static void advance(lte_sched_t *s)
     }
 }
 
-static bool fast(const lte_sched_t *s)
+bool lte_sched_first_sweep(const lte_sched_t *s)
 {
-    return s->n == 0 || (!s->swept && s->began_empty);
+    return !s->swept && s->began_empty;
+}
+
+// From the first point again, as after a boot with an empty list.
+static void start_sweep(lte_sched_t *s, uint32_t now_ms)
+{
+    s->swept = false;
+    s->began_empty = true;
+    s->sweep_ms = now_ms;
+    s->empty_passes = 0;
+    s->range = 0;
+    s->cursor = s->ranges[0][0];
 }
 
 static void charge(lte_sched_t *s, uint32_t dur_ms, uint32_t now_ms)
 {
     uint32_t earliest = now_ms - dur_ms - CATCHUP_MS;
     if (due(earliest, s->piece_due_ms)) s->piece_due_ms = earliest;
-    s->piece_due_ms += dur_ms * 100u / (fast(s) ? FAST_PCT : SWEEP_PCT);
+    s->piece_due_ms += dur_ms * 100u / (lte_sched_first_sweep(s) ? FIRST_PCT : SWEEP_PCT);
 }
 
 static bool on_raster(const lte_sched_t *s, int32_t khz)
@@ -119,6 +131,7 @@ void lte_sched_boot(lte_sched_t *s, uint32_t region, const int32_t (*ranges)[2],
         }
     }
     s->began_empty = s->n == 0;
+    s->sweep_ms = s->began_empty ? now_ms : now_ms - LTE_SCHED_RESWEEP_MS;
     s->pass_due_ms = s->n ? now_ms : now_ms + LTE_SCHED_PASS_MS;
 }
 
@@ -127,11 +140,14 @@ void lte_sched_region(lte_sched_t *s, uint32_t region, const int32_t (*ranges)[2
 {
     lte_sched_list_t saved = s->saved;
     uint32_t saved_ms = s->saved_ms;
-    bool wrote = s->wrote;
+    bool wrote = s->wrote, xtal_ok = s->xtal_ok;
+    uint32_t xtal_ms = s->xtal_ms;
     lte_sched_boot(s, region, ranges, nranges, NULL, now_ms);
     s->saved = saved;
     s->saved_ms = saved_ms;
     s->wrote = wrote;
+    s->xtal_ok = xtal_ok;
+    s->xtal_ms = xtal_ms;
 }
 
 void lte_sched_scan_now(lte_sched_t *s)
@@ -139,15 +155,23 @@ void lte_sched_scan_now(lte_sched_t *s)
     s->scan_asked = true;
 }
 
-lte_sched_step_t lte_sched_next(lte_sched_t *s, uint32_t now_ms)
+lte_sched_step_t lte_sched_next(lte_sched_t *s, uint32_t now_ms, uint32_t spec_age_ms)
 {
     lte_sched_step_t step = { LTE_SCHED_IDLE, 0, 0 };
     if (!s->in_pass && (s->scan_asked || due(now_ms, s->pass_due_ms))) {
         s->in_pass = true;
         s->pass_due_ms = now_ms + LTE_SCHED_PASS_MS;
+        s->pass_heard = false;
         for (int i = 0; i < s->n; i++) s->carrier[i].visit = true;
     }
     s->scan_asked = false;
+
+    // How many points end within the window. A carrier or the end of a pass counts as one.
+    uint32_t fit = spec_age_ms < LTE_SCHED_WINDOW_MS ? (LTE_SCHED_WINDOW_MS - spec_age_ms) / s->point_ms : 0;
+    if (fit == 0) {
+        if (spec_age_ms >= SPEC_FRESH_MS) return step;
+        fit = 1;
+    }
 
     if (s->in_pass) {
         step.kind = LTE_SCHED_PASS_END;
@@ -164,6 +188,7 @@ lte_sched_step_t lte_sched_next(lte_sched_t *s, uint32_t now_ms)
         advance(s);
         uint32_t points = LTE_SCHED_PIECE_MS / s->point_ms;
         if (points > LTE_SCHED_PIECE_POINTS) points = LTE_SCHED_PIECE_POINTS;
+        if (points > fit) points = fit;
         step.kind = LTE_SCHED_RANGE;
         step.lo = step.hi = s->cursor;
         while (points-- > 1 && step.hi + 100 <= s->ranges[s->range][1] && find_carrier(s, step.hi + 100) < 0) {
@@ -171,13 +196,6 @@ lte_sched_step_t lte_sched_next(lte_sched_t *s, uint32_t now_ms)
         }
     }
     return step;
-}
-
-bool lte_sched_spec_first(const lte_sched_t *s, lte_sched_step_t step, uint32_t spec_age_ms)
-{
-    // A carrier, the crystal or a first cell can take seconds: the report then goes out early rather
-    // than late. A piece of a settled sweep is short.
-    return (step.kind != LTE_SCHED_RANGE || fast(s)) && spec_age_ms >= SPEC_EARLY_MS;
 }
 
 bool lte_sched_cell(lte_sched_t *s, int32_t khz, int pci, int32_t cfo_hz)
@@ -202,8 +220,12 @@ bool lte_sched_cell(lte_sched_t *s, int32_t khz, int pci, int32_t cfo_hz)
     }
 
     int i = find_carrier(s, khz);
-    if (i < 0) i = insert_carrier(s, khz);
+    bool added = i < 0;
+    if (added) i = insert_carrier(s, khz);
     lte_sched_carrier_t *c = &s->carrier[i];
+    // Elsewhere the sweep soon finds a carrier of that place: that must not hide that all of the
+    // known ones went silent.
+    if (added && !s->in_pass) c->young = LTE_SCHED_EMPTY_PASSES;
     int j = find_pci(c, pci);
     if (j < 0) {
         if (c->ncells == LTE_SCHED_PCIS) {   // the first one found makes room
@@ -217,6 +239,8 @@ bool lte_sched_cell(lte_sched_t *s, int32_t khz, int pci, int32_t cfo_hz)
     c->cell[j].cfo_hz = (uint16_t)off;
     c->missed = 0;
     c->heard = true;
+    if (!c->young) s->pass_heard = true;
+    s->on_air = true;
     if (told) {                              // already sent from the other point
         c->cell[j].sent = true;
         return false;
@@ -226,10 +250,10 @@ bool lte_sched_cell(lte_sched_t *s, int32_t khz, int pci, int32_t cfo_hz)
     return true;
 }
 
-uint32_t lte_sched_done(lte_sched_t *s, lte_sched_step_t step, uint32_t dur_ms, int ncells,
-                        uint32_t now_ms)
+int32_t lte_sched_done(lte_sched_t *s, lte_sched_step_t step, uint32_t dur_ms, int ncells,
+                       uint32_t now_ms)
 {
-    uint32_t sent = 0;
+    int32_t scan = -1;
     if (step.kind == LTE_SCHED_RANGE) {
         if (ncells == 0) {   // a cell's details take far longer than the point itself
             uint32_t per = dur_ms / (uint32_t)((step.hi - step.lo) / 100 + 1);
@@ -245,19 +269,45 @@ uint32_t lte_sched_done(lte_sched_t *s, lte_sched_step_t step, uint32_t dur_ms, 
             remove_carrier(s, i);
         }
     } else if (step.kind == LTE_SCHED_PASS_END) {
-        sent = s->sent;
-        s->sent = 0;
-        for (int i = 0; i < s->n; i++) {
-            for (int j = 0; j < s->carrier[i].ncells; j++) s->carrier[i].cell[j].sent = false;
-        }
         s->in_pass = false;
+        if (!s->pass_heard) s->on_air = false;
+        for (int i = 0; i < s->n; i++) {
+            if (s->carrier[i].young) s->carrier[i].young--;
+        }
+        if (!lte_sched_first_sweep(s)) {
+            scan = (int32_t)s->sent;
+            s->sent = 0;
+            for (int i = 0; i < s->n; i++) {
+                for (int j = 0; j < s->carrier[i].ncells; j++) s->carrier[i].cell[j].sent = false;
+            }
+            // Not one of the known carriers: we are somewhere else. Gone towers are not judged by a
+            // list that is partly filled, so this is a first sweep again.
+            if (s->pass_heard) s->empty_passes = 0;
+            else if (s->empty_passes < LTE_SCHED_EMPTY_PASSES) s->empty_passes++;
+            if (s->empty_passes >= LTE_SCHED_EMPTY_PASSES &&
+                (uint32_t)(now_ms - s->sweep_ms) >= LTE_SCHED_RESWEEP_MS) {
+                start_sweep(s, now_ms);
+            }
+        }
     }
-    if (step.kind == LTE_SCHED_RANGE || fast(s)) charge(s, dur_ms, now_ms);
-    return sent;
+    if (step.kind == LTE_SCHED_RANGE || lte_sched_first_sweep(s)) charge(s, dur_ms, now_ms);
+    return scan;
+}
+
+bool lte_sched_xtal_due(const lte_sched_t *s, uint32_t now_ms)
+{
+    return !s->xtal_ok || (uint32_t)(now_ms - s->xtal_ms) >= LTE_SCHED_XTAL_MS;
+}
+
+void lte_sched_xtal_done(lte_sched_t *s, uint32_t now_ms)
+{
+    s->xtal_ok = true;
+    s->xtal_ms = now_ms;
 }
 
 bool lte_sched_save(lte_sched_t *s, uint32_t now_ms, lte_sched_list_t *out)
 {
+    if (!s->on_air) return false;
     lte_sched_list_t list = { .region = s->region, .n = (uint32_t)s->n };
     for (int i = 0; i < s->n; i++) list.khz[i] = s->carrier[i].khz;
     if (memcmp(&list, &s->saved, sizeof(list)) == 0) return false;

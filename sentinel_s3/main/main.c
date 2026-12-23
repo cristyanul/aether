@@ -374,17 +374,15 @@ int lte_scan_printf(const char *fmt, ...)
     return n;
 }
 
-// The crystal, from the pass's strongest cell.
-static void measure_crystal(void)
+// The crystal, from the pass's strongest cell. True if it was measured.
+static bool measure_crystal(void)
 {
-    if (!s_have_best) return;
-    s_have_best = false;
     // The measurement searches +-15 kHz only: an unknown crystal starts from the cell's own value.
     if (!s_xtal_stored && labs(s_best.ppb) <= SCAN_XTAL_MAX_PPB) (void)esp_sdr_set_freq_corr_ppb(s_best.ppb);
 
     int32_t ppb = 0;
     int which = -1;
-    if (scan_xtal_measure(&s_best, 1, &ppb, &which) != 0 || labs(ppb) > SCAN_XTAL_MAX_PPB) return;
+    if (scan_xtal_measure(&s_best, 1, &ppb, &which) != 0 || labs(ppb) > SCAN_XTAL_MAX_PPB) return false;
     int32_t stored = 0;
     bool have = (board_xtal_load(&stored) == 0);
     if (!have || labs(stored - ppb) > 1000) {
@@ -398,10 +396,12 @@ static void measure_crystal(void)
     // Before any CFO measured with it: the C6 would shift such a value a second time.
     send_hb();
     ESP_LOGI(TAG, "Crystal calibrated: %ld ppb", (long)ppb);
+    return true;
 }
 
 // One piece of LTE work, if any is due: a known carrier, some points of the sweep or the end of a pass.
-static void lte_step(int64_t *last_spec)
+// True while the first sweep runs, which leaves listening to the waits for the spectrum.
+static bool lte_step(int64_t last_spec)
 {
     uint8_t reg = s_lte_region;
     int64_t now = esp_timer_get_time() / 1000LL;
@@ -413,12 +413,8 @@ static void lte_step(int64_t *last_spec)
         s_lte_now = false;
         lte_sched_scan_now(&s_sched);
     }
-    lte_sched_step_t step = lte_sched_next(&s_sched, (uint32_t)now);
-    if (step.kind == LTE_SCHED_IDLE) return;
-    if (lte_sched_spec_first(&s_sched, step, (uint32_t)(now - *last_spec))) {
-        run_spec_once();
-        *last_spec = esp_timer_get_time() / 1000LL;
-    }
+    lte_sched_step_t step = lte_sched_next(&s_sched, (uint32_t)now, (uint32_t)(now - last_spec));
+    if (step.kind == LTE_SCHED_IDLE) return false;
 
     int64_t start = esp_timer_get_time() / 1000LL;
     // Restore fixed LPF/gain expected by NoModem's scan_run() after sdr_spec_sweep().
@@ -426,7 +422,10 @@ static void lte_step(int64_t *last_spec)
     (void)esp_sdr_rx_set_gain(40);
     int n = 0;
     if (step.kind == LTE_SCHED_PASS_END) {
-        measure_crystal();
+        if (s_have_best && lte_sched_xtal_due(&s_sched, (uint32_t)start) && measure_crystal()) {
+            lte_sched_xtal_done(&s_sched, (uint32_t)start);
+        }
+        s_have_best = false;
     } else {
         const int32_t range[1][2] = { { step.lo, step.hi } };
         n = scan_run(range, 1, s_xtal_stored ? 3 : CS_SHIFTS_WIDE, s_cells, SCAN_CELLS_MAX);
@@ -447,17 +446,17 @@ static void lte_step(int64_t *last_spec)
     (void)esp_sdr_rx_set_gain(ESP_SDR_RX_GAIN_AUTO);
 
     int64_t end = esp_timer_get_time() / 1000LL;
-    uint32_t sent = lte_sched_done(&s_sched, step, (uint32_t)(end - start), n, (uint32_t)end);
-    if (step.kind == LTE_SCHED_PASS_END) {
+    int32_t sent = lte_sched_done(&s_sched, step, (uint32_t)(end - start), n, (uint32_t)end);
+    if (sent >= 0) {
         // The C6 judges the scan as a whole, so it is told where the scan ends, found or not.
-        char done[16];
-        snprintf(done, sizeof(done), "SCAN,%lu", (unsigned long)sent);
+        char done[20];
+        snprintf(done, sizeof(done), "SCAN,%ld", (long)sent);
         emit_frame(done);
-        ESP_LOGI(TAG, "LTE pass (%s): %lu cell(s), %d carrier(s)", region_name(reg),
-                 (unsigned long)sent, s_sched.n);
+        ESP_LOGI(TAG, "LTE pass (%s): %ld cell(s), %d carrier(s)", region_name(reg), (long)sent, s_sched.n);
     }
     lte_sched_list_t list;
     if (lte_sched_save(&s_sched, (uint32_t)end, &list)) carriers_save(&list);
+    return lte_sched_first_sweep(&s_sched);
 }
 
 static void handle_cmd_line(const char *line)
@@ -603,11 +602,11 @@ static void sdr_task(void *arg)
         slots[i].company_id = k_decoy_cids[i];
     }
 
-    // Light up the spectrum bars immediately on boot (twice, 1.5 s apart)
+    // Light up the spectrum bars immediately on boot (twice, one period apart)
     // so the C6 catches $SPEC even when booting simultaneously with the S3.
     if (esp_sdr_ready) {
         run_spec_once();
-        vTaskDelay(pdMS_TO_TICKS(1500));
+        vTaskDelay(pdMS_TO_TICKS(SPEC_PERIOD_MS));
         run_spec_once();
         last_spec = esp_timer_get_time() / 1000LL;
     }
@@ -669,10 +668,12 @@ static void sdr_task(void *arg)
         }
 
         // One piece per turn, so that all of the above keeps its time.
-        if (s_lte_ready) lte_step(&last_spec);
+        bool hurry = s_lte_ready && lte_step(last_spec);
 
         // Listen whenever there is nothing else to do. The one tick lets core 1's idle task run.
-        if (cfo_ready) {
+        if (hurry) {
+            vTaskDelay(1);
+        } else if (cfo_ready) {
             sdr_cfo_dwell(CFO_DWELL_MS, on_cfo);
             vTaskDelay(1);
         } else {
