@@ -116,6 +116,12 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../webui/app.js'), 'utf8')
     await status({ learn_towers: 1, sentinel_connected: 0 });
     assert.strictEqual(note(), 'S3 not connected: "I\'m safe" learns no towers.');
 
+    for (const [connected, old_fw, hidden] of [[true, true, false], [true, false, true], [false, true, true]]) {
+        api['/api/sentinel'] = { connected, old_fw };
+        await page.fetchSentinel();
+        assert.strictEqual(els['sent-old-fw'].hidden, hidden);
+    }
+
     assert.strictEqual(page.jamBand(1), 'Wi-Fi flood or deauth');
     assert.strictEqual(page.jamBand(2), '802.15.4');
     assert.strictEqual(page.jamBand(4), 'SDR');

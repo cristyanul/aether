@@ -148,6 +148,7 @@ void sentinel_get_status(sentinel_status_t *out)
         out->tx_pkts     = s_hb.tx_pkts;
         out->cfo_window_ms = s_hb.cfo_window_ms;
         out->cfo_hits    = s_hb.cfo_hits;
+        out->old_fw      = s_hb.old_fw;
         out->tx_cfo_cnt  = s_tx_cfo_cnt;
         out->tx_bistatic_cnt = s_tx_bistatic_cnt;
         bistatic_get_snapshot(&s_bistatic, &out->bistatic);
@@ -343,7 +344,6 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
 {
     bool macro_move = false;
     bool save_base = false;
-    bool send_region = false;
     int32_t ppb_delta = 0;
     uint8_t new_anom = 0;
     lte_cell_rec_t top = {0};
@@ -387,10 +387,9 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
             case SENT_MSG_HB:
                 // The first HB has nothing to compare with: what we hold was measured under it.
                 if (s_region_synced) ppb_delta = m->d.hb.xtal_ppb - s_hb.xtal_ppb;
-                // Uptime going backwards means the S3 rebooted: send REGION again.
+                // Uptime going backwards means the S3 rebooted.
                 if (!s_region_synced || m->d.hb.uptime_s < s_hb.uptime_s) {
                     s_region_synced = true;
-                    send_region = true;
                     s_lte.has_progress = false;   // its count started over
                     walk_lte(WALK_LTE_REBOOT, t, 0);
                 }
@@ -443,11 +442,10 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
     }
 
     // Dispatch outside s_lock to avoid lock ordering issues.
-    if (send_region) {
-        aether_cfg_t cfg;
-        config_snapshot(&cfg);
+    if (m->kind == SENT_MSG_HB) {   // after every one, as a line can get lost: the S3 ignores the region it has
+        uint8_t region = config_get()->lte_region;
         char reg_arg[4];
-        snprintf(reg_arg, sizeof(reg_arg), "%u", (unsigned)(cfg.lte_region <= 2 ? cfg.lte_region : 0));
+        snprintf(reg_arg, sizeof(reg_arg), "%u", (unsigned)(region <= 2 ? region : 0));
         sentinel_send_cmd("REGION", reg_arg);
     }
     if (ppb_delta) detector_shift_cfo(ppb_delta);

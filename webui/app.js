@@ -277,7 +277,6 @@ document.addEventListener('DOMContentLoaded', () => {
             airtime_adaptive: document.getElementById('airtime_adaptive').checked,
             companion_ble_enabled: document.getElementById('companion_ble_enabled')?.checked || false,
             sentry_mode: document.getElementById('sentry_mode')?.checked || false,
-            ieee154_respond: document.getElementById('ieee154_respond').checked,
             ble_adv_ms: parseInt(document.getElementById('ble_adv_ms').value),
             ble_name_prob: parseInt(document.getElementById('ble_name_prob').value),
             ble_mfg_prob: parseInt(document.getElementById('ble_mfg_prob').value),
@@ -429,7 +428,6 @@ async function fetchConfig() {
         document.getElementById('swarm_enabled').checked = cfg.swarm_enabled;
         document.getElementById('thread_enabled').checked = cfg.thread_enabled;
         document.getElementById('awdl_enabled').checked = cfg.awdl_enabled;
-        document.getElementById('ieee154_respond').checked = cfg.ieee154_respond;
         document.getElementById('jam_detect_enabled').checked = cfg.jam_detect_enabled;
         document.getElementById('sentinel_enabled').checked = cfg.sentinel_enabled !== false;
         const s3tx = document.getElementById('s3_ism_tx_enabled');
@@ -468,7 +466,7 @@ async function fetchConfig() {
 function applyCaps(caps) {
     const chip = caps.chip || 'this chip';
     const gate154 = !!caps.ieee154;
-    ['ieee154_enabled', 'thread_enabled', 'ieee154_respond',
+    ['ieee154_enabled', 'thread_enabled',
      'ieee154_chan_mask', 'ieee154_beacon_ms'].forEach(function (id) {
         gateControl(id, gate154, chip);
     });
@@ -1022,6 +1020,7 @@ async function fetchSentinel() {
                 badge.className = 'badge-zero';
             }
         }
+        document.getElementById('sent-old-fw').hidden = !(d.connected && d.old_fw);
         const xtal = document.getElementById('sent-xtal');
         if (xtal) xtal.textContent = d.connected ? (d.xtal_ppb + ' ppb') : '—';
         const lte = document.getElementById('sent-lte');

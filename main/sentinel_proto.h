@@ -51,6 +51,7 @@ typedef struct {
     uint32_t tx_pkts;
     uint32_t cfo_window_ms;   // air time listened for CFO since the S3 booted, wrapping
     uint32_t cfo_hits;        // BLE packets measured in it, wrapping
+    bool     old_fw;          // sent without all the fields: an older S3 firmware
 } sentinel_hb_t;
 
 // CELL,<mhz_x10>,<band>,<pci>,<plmn>,<tac>,<cell_id>,<sig_x10>,<snr_x10>,<width>

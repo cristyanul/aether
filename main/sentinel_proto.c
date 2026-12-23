@@ -109,6 +109,7 @@ static bool parse_hb(char *tok[], int ntok, sentinel_msg_t *out)
     out->d.hb.tx_pkts   = tx_pkts;
     out->d.hb.cfo_window_ms = cfo_ms;
     out->d.hb.cfo_hits  = cfo_hits;
+    out->d.hb.old_fw    = ntok < 10;
     return true;
 }
 

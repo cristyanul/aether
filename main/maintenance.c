@@ -237,7 +237,6 @@ static esp_err_t api_config_get(httpd_req_t *req) {
     cJSON_AddNumberToObject(root, "ble_refresh_ms", c.ble_refresh_ms);
     cJSON_AddNumberToObject(root, "ieee154_chan_mask", c.ieee154_chan_mask);
     cJSON_AddNumberToObject(root, "ieee154_beacon_ms", c.ieee154_beacon_ms);
-    cJSON_AddBoolToObject(root, "ieee154_respond", c.ieee154_respond);
     cJSON_AddNumberToObject(root, "wifi_interval_ms", c.wifi_interval_ms);
     cJSON_AddStringToObject(root, "softap_ssid", c.softap_ssid);
     // softap_pass is deliberately redacted (never leaked to API callers).
@@ -329,7 +328,6 @@ static esp_err_t api_config_post(httpd_req_t *req) {
     c.wifi_enabled       = cjson_get_bool(root, "wifi_enabled", c.wifi_enabled);
     c.profiles_enabled   = cjson_get_bool(root, "profiles_enabled", c.profiles_enabled);
     c.swarm_enabled      = cjson_get_bool(root, "swarm_enabled", c.swarm_enabled);
-    c.ieee154_respond    = cjson_get_bool(root, "ieee154_respond", c.ieee154_respond);
     c.thread_enabled     = cjson_get_bool(root, "thread_enabled", c.thread_enabled);
     c.awdl_enabled       = cjson_get_bool(root, "awdl_enabled", c.awdl_enabled);
     c.jam_detect_enabled = cjson_get_bool(root, "jam_detect_enabled", c.jam_detect_enabled);
@@ -889,7 +887,7 @@ static esp_err_t api_sentinel_get(httpd_req_t *req) {
         "\"mode\":%u,\"xtal_ppb\":%ld,\"temp_c\":%d,\"uptime_s\":%lu,"
         "\"rx_frames\":%lu,\"crc_errors\":%lu,"
         "\"tx_caps\":%u,\"tx_pkts\":%lu,\"tx_cfo\":%lu,\"tx_bistatic\":%lu,"
-        "\"cfo_window_ms\":%lu,\"cfo_hits\":%lu,"
+        "\"cfo_window_ms\":%lu,\"cfo_hits\":%lu,\"old_fw\":%s,"
         "\"bistatic\":{\"tx\":%lu,\"rx\":%lu,\"rssi\":%d,\"base_x10\":%d,\"delta_x10\":%d,\"prr\":%u,\"motion\":%s},"
         "\"selftest\":%s,\"ping\":%s,\"spec\":",
         ss.connected?"true":"false", ss.lte_ready?"true":"false", ss.lte_anomaly?"true":"false",
@@ -897,7 +895,7 @@ static esp_err_t api_sentinel_get(httpd_req_t *req) {
         (unsigned long)ss.rx_frames, (unsigned long)ss.crc_errors,
         (unsigned)ss.tx_caps, (unsigned long)ss.tx_pkts,
         (unsigned long)ss.tx_cfo_cnt, (unsigned long)ss.tx_bistatic_cnt,
-        (unsigned long)ss.cfo_window_ms, (unsigned long)ss.cfo_hits,
+        (unsigned long)ss.cfo_window_ms, (unsigned long)ss.cfo_hits, ss.old_fw?"true":"false",
         (unsigned long)ss.bistatic.tx_count, (unsigned long)ss.bistatic.rx_count,
         (int)ss.bistatic.last_rssi, (int)ss.bistatic.baseline_rssi_x10,
         (int)ss.bistatic.delta_db_x10, (unsigned)ss.bistatic.prr_pct,

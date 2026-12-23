@@ -35,6 +35,7 @@ typedef struct {
     uint32_t tx_bistatic_cnt;
     uint32_t cfo_window_ms;
     uint32_t cfo_hits;
+    bool     old_fw;       // the S3 runs an older firmware than this one expects
     bistatic_snap_t     bistatic;
     web_test_t          selftest, ping;
 } sentinel_status_t;

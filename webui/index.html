@@ -182,13 +182,6 @@
                             <label>Beacon Interval (ms)</label>
                             <input type="number" id="ieee154_beacon_ms" min="20" max="10000">
                         </div>
-                        <div class="control-group" style="margin-bottom: 1rem;">
-                            <label class="toggle">
-                                <input type="checkbox" id="ieee154_respond">
-                                <span class="slider"></span>
-                            </label>
-                            <span class="label-text">Respond to Active Scans</span>
-                        </div>
 
                         <h3 style="margin-top: 1rem; margin-bottom: 1rem; color: #a1a1aa; font-size: 0.9rem;">Wi-Fi Advanced</h3>
                         <div class="input-group">
@@ -330,6 +323,7 @@
 
             <div class="card sentinel-card">
                 <h2>Aether RF Symbiosis (C6 ↔ S3) <span id="sentinel-badge" class="badge-zero">offline</span></h2>
+                <p id="sent-old-fw" role="status" style="margin-bottom:0.75rem;color:#f59e0b;" hidden>The S3 firmware is older. Flash it over USB.</p>
                 <div class="stat-row"><span>Crystal Calib</span><span class="stat-value" id="sent-xtal">—</span></div>
                 <div class="stat-row"><span>LTE Ready (RX-only)</span><span class="stat-value" id="sent-lte">no</span></div>
                 <div class="stat-row"><span>Rx / CRC Err</span><span class="stat-value" id="sent-frames">0 / 0</span></div>

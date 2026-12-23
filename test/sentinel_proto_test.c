@@ -26,6 +26,7 @@ int main(void)
     assert(m.d.hb.xtal_ppb == -9617);
     assert(m.d.hb.temp_c == 41);
     assert(m.d.hb.lte_ready == true);
+    assert(m.d.hb.old_fw);
 
     // 3. Reject bad CRC
     assert(!sentinel_parse_line("$HB,123,2,-9617,41,1*0000\n", &m));
@@ -96,12 +97,12 @@ int main(void)
     assert(sentinel_parse_line(frame, &m));
     assert(m.kind == SENT_MSG_HB);
     assert(m.d.hb.tx_caps == 15 && m.d.hb.tx_pkts == 42);
-    assert(m.d.hb.cfo_window_ms == 0 && m.d.hb.cfo_hits == 0);   // older S3
+    assert(m.d.hb.cfo_window_ms == 0 && m.d.hb.cfo_hits == 0 && m.d.hb.old_fw);   // older S3
 
     // HB with the CFO listening counters; one of the two alone is rejected
     make_framed(frame, sizeof(frame), "HB,200,2,500,39,1,15,42,4294967295,7");
     assert(sentinel_parse_line(frame, &m));
-    assert(m.d.hb.tx_pkts == 42 && m.d.hb.cfo_window_ms == 4294967295u && m.d.hb.cfo_hits == 7);
+    assert(m.d.hb.tx_pkts == 42 && m.d.hb.cfo_window_ms == 4294967295u && m.d.hb.cfo_hits == 7 && !m.d.hb.old_fw);
     assert(!sentinel_parse_line("HB,200,2,500,39,1,15,42,100", &m));
     assert(!sentinel_parse_line("HB,200,2,500,39,1,15,42,100,x", &m));
 
