@@ -22,9 +22,11 @@ typedef struct { int persist; int close_dbm; uint32_t scene_ms; } replay_opt_t;
 typedef struct {
     uint32_t records, addresses, duration_ms, alert_ms;
     size_t used;       // bytes read
-    bool cut, damaged; // the file ends inside a record; a record did not check out
+    uint32_t damaged, gaps, skipped;   // blocks given up, blocks missing, records lost with them
+    bool cut;          // the file ends inside a record
+    bool crowded;      // more addresses at once than the detector holds
 } replay_sum_t;
 
-// False when the buffer is no recording.
+// False when the buffer is no recording of this format (or there is no memory for it).
 bool replay_run(const uint8_t *buf, size_t n, const replay_opt_t *opt, replay_sink_t sink, void *ctx,
                 replay_sum_t *sum);

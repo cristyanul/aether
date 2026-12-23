@@ -148,11 +148,17 @@ void detector_report_cfo(dc_radio_t radio, const uint8_t id[6], int32_t cfo_hz, 
 {
     if (!s_lock || !id) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        walk_rec_t r = { .type = WALK_CFO, .t_ms = now_ms(),
-                         .d.cfo = { .radio = (uint8_t)radio, .cfo_hz = cfo_hz, .sigma_hz = sigma_hz } };
-        memcpy(r.d.cfo.id, id, 6);
-        dc_ingest_cfo(&s_state, radio, id, cfo_hz, sigma_hz, r.t_ms);
-        walk_store_put(&r);
+        uint32_t t = now_ms();
+        bool linked = dc_ingest_cfo(&s_state, radio, id, cfo_hz, sigma_hz, t);
+        // The record holds what the core holds now; an address it does not know changed nothing.
+        const dc_dev_t *d = dc_find(&s_state, id);
+        if (d && d->radio == (uint8_t)radio) {
+            walk_rec_t r = { .type = WALK_CFO, .t_ms = t,
+                             .d.cfo = { .radio = (uint8_t)radio, .cfo_hz = d->cfo_hz,
+                                        .sigma_hz = d->cfo_sigma_hz, .linked = linked } };
+            memcpy(r.d.cfo.id, id, 6);
+            walk_store_put(&r);
+        }
         xSemaphoreGive(s_lock);
     }
 }

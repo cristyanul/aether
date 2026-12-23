@@ -1,4 +1,4 @@
-// The glue between the detection tasks and the walk file. The producers only append to a buffer in RAM; a
+// The glue between the detection tasks and the walk file. The producers only pack into a block in RAM; a
 // task of the lowest priority writes it out in blocks of 4 KB. While flash is erased or written, the cache is
 // off: tasks and interrupts outside IRAM wait (ESP-IDF "Concurrency Constraints for Flash on SPI1").
 #include "walk_store.h"
@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -13,24 +14,29 @@
 #include "esp_log.h"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 static const char *TAG = "aether-walk";
 
-#define BLOCK      4096u
 #define LOGS_MAX   65536u    // the two event logs, 32 KB each
 #define FS_SLACK   16384u    // LittleFS writes a block anew before it frees the old one
 
-static portMUX_TYPE  s_mux = portMUX_INITIALIZER_UNLOCKED;
-static walk_pack_t   s_pack;
-// Two blocks: one fills while the other is written.
-static uint8_t       s_block[2][BLOCK];
-static size_t        s_fill, s_full_len;
-static int           s_cur;
-static volatile bool s_full;      // s_block[!s_cur] waits for the writer
+// Only while a recording runs: the packer with its numbers, and two blocks, one filling while the other is
+// written. About 33 KB of heap with 512 numbers, 21 KB with 256.
+typedef struct {
+    walk_pack_t pack;
+    uint8_t block[2][WALK_BLOCK_LEN];
+    walk_slot_t slot[];
+} mem_t;
+
+// One lock over numbering, encoding and storing, so that records stand in the order their numbers were given.
+static SemaphoreHandle_t s_lock;
+static mem_t         *s_mem;
+static uint8_t       *volatile s_full;    // a block that waits for the writer
 static volatile bool s_running, s_armed;
-static volatile bool s_new, s_stop;   // asked of the writer
-static uint32_t      s_written, s_dropped, s_session;
+static volatile bool s_new, s_stop;       // asked of the writer
+static uint32_t      s_written, s_busy, s_dropped, s_session;
 static const char   *volatile s_end = "";
 static TaskHandle_t  s_task;
 
@@ -73,6 +79,32 @@ static void write_block(const uint8_t *p, size_t n)
     else s_written += (uint32_t)n;
 }
 
+// Called with the lock held, by the packer.
+static uint8_t *next_block(void *ctx, uint8_t *full)
+{
+    (void)ctx;
+    if (s_full) return NULL;
+    s_full = full;
+    xTaskNotifyGive(s_task);
+    return full == s_mem->block[0] ? s_mem->block[1] : s_mem->block[0];
+}
+
+// The salt and the addresses the numbers stand for go with the recording.
+static void release(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_running = false;
+    if (s_mem) {
+        s_dropped = s_busy + s_mem->pack.dropped;
+        size_t n = sizeof(*s_mem) + (size_t)s_mem->pack.nslot * sizeof(walk_slot_t);
+        explicit_bzero(s_mem, n);
+        free(s_mem);
+        s_mem = NULL;
+    }
+    s_full = NULL;
+    xSemaphoreGive(s_lock);
+}
+
 static void writer(void *arg)
 {
     (void)arg;
@@ -86,62 +118,51 @@ static void writer(void *arg)
             s_new = false;
         }
         if (s_full) {
-            write_block(s_block[s_cur ^ 1], s_full_len);
-            s_full = false;
+            write_block(s_full, WALK_BLOCK_LEN);
+            s_full = NULL;
         }
-        if (stop) {
-            write_block(s_block[s_cur], s_fill);
-            s_fill = 0;
-            s_stop = false;
-        }
+        if (stop && s_mem) write_block(s_mem->pack.block, s_mem->pack.fill);
+        if (stop || s_end[0]) release();
+        if (stop) s_stop = false;
     }
 }
 
 void walk_store_put(const walk_rec_t *r)
 {
     if (!s_running) return;
-    uint8_t rec[WALK_REC_MAX];
-    // Addresses are scrambled here, before anything is stored. Only the detector task sends sightings, so
-    // only it touches the thinning table.
-    size_t n = walk_pack(&s_pack, r, rec, sizeof(rec));
-    if (!n) return;
-    bool wake = false;
-    portENTER_CRITICAL(&s_mux);
-    if (s_running) {
-        if (s_fill + n > BLOCK && !s_full) {
-            s_full_len = s_fill;
-            s_full = true;
-            s_cur ^= 1;
-            s_fill = 0;
-            wake = true;
-        }
-        if (s_fill + n <= BLOCK) {
-            memcpy(s_block[s_cur] + s_fill, rec, n);
-            s_fill += n;
-        } else {
-            s_dropped++;
-        }
+    // The lock is held for microseconds: a producer waits two ticks at most, and drops after that.
+    if (xSemaphoreTake(s_lock, 2) != pdTRUE) {
+        s_busy++;
+        return;
     }
-    portEXIT_CRITICAL(&s_mux);
-    if (wake) xTaskNotifyGive(s_task);
+    // Addresses are scrambled in the packer, before anything goes into a block.
+    if (s_running) walk_pack(&s_mem->pack, r);
+    xSemaphoreGive(s_lock);
 }
 
 static void start(void)
 {
-    if (s_stop || s_full) return;   // the last one is still being written: the next turn tries again
-    if (!s_task && xTaskCreate(writer, "aether_walk", 5120, NULL, 1, &s_task) != pdPASS) {
-        s_task = NULL;
+    if (s_stop || s_mem) return;   // the last one is still being written: the next turn tries again
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    int slots = WALK_SLOTS_MAX;
+    mem_t *m = malloc(sizeof(*m) + (size_t)slots * sizeof(walk_slot_t));
+    if (!m) {
+        slots /= 2;
+        m = malloc(sizeof(*m) + (size_t)slots * sizeof(walk_slot_t));
+    }
+    if (!m || !s_lock || (!s_task && xTaskCreate(writer, "aether_walk", 5120, NULL, 1, &s_task) != pdPASS)) {
+        free(m);
         s_armed = false;
         s_end = "error";
         return;
     }
     uint8_t salt[16];               // in RAM only, and new for each recording
     esp_fill_random(salt, sizeof(salt));
-    walk_pack_init(&s_pack, salt);
-    memset(salt, 0, sizeof(salt));
-    s_fill = 0;
+    walk_pack_init(&m->pack, salt, m->slot, slots, m->block[0], next_block, NULL);
+    explicit_bzero(salt, sizeof(salt));
+    s_mem = m;
     s_written = WALK_HEADER_LEN;
-    s_dropped = 0;
+    s_busy = s_dropped = 0;
     s_end = "";
     s_session++;
     s_new = true;
@@ -160,9 +181,10 @@ void walk_store_ui(bool open)
         return;
     }
     if (!s_running) return;
-    portENTER_CRITICAL(&s_mux);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_running) walk_pack_stop(&s_mem->pack);
     s_running = false;
-    portEXIT_CRITICAL(&s_mux);
+    xSemaphoreGive(s_lock);
     s_stop = true;
     xTaskNotifyGive(s_task);
     // The page may ask for the file at once.
@@ -173,10 +195,18 @@ uint32_t walk_store_session(void) { return s_running ? s_session : 0; }
 
 void walk_store_status(uint32_t *bytes, uint32_t *dropped, bool *armed, bool *running)
 {
-    *running = s_running;
     *armed = s_armed;
+    *running = false;
     *dropped = s_dropped;
-    *bytes = s_running ? s_written + (uint32_t)s_fill : (uint32_t)file_size(WALK_PATH);
+    *bytes = (uint32_t)file_size(WALK_PATH);
+    if (!s_running) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_running) {
+        *running = true;
+        *dropped = s_busy + s_mem->pack.dropped;
+        *bytes = s_written + (uint32_t)s_mem->pack.fill;
+    }
+    xSemaphoreGive(s_lock);
 }
 
 const char *walk_store_end(void) { return s_end; }

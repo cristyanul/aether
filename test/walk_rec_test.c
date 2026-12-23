@@ -12,19 +12,28 @@ static const uint8_t SALT[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
 
 // ------------------------------------------------------------------ the codec
 
+#define BASE 0xA1B2C3D0u
+
 static int one_of_each(walk_rec_t *r)
 {
     int n = 0;
-    memset(r, 0, 20 * sizeof(*r));
-#define NEW(T) (r[n].type = (T), r[n].t_ms = 0xA1B2C3D4u + (uint32_t)n, &r[n++])
+    memset(r, 0, 24 * sizeof(*r));
+#define NEW(T) (r[n].type = (T), r[n].t_ms = BASE - 20000 + (uint32_t)n * 2000, &r[n++])
     walk_rec_t *p = NEW(WALK_SIGHTING);
+    p->num = 511;
     p->d.sight = (dc_sighting_t){ .radio = DC_RADIO_WIFI, .id = { 9, 8, 7, 6, 5, 4 }, .rssi = -77, .channel = 11,
                                   .fp = 0xBEEF, .tracker_kind = DC_TRK_TILE, .separated = 1, .rotating = 1 };
     p = NEW(WALK_PEER);
     p->d.sight = (dc_sighting_t){ .id = { 1, 2, 3, 4, 5, 6 }, .rssi = -50, .fp = 0x1234,
                                   .tracker_kind = DC_TRK_SAMSUNG };
     p = NEW(WALK_CFO);
-    p->d.cfo.radio = 1; memcpy(p->d.cfo.id, "abcdef", 6); p->d.cfo.cfo_hz = -123456; p->d.cfo.sigma_hz = 40000;
+    p->num = 7; p->d.cfo.cfo_hz = -123456; p->d.cfo.sigma_hz = 40000;
+    p = NEW(WALK_LINK);
+    p->num = 300; p->d.cfo.cfo_hz = 8000000; p->d.cfo.sigma_hz = 40; p->d.cfo.linked = true;
+    p = NEW(WALK_SEEN);
+    p->num = 44; p->d.sight.rssi = -81;
+    p = NEW(WALK_SEEN + 1);
+    p->num = 256 + 44; p->d.sight.rssi = -81;
     p = NEW(WALK_CELL);
     p->d.cell = (sentinel_cell_t){ 18350, 3, 503, 22601, 65000, 0xFFFFFFF0u, -950, -35, 20 };
     p = NEW(WALK_SCAN_END);
@@ -36,6 +45,9 @@ static int one_of_each(walk_rec_t *r)
     p = NEW(WALK_JAM);
     p->d.jam.kind = WALK_JAM_SWEEP;
     p->d.jam.sdr = (jam_sdr_sample_t){ 2440, -30, -91, true };
+    p = NEW(WALK_JAM_DIFF);
+    p->d.jam.mask = 1 | 8 | 32; p->d.jam.tick = true; p->d.jam.wifi.good_frames = 9;
+    p->d.jam.wifi.sniffing = true; p->d.jam.ed.energy = -55; p->d.jam.ed.ed_valid = 1;
     NEW(WALK_SCENE);
     NEW(WALK_MOVE);
     p = NEW(WALK_SHIFT);
@@ -57,56 +69,36 @@ static int one_of_each(walk_rec_t *r)
     p->d.base.suspect = 1;
     p->d.base.rec = (lte_baseline_rec_t){ .band = 7, .pci = 100, .tac = 4321, .plmn = 22610, .cell_id = 0x01020304,
                                           .sig_x10 = -870, .mhz_x10 = 26550 };
+    p = NEW(WALK_BLOCK);
+    p->d.seq = 65535;
+    NEW(WALK_TIME);
 #undef NEW
     return n;
 }
 
 static void test_codec(void)
 {
-    static walk_rec_t r[20];
+    static walk_rec_t r[24];
     int n = one_of_each(r);
     for (int i = 0; i < n; i++) {
         uint8_t buf[WALK_REC_MAX];
-        size_t len = walk_encode(&r[i], buf, sizeof(buf));
+        size_t len = walk_encode(&r[i], BASE, buf, sizeof(buf));
         assert(len > 0 && len <= WALK_REC_MAX);
-        assert(walk_encode(&r[i], buf, len - 1) == 0);
+        assert(walk_encode(&r[i], BASE, buf, len - 1) == 0);
         walk_rec_t out;
-        assert(walk_decode(buf, len, &out) == (int)len);
+        assert(walk_decode(buf, len, BASE, &out) == (int)len);
         assert(!memcmp(&out, &r[i], sizeof(out)));
-        for (size_t cut = 0; cut < len; cut++) assert(walk_decode(buf, cut, &out) == 0);
+        for (size_t cut = 0; cut < len; cut++) assert(walk_decode(buf, cut, BASE, &out) == 0);
         for (size_t bit = 0; bit < len * 8; bit++) {
             buf[bit / 8] ^= (uint8_t)(1u << (bit % 8));
-            assert(walk_decode(buf, len, &out) <= 0);
+            assert(walk_decode(buf, len, BASE, &out) <= 0);
             buf[bit / 8] ^= (uint8_t)(1u << (bit % 8));
         }
     }
-    walk_rec_t bad = { .type = 99 };
+    walk_rec_t bad = { .type = 99 }, far = { .type = WALK_SCENE, .t_ms = BASE + 40000 };
     uint8_t buf[WALK_REC_MAX];
-    assert(walk_encode(&bad, buf, sizeof(buf)) == 0);
-}
-
-static void test_thin(void)
-{
-    static walk_thin_t w;
-    dc_sighting_t s = { .id = { 1 }, .rssi = -60 };
-    assert(walk_thin_keep(&w, &s, 1000));
-    assert(!walk_thin_keep(&w, &s, 1000 + 4999));
-    assert(walk_thin_keep(&w, &s, 1000 + 5000));
-    s.rssi = -65;
-    assert(!walk_thin_keep(&w, &s, 6100));
-    s.rssi = -66;
-    assert(walk_thin_keep(&w, &s, 6100));       // moved 6 dB
-    s.rssi = -72;
-    assert(walk_thin_keep(&w, &s, 6200));
-    s.rssi = -70;
-    assert(walk_thin_keep(&w, &s, 6300));       // came close: the core counts that
-    assert(!walk_thin_keep(&w, &s, 6400));
-    // A full table gives up the address kept longest ago, and every new address is kept.
-    for (int i = 2; i < 200; i++) {
-        s.id[0] = (uint8_t)i;
-        assert(walk_thin_keep(&w, &s, 7000 + (uint32_t)i));
-    }
-    assert(w.n == 128);
+    assert(walk_encode(&bad, BASE, buf, sizeof(buf)) == 0);
+    assert(walk_encode(&far, BASE, buf, sizeof(buf)) == 0);
 }
 
 static void test_hash(void)
@@ -123,15 +115,233 @@ static void test_hash(void)
     assert(memcmp(a, b, 6));
 }
 
+// ------------------------------------------------------------- what the walk store does with the packer
+
+static walk_pack_t pack;
+static walk_slot_t slots[WALK_SLOTS_MAX];
+static uint8_t     block[2][WALK_BLOCK_LEN];
+static uint8_t     file[1 << 21];
+static size_t      file_len;
+static bool        busy;         // the writer has not finished the block before
+
+static uint8_t *next_block(void *ctx, uint8_t *full)
+{
+    (void)ctx;
+    if (busy) return NULL;
+    assert(file_len + WALK_BLOCK_LEN <= sizeof(file));
+    memcpy(file + file_len, full, WALK_BLOCK_LEN);
+    file_len += WALK_BLOCK_LEN;
+    return full == block[0] ? block[1] : block[0];
+}
+
+static void rec_open(int nslots)
+{
+    file_len = WALK_HEADER_LEN;
+    memcpy(file, WALK_MAGIC "\0\0\0\0", WALK_HEADER_LEN);
+    busy = false;
+    walk_pack_init(&pack, SALT, slots, nslots, block[0], next_block, NULL);
+}
+
+static void rec_close(void)
+{
+    busy = false;
+    walk_pack_stop(&pack);
+    memcpy(file + file_len, pack.block, pack.fill);
+    file_len += pack.fill;
+}
+
+static walk_read_t rd;
+
+static void pack_one(uint32_t t, uint32_t who, int rssi, uint8_t tracker, uint8_t separated)
+{
+    walk_rec_t r = { .type = WALK_SIGHTING, .t_ms = t,
+                     .d.sight = { .rssi = (int8_t)rssi, .tracker_kind = tracker, .separated = separated } };
+    memcpy(r.d.sight.id, &who, 4);
+    walk_pack(&pack, &r);
+}
+
+// The stored sightings of the file: how long after t0 each happened.
+static int stored(uint32_t t0, uint32_t *at, int *rssi, int max)
+{
+    walk_rec_t r;
+    int n = 0;
+    assert(walk_read_init(&rd, file, file_len));
+    while (walk_read_next(&rd, &r)) {
+        if (r.type != WALK_SIGHTING) continue;
+        assert(n < max);
+        at[n] = r.t_ms - t0;
+        rssi[n++] = r.d.sight.rssi;
+    }
+    assert(!rd.damaged && !rd.cut && !rd.skipped);
+    return n;
+}
+
+static void test_thin(void)
+{
+    uint32_t at[32];
+    int rssi[32];
+    const uint32_t t = 100000;
+
+    rec_open(8);
+    pack_one(t, 1, -60, 0, 0);
+    pack_one(t + 8999, 1, -60, 0, 0);        // within 9 s of the one stored
+    pack_one(t + 9000, 1, -60, 0, 0);
+    pack_one(t + 9100, 1, -51, 0, 0);        // 9 dB
+    pack_one(t + 9200, 1, -50, 0, 0);        // 10 dB
+    pack_one(t + 9300, 1, -50, DC_TRK_TILE, 0);
+    pack_one(t + 9400, 1, -50, 0, 0);        // a kind once seen stays: no news
+    pack_one(t + 9500, 1, -50, DC_TRK_TILE, 1);
+    rec_close();
+    assert(stored(t, at, rssi, 32) == 5);
+    assert(at[0] == 0 && at[1] == 9000 && at[2] == 9200 && at[3] == 9300 && at[4] == 9500);
+
+    // Silent for 10 s: the newest sighting is stored after all, with its own time and level.
+    rec_open(8);
+    pack_one(t, 1, -60, 0, 0);
+    pack_one(t + 2000, 1, -62, 0, 0);
+    pack_one(t + 3000, 1, -63, 0, 0);
+    pack_one(t + 12999, 2, -90, 0, 0);
+    assert(pack.slot[0].pend);
+    pack_one(t + 14000, 2, -90, 0, 0);
+    assert(!pack.slot[0].pend);
+    rec_close();
+    int n = stored(t, at, rssi, 32);
+    int found = 0;
+    for (int i = 0; i < n; i++) found += at[i] == 3000 && rssi[i] == -63;
+    assert(found == 1);
+
+    // The first close sighting of each scene, though nothing else says to store it.
+    rec_open(8);
+    pack_one(t, 1, -72, 0, 0);
+    pack_one(t + 100, 1, -69, 0, 0);
+    pack_one(t + 200, 1, -69, 0, 0);
+    walk_pack(&pack, &(walk_rec_t){ .type = WALK_SCENE, .t_ms = t + 300 });
+    pack_one(t + 400, 1, -69, 0, 0);
+    rec_close();
+    assert(stored(t, at, rssi, 32) == 3 && at[1] == 100 && at[2] == 400);
+
+    // All numbers taken: the address silent longest gives up its own, and its newest sighting is kept.
+    rec_open(2);
+    pack_one(t, 1, -60, 0, 0);
+    pack_one(t + 100, 2, -60, 0, 0);
+    pack_one(t + 200, 1, -61, 0, 0);
+    pack_one(t + 300, 3, -60, 0, 0);         // takes the number of 2, the longest silent
+    pack_one(t + 400, 4, -60, 0, 0);         // and this one that of 1
+    rec_close();
+    assert(stored(t, at, rssi, 32) == 5 && at[3] == 200 && at[4] == 400);
+
+    // A writer that is behind: what cannot be stored changes nothing that says what the file holds.
+    rec_open(8);
+    pack_one(t, 1, -60, 0, 0);
+    busy = true;
+    uint32_t who = 100;
+    while (!pack.dropped) pack_one(t + 1, ++who, -60, 0, 0);
+    int k = 0;
+    while (k < pack.nslot && pack.slot[k].used) k++;
+    walk_slot_t before[8];
+    memcpy(before, pack.slot, sizeof(before));
+    size_t fill = pack.fill;
+    pack_one(t + 2, 999, -60, 0, 0);
+    assert(pack.fill == fill && pack.dropped == 2 && !memcmp(before, pack.slot, sizeof(before)));
+}
+
+// Every sighting and CFO report that comes out of a file, however damaged, is one that went in.
+#define TRUTH 20000
+static struct { uint8_t id[6]; uint32_t t; int8_t rssi; } truth[TRUTH];
+static int ntruth;
+
+static uint32_t check_reader(const uint8_t *buf, size_t n)
+{
+    walk_rec_t r;
+    uint32_t got = 0;
+    if (!walk_read_init(&rd, buf, n)) return 0;      // a flipped bit in the header
+    while (walk_read_next(&rd, &r)) {
+        if (r.type != WALK_SIGHTING && r.type != WALK_CFO) continue;
+        const uint8_t *id = r.type == WALK_CFO ? r.d.cfo.id : r.d.sight.id;
+        int i = 0, hi = ntruth;              // the inputs are in time order
+        while (i < hi) {
+            int mid = (i + hi) / 2;
+            if (truth[mid].t < r.t_ms) i = mid + 1; else hi = mid;
+        }
+        while (i < ntruth && truth[i].t == r.t_ms && !(!memcmp(truth[i].id, id, 6) &&
+                                                       (r.type == WALK_CFO || truth[i].rssi == r.d.sight.rssi))) i++;
+        assert(i < ntruth && truth[i].t == r.t_ms);
+        got++;
+    }
+    return got;
+}
+
+static uint32_t rnd_state = 1;
+static uint32_t rnd(void)
+{
+    rnd_state ^= rnd_state << 13; rnd_state ^= rnd_state >> 17; rnd_state ^= rnd_state << 5;
+    return rnd_state;
+}
+
+// Many more addresses than numbers, so that numbers change hands all the time.
+static void robust_walk(int inputs, bool writer_stalls)
+{
+    rec_open(6);
+    ntruth = 0;
+    uint32_t t = 100000;
+    for (int i = 0; i < inputs; i++, t += 700) {
+        uint32_t who = 1 + rnd() % 12 + (uint32_t)i / 150 * 3;
+        int rssi = -60 - (int)(rnd() % 30);
+        if (writer_stalls) busy = (i / 400) % 2 == 1;
+        assert(ntruth < TRUTH);
+        walk_hash_id(SALT, (uint8_t[6]){ (uint8_t)who, (uint8_t)(who >> 8), 0, 0, 0, 0 }, truth[ntruth].id);
+        truth[ntruth].t = t;
+        truth[ntruth++].rssi = (int8_t)rssi;
+        pack_one(t, who, rssi, 0, 0);
+        if (rnd() % 3 == 0) {
+            walk_rec_t r = { .type = WALK_CFO, .t_ms = t + 1, .d.cfo = { .cfo_hz = (int32_t)(rnd() % 5000), .sigma_hz = 60 } };
+            memcpy(r.d.cfo.id, &who, 4);
+            truth[ntruth] = truth[ntruth - 1];
+            truth[ntruth++].t = t + 1;
+            walk_pack(&pack, &r);
+        }
+        if (rnd() % 40 == 0) t += 40000;       // a long quiet: a new time has to be said
+    }
+    rec_close();
+}
+
+static void test_robust(void)
+{
+    robust_walk(900, false);
+    assert(file_len > 2 * WALK_BLOCK_LEN);
+    uint32_t all = check_reader(file, file_len);
+    assert(all > 600 && !rd.damaged && !rd.skipped && !rd.gaps);
+    for (size_t n = 0; n <= file_len; n++) check_reader(file, n);          // cut anywhere
+    for (size_t i = 0; i < file_len; i++) {                                // one bit of every byte
+        uint8_t bit = (uint8_t)(1u << (i % 8));
+        file[i] ^= bit;
+        check_reader(file, file_len);
+        file[i] ^= bit;
+    }
+    // A damaged block is passed over and the next one is read again.
+    file[WALK_HEADER_LEN + 20] ^= 4;
+    assert(check_reader(file, file_len) > all / 3 && rd.damaged == 1);
+    file[WALK_HEADER_LEN + 20] ^= 4;
+    // A block missing altogether.
+    static uint8_t less[1 << 16];
+    size_t a = WALK_HEADER_LEN + WALK_BLOCK_LEN, rest = file_len - a - WALK_BLOCK_LEN;
+    assert(a + rest <= sizeof(less));
+    memcpy(less, file, a);
+    memcpy(less + a, file + a + WALK_BLOCK_LEN, rest);
+    check_reader(less, a + rest);
+    assert(rd.gaps == 1);
+
+    robust_walk(1600, true);
+    assert(pack.dropped > 0);
+    assert(check_reader(file, file_len) > 300 && !rd.damaged && !rd.skipped);
+}
+
 // ------------------------------------------------------------- a walk, twice
 
 // The device: the cores fed directly, and the same input packed into a file as walk_store does.
 static dc_state_t  det;
 static jam_state_t jam;
 static lte_state_t lte;
-static walk_pack_t pack;
-static uint8_t     file[1 << 20];
-static size_t      file_len;
 static bool        recording;
 
 #define MAX_EV 400
@@ -140,9 +350,7 @@ static int ndirect, nreplayed;
 
 static void put(const walk_rec_t *r)
 {
-    if (!recording) return;
-    assert(file_len + WALK_REC_MAX <= sizeof(file));
-    file_len += walk_pack(&pack, r, file + file_len, sizeof(file) - file_len);
+    if (recording) walk_pack(&pack, r);
 }
 
 static void event(uint8_t type, uint32_t t, const uint8_t *id, const uint8_t *old, int a, int b, int c)
@@ -213,12 +421,18 @@ static void id_of(uint32_t who, uint8_t id[6])
 
 static void dev_cfo(uint32_t t, uint32_t who, int32_t hz)
 {
-    walk_rec_t r = { .type = WALK_CFO, .t_ms = t, .d.cfo = { .radio = DC_RADIO_BLE, .cfo_hz = hz, .sigma_hz = 60 } };
-    id_of(who, r.d.cfo.id);
-    bool linked = dc_ingest_cfo(&det, DC_RADIO_BLE, r.d.cfo.id, hz, 60, t);
-    put(&r);
+    uint8_t id[6];
+    id_of(who, id);
+    bool linked = dc_ingest_cfo(&det, DC_RADIO_BLE, id, hz, 60, t);
+    const dc_dev_t *k = dc_find(&det, id);
+    if (k) {
+        walk_rec_t r = { .type = WALK_CFO, .t_ms = t, .d.cfo = { .radio = DC_RADIO_BLE, .cfo_hz = k->cfo_hz,
+                                                                  .sigma_hz = k->cfo_sigma_hz, .linked = linked } };
+        memcpy(r.d.cfo.id, id, 6);
+        put(&r);
+    }
     if (linked) {
-        dc_dev_t *d = dc_find(&det, r.d.cfo.id);
+        dc_dev_t *d = dc_find(&det, id);
         for (int i = 0; i < det.ndev; i++) {
             if (det.dev[i].heir == d - det.dev + 1) event(RP_CFO_LINK, t, d->id, det.dev[i].id, 0, 0, 0);
         }
@@ -291,9 +505,7 @@ static void sweep(uint32_t t, int floor)
 static void boot(void)
 {
     recording = false;
-    file_len = WALK_HEADER_LEN;
-    memcpy(file, WALK_MAGIC "\0\0\0\0", WALK_HEADER_LEN);
-    walk_pack_init(&pack, SALT);
+    rec_open(WALK_SLOTS_MAX);
     ndirect = 0;
     dev_judge(0);
     jam_second(0, 0, 0, 0);
@@ -434,6 +646,7 @@ static void test_walk(void)
 {
     boot();
     walk(20, false);
+    rec_close();
     replay_sum_t sum = replay(file_len, &(replay_opt_t){ 0 });
     assert(!sum.cut && !sum.damaged && sum.used == file_len);
     assert(count(replayed, nreplayed, RP_FOLLOWER) == 1);
@@ -446,20 +659,32 @@ static void test_walk(void)
     for (uint32_t who = FOLLOWER; who <= NEIGHBOUR; who++) { id_of(who, id); assert(!in_file(id)); }
     for (uint32_t who = 2000; who < 2320; who++) { id_of(who, id); assert(!in_file(id)); }
 
-    // Cut by an empty battery, anywhere: it replays up to the last whole record.
+    // Cut by an empty battery: it replays up to the last whole record.
     sum = replay(file_len / 2, &(replay_opt_t){ 0 });
     assert(!sum.damaged && sum.records > 0 && sum.used <= file_len / 2);
-    for (size_t n = WALK_HEADER_LEN; n < 400; n++) {
-        sum = replay(n, &(replay_opt_t){ 0 });
-        assert(!sum.damaged && sum.cut == (sum.used != n));
-    }
     replay_sum_t none;
     assert(replay_run(file, 3, &(replay_opt_t){ 0 }, sink, NULL, &none) && none.cut);
     assert(!replay_run((const uint8_t *)"nonsense", 8, &(replay_opt_t){ 0 }, sink, NULL, &none));
+    assert(!replay_run((const uint8_t *)"AEW1\0\0\0\0", 8, &(replay_opt_t){ 0 }, sink, NULL, &none));
     file[file_len / 2] ^= 0x10;
     sum = replay(file_len, &(replay_opt_t){ 0 });
-    assert(sum.damaged || sum.cut);
+    assert(sum.damaged == 1 || sum.cut);
     file[file_len / 2] ^= 0x10;
+
+    // A file made to keep the tool busy: a scene that began 49 days ago, and jumps of days between records.
+    static uint8_t bad[64];
+    size_t n = WALK_HEADER_LEN;
+    memcpy(bad, file, n);
+    walk_rec_t r[] = { { .type = WALK_BLOCK, .t_ms = 5000 },
+                       { .type = WALK_START_DET, .t_ms = 5000, .d.det.scene_age_ms = 0xF0000000u },
+                       { .type = WALK_TIME, .t_ms = 0x70000000u }, { .type = WALK_SCENE, .t_ms = 0x70000000u } };
+    uint32_t base = 5000;
+    for (int i = 0; i < 4; i++) {
+        n += walk_encode(&r[i], base, bad + n, sizeof(bad) - n);
+        if (r[i].type == WALK_TIME) base = r[i].t_ms;
+    }
+    replay_run(bad, n, &(replay_opt_t){ .scene_ms = 1000 }, sink, NULL, &none);
+    assert(none.records == 1);                       // the age out of range never reaches the core
 
     // Other parameters give other decisions.
     replay(file_len, &(replay_opt_t){ .persist = 60 });
@@ -476,6 +701,7 @@ static void test_everything(void)
 {
     boot();
     walk(20, true);
+    rec_close();
     replay(file_len, &(replay_opt_t){ 0 });
     same_events();
     static const int want[] = { RP_FOLLOWER, RP_FOLLOWER_END, RP_KIND, RP_CFO_LINK, RP_MOVE, RP_LTE_MOVE, RP_LTE,
@@ -484,13 +710,94 @@ static void test_everything(void)
     assert(count(direct, ndirect, RP_JAM) == 2);
 }
 
+// Two addresses of one radio change, on the air together for `together` seconds, with a noisy level. The
+// device links on some runs; a replay must not link on any other.
+static void test_links(void)
+{
+    for (int together = 6; together <= 14; together += 4) {
+        int dev = 0, rep = 0;
+        for (int run = 0; run < 300; run++) {
+            rnd_state = 977u * (uint32_t)run + (uint32_t)together;
+            recording = false;
+            rec_open(WALK_SLOTS_MAX);
+            ndirect = 0;
+            dev_judge(0);
+            dc_init(&det);
+            det.scene_started_ms = T0;
+            recording = true;
+            walk_snapshot_det(&det, T0, put);
+            uint32_t gone = T0 + 40000 + rnd() % 5000, came = gone - (uint32_t)together * 1000u;
+            for (uint32_t t = T0; t < came + 30000; t += 700 + rnd() % 300) {
+                int noise = (int)(rnd() % 5) + (int)(rnd() % 5) - 4;
+                if (t < gone) sight(t, 1100, -60 + noise, DC_TRK_NONE, 1);
+                if (t >= came) sight(t + 20, 1101, -60 - noise, DC_TRK_NONE, 1);
+                if (t < gone - 9000 && (t / 700) % 7 == 0) dev_cfo(t + 30, 1100, 12000);
+                if (t >= came && (t / 700) % 7 == 0) dev_cfo(t + 40, 1101, 12010);
+            }
+            rec_close();
+            replay(file_len, &(replay_opt_t){ 0 });
+            bool d = count(direct, ndirect, RP_CFO_LINK) > 0, r = count(replayed, nreplayed, RP_CFO_LINK) > 0;
+            assert(d || !r);
+            dev += d;
+            rep += r;
+        }
+        printf("on air together %2d s: device linked %d, replay %d of 300\n", together, dev, rep);
+        assert(together == 6 ? dev - rep <= 15 : rep <= dev);
+        assert(together != 6 || dev > 50);
+    }
+}
+
+// Strangers around: `n` of them at a time, each for a minute, and one follower.
+static void crowd(uint32_t n, uint32_t minutes)
+{
+    rnd_state = 5;
+    boot();
+    for (uint32_t sec = 1; sec <= minutes * 60; sec++) {
+        uint32_t t = T0 + sec * 1000u;
+        jam_second(t, 12 + (int)(rnd() % 4), 0, -100);
+        for (uint32_t k = 0; k < n; k++) {
+            uint32_t who = 3000 + (sec + k * 60 / n) / 60 * n + k;
+            int level = -60 - (int)(who * 7 % 30) + (int)(rnd() % 7) - 3;
+            sight(t + 1 + k * 3, who, level, DC_TRK_NONE, 1);
+        }
+        if (sec > 90) sight(t + 900, FOLLOWER, -58 + (int)(rnd() % 7) - 3, DC_TRK_NONE, 1);
+    }
+    rec_close();
+}
+
+static uint32_t raised_at(const replay_ev_t *e, int n, uint32_t who)
+{
+    uint8_t id[6], h[6];
+    id_of(who, id);
+    walk_hash_id(SALT, id, h);
+    for (int i = 0; i < n; i++) if (e[i].type == RP_FOLLOWER && !memcmp(e[i].id, h, 6)) return e[i].t_ms;
+    return 0;
+}
+
+static void test_crowd(void)
+{
+    crowd(80, 8);
+    replay_sum_t sum = replay(file_len, &(replay_opt_t){ 0 });
+    uint32_t d = raised_at(direct, ndirect, FOLLOWER), r = raised_at(replayed, nreplayed, FOLLOWER);
+    assert(d && r && d / 45000 == r / 45000 && !sum.crowded && !sum.damaged);
+    printf("80 around: %.0f B/s\n", (double)file_len / (8 * 60));
+
+    crowd(250, 3);                                   // more than the detector's 96: size and reading only
+    sum = replay(file_len, &(replay_opt_t){ 0 });
+    assert(sum.crowded && !sum.damaged && !sum.skipped && sum.used == file_len && !pack.dropped);
+    printf("250 around: %.0f B/s\n", (double)file_len / (3 * 60));
+}
+
 int main(void)
 {
     test_codec();
-    test_thin();
     test_hash();
+    test_thin();
+    test_robust();
     test_walk();
     test_everything();
+    test_links();
+    test_crowd();
     printf("OK\n");
     return 0;
 }

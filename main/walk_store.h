@@ -16,7 +16,8 @@ void walk_store_arm(bool on);      // record from the next time the web UI close
 // Opened: stop and flush, done on return. Closed: start when armed; the main loop says so once the radio
 // tests are over.
 void walk_store_ui(bool open);
-void walk_store_put(const walk_rec_t *r);   // never blocks; drops when the buffer is full
+// Waits two ticks at most for another producer, never for flash; drops while the writer is behind.
+void walk_store_put(const walk_rec_t *r);
 // Not 0 while recording, and another value for each recording: a core writes its start state when it changes.
 uint32_t walk_store_session(void);
 void walk_store_status(uint32_t *bytes, uint32_t *dropped, bool *armed, bool *running);

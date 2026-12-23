@@ -82,11 +82,20 @@ static void sighting(replay_t *p, const dc_sighting_t *s, uint32_t t)
     }
 }
 
+// The record holds what the core held after the report, so it is taken as it is, not averaged in. And the
+// replay links only on a report on which the device linked: what thinning leaves out must not add links.
+// shortcut: a looser link rule tried here shows no new links; record every report when that is wanted.
 static void cfo(replay_t *p, const walk_rec_t *r)
 {
-    if (!dc_ingest_cfo(&p->det, (dc_radio_t)r->d.cfo.radio, r->d.cfo.id, r->d.cfo.cfo_hz, r->d.cfo.sigma_hz,
-                       r->t_ms)) return;
-    const dc_dev_t *d = dc_find(&p->det, r->d.cfo.id);
+    dc_dev_t *d = dc_find(&p->det, r->d.cfo.id);
+    if (!d) return;
+    d->has_cfo = false;
+    bool hold = !r->d.cfo.linked && !(d->flags & DC_F_LINKED);
+    if (hold) d->flags |= DC_F_LINKED;
+    bool linked = dc_ingest_cfo(&p->det, (dc_radio_t)r->d.cfo.radio, r->d.cfo.id, r->d.cfo.cfo_hz,
+                                r->d.cfo.sigma_hz, r->t_ms);
+    if (hold) d->flags &= (uint8_t)~DC_F_LINKED;
+    if (!linked) return;
     for (int i = 0; i < p->det.ndev; i++) {
         if (p->det.dev[i].heir == d - p->det.dev + 1) {
             emit(p, RP_CFO_LINK, r->t_ms, d->id, p->det.dev[i].id, 0, 0, 0);
@@ -173,8 +182,13 @@ static void trust(replay_t *p, const walk_rec_t *r)
 static void apply(replay_t *p, const walk_rec_t *r)
 {
     uint32_t t = r->t_ms;
-    // With another scene length the device's scene ends say nothing: close them on our own clock.
-    while (p->opt.scene_ms && p->t - p->det.scene_started_ms >= p->opt.scene_ms) {
+    // With another scene length the device's scene ends say nothing: close them on our own clock. After a
+    // few empty scenes nothing changes any more, so a jump in time costs no more than that.
+    for (int i = 0; p->opt.scene_ms && p->t - p->det.scene_started_ms >= p->opt.scene_ms; i++) {
+        if (i == 4) {
+            p->det.scene_started_ms = p->t;
+            break;
+        }
         uint32_t end = p->det.scene_started_ms + p->opt.scene_ms;
         dc_scene_tick(&p->det, end);
         judge(p, end);
@@ -217,17 +231,81 @@ static void apply(replay_t *p, const walk_rec_t *r)
     }
 }
 
+// What a file may claim is bounded before it reaches a core.
+#define DAY_MS 86400000u
+static bool in_range(const walk_rec_t *r)
+{
+    switch (r->type) {
+    case WALK_SIGHTING:
+    case WALK_PEER:
+        return (unsigned)r->d.sight.radio <= DC_RADIO_WIFI && r->d.sight.tracker_kind < DC_TRK_COUNT;
+    case WALK_CFO:       return r->d.cfo.radio <= DC_RADIO_WIFI;
+    case WALK_LTE:       return r->d.lte.op <= WALK_LTE_REBOOT && r->d.lte.left_ms <= DAY_MS && r->d.lte.max_ms <= DAY_MS;
+    case WALK_START_DET: return r->d.det.safe_left_ms <= DAY_MS && r->d.det.scene_age_ms <= DAY_MS;
+    case WALK_START_JAM: return r->d.jstart.left_ms <= DAY_MS && r->d.jstart.usual >= 0 && r->d.jstart.usual <= 1e6f;
+    default:             return true;
+    }
+}
+
+typedef struct { walk_rec_t r; int32_t at; uint32_t order; } item_t;
+
+static int by_time(const void *a, const void *b)
+{
+    const item_t *x = a, *y = b;
+    if (x->at != y->at) return x->at < y->at ? -1 : 1;
+    return x->order < y->order ? -1 : x->order > y->order;
+}
+
+static int by_id(const void *a, const void *b) { return memcmp(a, b, 6); }
+
+// The detector forgets the address heard longest ago to take in a new one: a loss when even that one was
+// heard within the 10 s after which it counts as silent.
+static bool evicts_a_present_one(const dc_state_t *s, const uint8_t id[6], uint32_t t)
+{
+    if (s->ndev < DC_MAX_DEVICES) return false;
+    for (int i = 0; i < s->ndev; i++) {
+        if (!memcmp(s->dev[i].id, id, 6) || (int32_t)(t - s->dev[i].last_seen_ms) > 10000) return false;
+    }
+    return true;
+}
+
 bool replay_run(const uint8_t *buf, size_t n, const replay_opt_t *opt, replay_sink_t sink, void *ctx,
                 replay_sum_t *sum)
 {
-    static const uint8_t header[WALK_HEADER_LEN] = WALK_MAGIC;
-    memset(sum, 0, sizeof(*sum));
-    if (memcmp(buf, header, n < WALK_HEADER_LEN ? n : WALK_HEADER_LEN)) return false;
-    if (n < WALK_HEADER_LEN) {
-        sum->cut = true;
-        return true;
-    }
+    static walk_read_t rd;
     static replay_t p;
+    memset(sum, 0, sizeof(*sum));
+    if (!walk_read_init(&rd, buf, n)) return false;
+
+    // First all of it, in the order of the file, which is the order the numbers were given in. Then by time:
+    // what thinning held back stands later in the file than it happened.
+    item_t *item = NULL;
+    size_t count = 0, room = 0, seen = 0;
+    walk_rec_t r;
+    uint32_t first = 0;
+    while (walk_read_next(&rd, &r)) {
+        if (!in_range(&r)) continue;
+        if (count == room) {
+            room = room ? room * 2 : 4096;
+            item_t *more = realloc(item, room * sizeof(*item));
+            if (!more) {
+                free(item);
+                return false;
+            }
+            item = more;
+        }
+        if (!count) first = r.t_ms;
+        item[count] = (item_t){ r, (int32_t)(r.t_ms - first), (uint32_t)count };
+        count++;
+    }
+    sum->used = rd.pos < n ? rd.pos : n;
+    sum->cut = rd.cut;
+    sum->damaged = rd.damaged;
+    sum->gaps = rd.gaps;
+    sum->skipped = rd.skipped;
+    sum->records = (uint32_t)count;
+    if (count) qsort(item, count, sizeof(*item), by_time);
+
     memset(&p, 0, sizeof(p));
     dc_init(&p.det);
     jam_init(&p.jam);
@@ -239,41 +317,31 @@ bool replay_run(const uint8_t *buf, size_t n, const replay_opt_t *opt, replay_si
     if (opt->close_dbm) p.det.rssi_close = (int8_t)opt->close_dbm;
     if (opt->scene_ms) p.det.scene_ms = opt->scene_ms;
 
-    static uint8_t seen[1u << 16][7];   // an open-addressing set of the addresses sighted
-    memset(seen, 0, sizeof(seen));
-    uint32_t first = 0;
-    sum->used = WALK_HEADER_LEN;
-    while (sum->used < n) {
-        walk_rec_t r;
-        int k = walk_decode(buf + sum->used, n - sum->used, &r);
-        if (k <= 0) {
-            sum->cut = k == 0;
-            sum->damaged = k < 0;
-            break;
-        }
-        sum->used += (size_t)k;
-        if (!sum->records++) {
-            first = p.t = p.expired_ms = r.t_ms;
-            p.det.scene_started_ms = r.t_ms;
-        }
-        if ((int32_t)(r.t_ms - p.t) > 0) {
-            if (p.alert) sum->alert_ms += r.t_ms - p.t;
-            p.t = r.t_ms;
-        }
-        if (r.type == WALK_SIGHTING && sum->addresses < 60000) {
-            uint32_t h = (uint32_t)r.d.sight.id[0] | (uint32_t)r.d.sight.id[1] << 8;
-            while (seen[h][6] && memcmp(seen[h], r.d.sight.id, 6)) h = (h + 1) & 0xFFFF;
-            if (!seen[h][6]) {
-                memcpy(seen[h], r.d.sight.id, 6);
-                seen[h][6] = 1;
-                sum->addresses++;
-            }
-        }
-        apply(&p, &r);
-        p.alert = p.nthreat || p.jammed || lte_has_anomaly(&p.lte);
-        for (int i = 0; i < DC_TRK_COUNT; i++) p.alert = p.alert || p.kind[i];
+    uint8_t (*ids)[6] = count ? malloc(count * 6) : NULL;
+    if (count && !ids) {
+        free(item);
+        return false;
     }
-    sum->duration_ms = p.t - first;
+    if (count) p.t = p.expired_ms = p.det.scene_started_ms = item[0].r.t_ms;
+    for (size_t i = 0; i < count; i++) {
+        const walk_rec_t *w = &item[i].r;
+        if ((int32_t)(w->t_ms - p.t) > 0) {
+            if (p.alert) sum->alert_ms += w->t_ms - p.t;
+            p.t = w->t_ms;
+        }
+        if (w->type == WALK_SIGHTING) {
+            memcpy(ids[seen++], w->d.sight.id, 6);
+            sum->crowded |= evicts_a_present_one(&p.det, w->d.sight.id, w->t_ms);
+        }
+        apply(&p, w);
+        p.alert = p.nthreat || p.jammed || lte_has_anomaly(&p.lte);
+        for (int k = 0; k < DC_TRK_COUNT; k++) p.alert = p.alert || p.kind[k];
+    }
+    if (seen) qsort(ids, seen, 6, by_id);
+    for (size_t i = 0; i < seen; i++) sum->addresses += !i || memcmp(ids[i], ids[i - 1], 6);
+    if (count) sum->duration_ms = (uint32_t)(item[count - 1].at - item[0].at);
+    free(ids);
+    free(item);
     return true;
 }
 
@@ -371,8 +439,14 @@ int main(int argc, char **argv)
     size_t n = fread(buf, 1, sizeof(buf), f);
     fclose(f);
 
+    if (n >= 4 && !memcmp(buf, "AEW1", 4)) {
+        fprintf(stderr, "%s: recorded by an older firmware, in a format this tool no longer reads. "
+                "Replay it with the source tree of that version.\n", path);
+        return 1;
+    }
+    walk_read_t rd;
     walk_rec_t first;
-    if (n > WALK_HEADER_LEN && walk_decode(buf + WALK_HEADER_LEN, n - WALK_HEADER_LEN, &first) > 0) {
+    if (walk_read_init(&rd, buf, n) && walk_read_next(&rd, &first)) {   // the first block's time
         s_first = first.t_ms;
         s_any = true;
     }
@@ -382,7 +456,14 @@ int main(int argc, char **argv)
         return 1;
     }
     if (sum.cut) printf("The file is cut off after byte %zu; replayed up to there.\n", sum.used);
-    if (sum.damaged) printf("Damaged record at byte %zu; replayed up to there.\n", sum.used);
+    if (sum.damaged || sum.gaps) {
+        printf("%u damaged and %u missing blocks were passed over; %u records that depended on them were dropped.\n",
+               (unsigned)sum.damaged, (unsigned)sum.gaps, (unsigned)sum.skipped);
+    }
+    if (sum.crowded) {
+        printf("More than %d addresses were around at once: the detector holds no more, so it forgot some of "
+               "them, here as on the device.\n", DC_MAX_DEVICES);
+    }
     if (!s_any) printf("No records.\n");
     printf("\n%u addresses (a device that changes its address counts more than once), %.1f min, "
            "%.1f min under alert, %u records\n",
