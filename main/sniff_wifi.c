@@ -6,6 +6,7 @@
 #include "pcap_capture.h"
 #include "drone_detect.h"
 #include "world_sensor.h"
+#include "finder.h"
 #include "esp_wifi.h"
 #include "esp_log.h"
 #include <string.h>
@@ -43,6 +44,8 @@ static void rx_cb(void *buf, wifi_promiscuous_pkt_type_t type)
         }
         pcap_capture_push(f, (uint16_t)(p->rx_ctrl.sig_len > 256 ? 256 : p->rx_ctrl.sig_len));
     }
+
+    finder_heard(DC_RADIO_WIFI, &f[10], p->rx_ctrl.rssi, p->rx_ctrl.channel);
 
     // A camera that has joined a network sends no beacons, but now and then another management frame.
     if (f[0] != 0x80 && f[0] != 0x50) world_sensor_on_wifi_sender(&f[10], p->rx_ctrl.rssi);

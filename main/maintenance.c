@@ -46,6 +46,8 @@
 #include "ble_companion.h"
 #include "wifi_uplink.h"
 #include "walk_store.h"
+#include "finder.h"
+#include "ring_tag.h"
 
 static const char *TAG = "aether-maint";
 
@@ -420,6 +422,8 @@ static esp_err_t api_status_get(httpd_req_t *req) {
                                                   cfg.airtime_adaptive,
                                                   js.jammed, detector_alert() != 0,
                                                   ss.lte_anomaly, drone_act);
+    uint32_t find_silent_s;
+    find_t find = finder_get(&find_silent_s);
     bool learn_keep;
     uint32_t learn_s = detector_learn_left_s(&learn_keep);
     uint32_t walk_bytes, walk_dropped;
@@ -436,7 +440,8 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         "\"jam_at_open\":%u,\"jam_on\":%u,\"learn_jam\":%u,\"learn_s\":%lu,\"learn_keep\":%u,\"learn_towers\":%u,"
         "\"alert_state\":\"%s\",\"companion_state\":\"%s\",\"companion_phones\":%u,"
         "\"pair_end\":\"%s\",\"pair_end_s\":%lu,"
-        "\"walk_armed\":%u,\"walk_running\":%u,\"walk_bytes\":%lu,\"walk_dropped\":%lu,\"walk_end\":\"%s\"}",
+        "\"walk_armed\":%u,\"walk_running\":%u,\"walk_bytes\":%lu,\"walk_dropped\":%lu,\"walk_end\":\"%s\",\"ring\":\"%s\","
+        "\"find\":{\"state\":%u,\"id\":\"%02x%02x%02x%02x%02x%02x\",\"heard\":%u,\"best\":%d,\"silent_s\":%lu}}",
         (unsigned long)uptime, (long long)epoch_s, (unsigned long)heap,
         (unsigned long)decoys_ble_rate(),
         (unsigned long)decoys_154_rate(),
@@ -457,7 +462,9 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         remote_alert_state(), ble_companion_state(), ble_companion_phones(), pair_end,
         (unsigned long)pair_end_s,
         (unsigned)walk_armed, (unsigned)walk_running, (unsigned long)walk_bytes, (unsigned long)walk_dropped,
-        walk_store_end());
+        walk_store_end(), ring_tag_state(), (unsigned)find.mode,
+        find.id[0], find.id[1], find.id[2], find.id[3], find.id[4], find.id[5],
+        (unsigned)find.heard, (int)find.best, (unsigned long)find_silent_s);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
 }
@@ -699,26 +706,81 @@ static esp_err_t api_threats_get(httpd_req_t *req) {
     return httpd_resp_sendstr(req, buf);
 }
 
+static bool json_id(const cJSON *root, uint8_t id[6]) {
+    const cJSON *it = cJSON_IsObject(root) ? cJSON_GetObjectItemCaseSensitive(root, "id") : NULL;
+    if (!cJSON_IsString(it) || !it->valuestring || strlen(it->valuestring) != 12) return false;
+    for (int i = 0; i < 6; i++) {
+        int hi = hexval(it->valuestring[i * 2]), lo = hexval(it->valuestring[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        id[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+static esp_err_t bad_id(httpd_req_t *req) {
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_status(req, "400 Bad Request");
+    return httpd_resp_sendstr(req, "{\"status\":\"bad id\"}");
+}
+
+// Find it: {"id","radio"} starts a search when the page closes, {"on":false} forgets it, and a ringing too.
+static esp_err_t api_find_post(httpd_req_t *req) {
+    char body[96];
+    if (recv_body(req, body, sizeof(body)) < 0) return httpd_resp_send_500(req);
+    cJSON *root = cJSON_Parse(body);
+    uint8_t id[6];
+    bool on = cJSON_IsObject(root) && cjson_get_bool(root, "on", true);
+    const cJSON *radio = cJSON_IsObject(root) ? cJSON_GetObjectItemCaseSensitive(root, "radio") : NULL;
+    bool wifi = cJSON_IsString(radio) && !strcmp(radio->valuestring, "wifi");
+    bool off = cJSON_IsObject(root) && !on;
+    bool ok = off || json_id(root, id);
+    cJSON_Delete(root);
+    if (!ok) return bad_id(req);
+    httpd_resp_set_type(req, "application/json");
+    if (off) {
+        finder_cancel();
+        ring_tag_forget();
+        return httpd_resp_sendstr(req, "{\"status\":\"off\"}");
+    }
+#if CONFIG_AETHER_STATUS_LED_NONE
+    httpd_resp_set_status(req, "409 Conflict");
+    return httpd_resp_sendstr(req, "{\"status\":\"This board has no status light to show the way with.\"}");
+#else
+    finder_ask(wifi ? DC_RADIO_WIFI : DC_RADIO_BLE, id);
+    return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
+#endif
+}
+
+// Make it ring: {"id"} of a tag on the radar, once the page is closed.
+static esp_err_t api_ring_post(httpd_req_t *req) {
+    char body[64];
+    if (recv_body(req, body, sizeof(body)) < 0) return httpd_resp_send_500(req);
+    cJSON *root = cJSON_Parse(body);
+    uint8_t id[6];
+    bool ok = json_id(root, id);
+    cJSON_Delete(root);
+    if (!ok) return bad_id(req);
+    httpd_resp_set_type(req, "application/json");
+    bool random_addr;
+    if (!detector_ring_target(id, &random_addr)) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "{\"status\":\"Aether does not know how to make this one ring, or it is gone.\"}");
+    }
+    if (!ring_tag_ask(id, random_addr)) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "{\"status\":\"Not possible just now. Try again in a few seconds.\"}");
+    }
+    return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
+}
+
 static esp_err_t api_allow_post(httpd_req_t *req) {
     char body[128];
     if (recv_body(req, body, sizeof(body)) < 0) return httpd_resp_send_500(req);
     cJSON *root = cJSON_Parse(body);
-    const cJSON *id_item = cJSON_IsObject(root) ? cJSON_GetObjectItemCaseSensitive(root, "id") : NULL;
-    if (!cJSON_IsString(id_item) || !id_item->valuestring || strlen(id_item->valuestring) != 12) {
-        cJSON_Delete(root);
-        httpd_resp_set_status(req, "400 Bad Request");
-        return httpd_resp_sendstr(req, "{\"status\":\"bad id\"}");
-    }
-    const char *p = id_item->valuestring;
     uint8_t id[6];
-    for (int i = 0; i < 6; i++) {
-        int hi = hexval(p[i * 2]), lo = hexval(p[i * 2 + 1]);
-        if (hi < 0 || lo < 0) {
-            cJSON_Delete(root);
-            httpd_resp_set_status(req, "400 Bad Request");
-            return httpd_resp_sendstr(req, "{\"status\":\"bad id\"}");
-        }
-        id[i] = (uint8_t)((hi << 4) | lo);
+    if (!json_id(root, id)) {
+        cJSON_Delete(root);
+        return bad_id(req);
     }
     bool on = cjson_get_bool(root, "on", true); // default add
     cJSON_Delete(root);
@@ -1302,6 +1364,8 @@ static void http_start(void)
         { .uri = "/api/ota",    .method = HTTP_POST, .handler = api_ota_post },
         { .uri = "/api/threats", .method = HTTP_GET,  .handler = api_threats_get },
         { .uri = "/api/allow",   .method = HTTP_POST, .handler = api_allow_post },
+        { .uri = "/api/find",    .method = HTTP_POST, .handler = api_find_post },
+        { .uri = "/api/ring",    .method = HTTP_POST, .handler = api_ring_post },
         { .uri = "/api/safe",    .method = HTTP_POST, .handler = api_safe_post },
         { .uri = "/api/radar",   .method = HTTP_GET,  .handler = api_radar_get },
         { .uri = "/api/threatlog", .method = HTTP_GET, .handler = api_threatlog_get },
@@ -1346,6 +1410,7 @@ static void back_to_sensing(void)
     world_sensor_set_frozen(false);
     jam_detect_set_paused(false);
     detector_set_paused(false);
+    finder_page(false);
     ble_companion_set_page_open(false);   // pairing mode, if asked for, starts now
     wifi_uplink_hold(false);   // sniffing is back: waiting alerts may leave now
 }
@@ -1362,6 +1427,7 @@ bool webui_start(void)
     s_jam_at_open = config_get()->jam_detect_enabled && jam_detect_alert();
     jam_detect_set_paused(true);
     detector_set_paused(true);
+    ring_tag_cut();   // before the scan is stopped: the end of a link starts it again
     s_close_requested = false;   // one that came in as BOOT closed the page must not close this one
 
     // Give the SoftAP uncontested RF on the C6's single 2.4 GHz radio.
@@ -1404,6 +1470,7 @@ bool webui_start(void)
     }
     // Only now that the page is up: after a failed start a recording goes on, and a test still waits.
     walk_store_ui(true);     // the recording ends here, with the walk's last records
+    finder_page(true);
     sentinel_tests_cut();    // their answer cannot be heard any more
     return true;
 }

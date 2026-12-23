@@ -33,6 +33,8 @@ void     detector_begin_safe(void);
 // Seconds left of the learning window, 0 when it is closed; `keep`: it also stores what it trusts.
 uint32_t detector_learn_left_s(bool *keep);
 void     detector_set_paused(bool paused);   // while the web page is open: the window stands still
+// Whether this device can be asked to play its sound, and the kind of address to reach it by.
+bool     detector_ring_target(const uint8_t id[6], bool *random_addr);
 void     detector_hint_macro_move(void);
 void     detector_report_ap(const uint8_t bssid[6], int8_t rssi);   // a beacon; from any task
 void     detector_wifi_busy(void);   // Wi-Fi is on one channel for something else: this scene hears too few beacons

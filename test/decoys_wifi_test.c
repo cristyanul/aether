@@ -58,6 +58,8 @@ static void xTaskCreate(void (*f)(void *), const char *n, int stack, void *a, in
 static aether_cfg_t cfg;
 aether_cfg_t *config_get(void) { return &cfg; }
 bool remote_alert_listening(void) { return listening; }
+static uint8_t wanted_channel;
+uint8_t finder_channel(void) { return wanted_channel; }
 bool jam_detect_alert(void) { return false; }
 bool detector_alert(void) { return false; }
 bool sentinel_lte_anomaly(void) { return false; }
@@ -102,6 +104,13 @@ int main(void)
     run(20000);
     for (int ch = 1; ch <= 13; ch++) assert(heard_ms[ch] > 0);
     listening = false;
+
+    // A search stays with its device about half of the time, and every channel is still heard.
+    wanted_channel = 9;
+    run(600000);
+    assert(heard_ms[9] > 270000 && heard_ms[9] < 330000);
+    for (int ch = 1; ch <= 13; ch++) assert(heard_ms[ch] > 0);
+    wanted_channel = 0;
 
     // The web page's access point stays on its channel, and a join under way is left alone.
     mode = WIFI_MODE_APSTA;

@@ -117,7 +117,7 @@ python3 -m esptool --chip esp32s3 -p PORT -b 460800 \
 
 While the page is open, the C6 **does not sense**. The S3 keeps scanning.
 
-Lights: breathing green is normal, blue is the web page, pulsing red and purple is an alert (follower, tower or drone), a fast red double blink is jamming.
+Lights: breathing green is normal, blue is the web page, pulsing red and purple is an alert (follower, tower or drone), a fast red double blink is jamming. White flashes or dim violet: a search is running (see [Find it and make it ring](#find-it-and-make-it-ring)).
 
 **"I'm safe"** on the page tells Aether that what is around you now is normal. Press it at home, close the page, and stay where you are. For 3 minutes, devices close to you are learned as yours. Towers are learned for as long, and longer if the S3 has not finished a scan by then (one hour at most). A device that changes its address stays trusted only until the change or a restart, unless Aether can follow it to the new one. After every start Aether also trusts close devices for 3 minutes, for that session only.
 
@@ -125,15 +125,28 @@ Lights: breathing green is normal, blue is the web page, pulsing red and purple 
 
 ## What it does
 
-- **Followers.** A Bluetooth device, or a phone searching for Wi-Fi, that stays close while your surroundings change. Aether notices that your surroundings change, not that you move. While the devices and cell towers around you stay the same, nothing is flagged. In a busy place (café, station), people passing by look like movement, and a device that stays near you can be flagged. Even in a quiet place, a few devices that come and go can be enough.
+- **Followers.** A Bluetooth device, or a phone searching for Wi-Fi, that stays close while your surroundings change. Aether notices that your surroundings change, not that you move. Where three or more Wi-Fi access points are in range, they decide whether you are in the same place; elsewhere the devices around you do. While the devices and cell towers around you stay the same, nothing is flagged. In a busy place (café, station), people passing by look like movement, and a device that stays near you can be flagged. Even in a quiet place, a few devices that come and go can be enough.
+- **How sure it is.** An alert and the radar say "may be", "likely" or "very likely" following you, and why: how long, through how many moves, away from its owner, getting closer.
 - **Tracking tags.** AirTag and other Find My tags, Samsung SmartTag, Tile and Google Find My Device tags are counted by kind, against the number you usually have around you.
 - **Cell towers** (needs S3). Flags an unusually strong new tower, a tower whose area code does not fit, and a tower that stays with you across several moves. A fake tower (also called "IMSI catcher" or "Stingray") can look like this. So can an ordinary new tower.
 - **Drones.** Remote ID (the identification that many drones broadcast) over Bluetooth and Wi-Fi, DJI DroneID, known drone network names, and with the S3, strong video signals around 2.4 GHz and ELRS remote control links on 2.4 GHz.
+- **Recording devices.** Police body cameras, plate readers, street microphones ("sure"), camera glasses, surveillance and action cameras ("likely"), by the maker's number in what they send. Only the sure ones raise an alert, unless you choose otherwise. The maker's number says who made it, not that it records.
 - **Fake access points.** An open network that copies the name of a protected one, or a protected network that suddenly shows up open.
 - **Jamming.** Someone drowning the 2.4 GHz band so that devices cannot talk.
 - **Records.** A list of events with time, export as CSV, GeoJSON, KML, WiGLE CSV, TAK CoT and JSON lines, and a short capture of Wi-Fi management frames (PCAPng). These files can show where you were and what was near you. Do not publish them.
 
 The LTE scanner covers three frequency bands for the region you choose (Europe, North America or Asia-Pacific). While it knows no tower, for example on the first start or in another region, the first complete result takes about 14 minutes (simulation, not measured).
+
+---
+
+## Find it and make it ring
+
+Tap a device on the "Threat Radar".
+
+- **Find it.** Press "Find it" and close the page. The light on Aether flashes white, faster the stronger the signal. Dim violet means that it is not heard right now. Walk slowly and turn around: your body blocks the signal. Sensing goes on. Press BOOT to end; a search also ends 15 minutes after the device was last heard. Recording devices have the same button.
+- **Make it ring.** Only for a tag of Apple's or Google's network that is away from its owner. Aether connects to it once the page is closed and asks it to play its sound. The page says how it went when you open it again. **Whoever put the tag there may hear it too. If you do not feel safe, go to a public place or to the police first.** Aether transmits for this, also in Silent Sensor. Samsung and Tile tags are not supported.
+
+Neither was tried with a real tag.
 
 ---
 
@@ -153,6 +166,7 @@ In **Silent Sensor**, Aether sends nothing on its own. It still transmits for th
 - the **web page**: Aether's own Wi-Fi network, named `Aether-XXXX` unless you change it, while the page is open
 - the **phone companion**, if on: a Bluetooth advertisement about once a second once a phone is paired
 - **alerts over Wi-Fi**, if set up: Aether joins your network for a few seconds to send them
+- **"Make it ring"**: a Bluetooth connection to that one tag, for up to about a minute
 
 The S3 does not transmit in Silent Sensor. In Privacy Cloak and Full Crowd it sends Bluetooth decoys on 2.4 GHz (2402 to 2480 MHz, gain index 10 at most) while the switch "S3 2.4 GHz ISM TX" is on; in Reactive Cloak only during an alert. The two radio tests on the page ("Bistatic Ping", "RF Self-Test") also transmit; they are refused in Silent Sensor.
 
@@ -211,7 +225,8 @@ Nobody has run this version on the boards. Test in this order. Each step is writ
 5. The S3 hears Bluetooth devices ("CFO listening" on the page).
 6. No jamming alarm on a quiet day.
 7. A recorded walk, to check follower detection.
-8. Alerts and the phone companion, if you use them.
+8. "Find it" and "Make it ring", with a tag of your own.
+9. Alerts and the phone companion, if you use them.
 
 ---
 
@@ -222,6 +237,8 @@ The detection code is plain C without any chip code, so it runs on a computer. I
 ```bash
 ./test/run_host_tests.sh
 ```
+
+`python3 tools/check_ids.py` downloads the public lists of maker numbers (IEEE and Bluetooth SIG) and checks every number that Aether goes by against them.
 
 `tools/s3_core_test.sh` runs the S3's fast signal code in an emulator (needs Docker).
 

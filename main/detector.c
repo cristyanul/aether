@@ -5,6 +5,7 @@
 #include "events.h"
 #include "remote_alert.h"
 #include "walk_store.h"
+#include "finder.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -174,6 +175,17 @@ void detector_hint_macro_move(void)
     }
 }
 
+// Called with the lock held, when an address was found to go on under a new one.
+static void follow_search(void)
+{
+    uint32_t silent_s;
+    find_t f = finder_get(&silent_s);
+    const dc_dev_t *d = f.mode == FIND_RUNNING ? dc_find(&s_state, f.id) : NULL;
+    if (!d || d->radio != f.radio || !d->heir) return;
+    while (d->heir) d = &s_state.dev[d->heir - 1];
+    finder_moved(d->id);
+}
+
 void detector_report_cfo(dc_radio_t radio, const uint8_t id[6], int32_t cfo_hz, uint16_t sigma_hz)
 {
     if (!s_lock || !id) return;
@@ -189,8 +201,19 @@ void detector_report_cfo(dc_radio_t radio, const uint8_t id[6], int32_t cfo_hz, 
             memcpy(r.d.cfo.id, id, 6);
             walk_store_put(&r);
         }
+        if (linked) follow_search();
         xSemaphoreGive(s_lock);
     }
+}
+
+bool detector_ring_target(const uint8_t id[6], bool *random_addr)
+{
+    if (!s_lock || xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) != pdTRUE) return false;
+    const dc_dev_t *d = dc_find(&s_state, id);
+    bool ok = d && dc_can_ring(d->radio, d->tracker_kind, d->separated);
+    if (ok) *random_addr = d->random_addr;
+    xSemaphoreGive(s_lock);
+    return ok;
 }
 
 void detector_shift_cfo(int32_t delta_ppb)

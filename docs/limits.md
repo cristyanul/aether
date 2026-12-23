@@ -80,13 +80,38 @@ In quiet air the page's "CFO listening" share should be about 25 % (39 % of 67 %
 - Trust learned just after a start can be lost in a crowd: half of the 384 places are for trusted devices and for those that stayed with you, and the trusted ones not heard for longest go first.
 - Among 250 devices around, a follower was found in 95 to 100 % of runs, with strangers who stay 25, 40 or 60 s (simulation, `test/detect_core_test.c`, 20 runs each). If it is heard in only 5 of 100 seconds, in about 90 % (one-time simulation). If about 200 or more are around and nearly all of them close, it can be missed.
 - A stranger who stays close to you through 3 changes of surroundings is flagged like a follower. In a crowd this now happens more often, because Aether no longer forgets these people: with 80 around, of whom 15 % stay 2 to 5 minutes, up to 23 in 10 minutes instead of up to 12 (one-time simulation).
-- Somebody can make the surroundings look unchanged by sending fixed addresses nearby. A follower is then not found. What you can notice is only silence: no follower and no trace of one, although you moved through busy, different places. With the S3, a move that changes the cell towers still counts as a change of surroundings.
+- Where at least 3 Wi-Fi access points are heard at both ends of a window, they decide whether you moved. A train or a bus with several access points of its own therefore looks like one place, and a follower on it is found later. With the S3, a change of cell towers still counts as a move. With fewer access points, only the devices around you count, as before.
+- Somebody can make the surroundings look unchanged by sending fixed addresses or access point names nearby. A follower is then not found. What you can notice is only silence: no follower and no trace of one, although you moved through busy, different places. With the S3, a move that changes the cell towers still counts as a change of surroundings.
 - When many devices are flagged at once, the page shows the 20 most important and says how many there are. The log and the alerts take the most important first: 10 at once, then one every 6 s. Trackers and other devices take turns, because a tracker kind is easily faked. Followers that stopped being flagged before their turn are counted under "Event timeline".
 - After a long time of following, a device that goes away and returns within about 20 minutes is shown on the page at once, but not logged or alerted a second time.
 - Somebody who sends many made-up addresses (50 new ones a second) does not hide a follower that was already near you in two scenes of 45 s (same test). One that comes during such a flood can be missed.
 - Tapping "Trust" on a device that has already left the table stores it as a fixed address, even if it changes.
 - After a restart of the C6, one decoy of its own S3 may be counted once.
 - Other Aether devices count your decoys as devices. Only your own C6 ignores them.
+
+### How sure an alert is
+
+"Likely" means that the device stayed through 3 moves. "Very likely" means twice as many, or a tag away from its owner. These are rules, not measured probabilities. "Getting closer" compares the signal with the one 45 to 90 s before, by 6 dB or more; a body in between changes it as much.
+
+### Recording devices
+
+- They are recognised by the maker's number in a Bluetooth advertisement or a Wi-Fi address, or by a network name. Each number was checked against the public lists (`tools/check_ids.py`). The number names the maker: it does not say that the device is recording, or that it is a camera at all. Meta's number also covers headsets.
+- Anyone can send such a number, so an alert can be faked.
+- A camera that sends nothing, or uses a radio module of another maker, is not seen. A camera that has joined a Wi-Fi network is mostly silent in the frames Aether reads. Many plate readers use ordinary modules or only the mobile network.
+- The page shows one line per maker, the one heard last. An alert comes once per maker, again when nothing of that maker was heard for 10 minutes.
+- Your own camera or glasses count too.
+- No such device was tested.
+
+### Find it, make it ring
+
+- "Find it" follows the signal strength only. Walls, bodies and reflections change it by 10 dB and more, so the light can speed up while you walk away.
+- The device must keep its address. A phone changes it every few minutes; with the S3, Aether tries to follow it to the new one. A tag away from its owner keeps its address for about a day.
+- During a search for a Wi-Fi device, the C6 stays on that device's channel about half of the time and hears less on the others (simulation, `test/decoys_wifi_test.c`).
+- While a search runs, the light does not show alerts. Alerts by Wi-Fi or phone still go out.
+- "Make it ring" knows three ways: the common format of the IETF draft, an older one of Apple's network, and the AirTag's own. The last two come from the AirGuard project. A tag refuses when its owner is near, and a tag whose speaker was removed stays silent.
+- "The tag took the request" does not prove that it was heard.
+- Aether uses a new random address for each connection. The Bluetooth scan stops for up to 15 s while it connects, and a paired phone is disconnected for about a minute.
+- A fake tag cannot pair with Aether over this link: requests to pair are ignored (reading of the code, not tried).
 
 ### Cell towers
 
@@ -202,7 +227,7 @@ Off by default. **Its pairing security has had no independent review.**
 
 ### Records
 
-- The event list holds 32 entries, of which drones and false access points at most 8 each. For those two, more than 4 in a short time are dropped (then one per 2 minutes) and counted.
+- The event list holds 40 entries, of which drones, false access points and recording devices at most 8 each. For those three, more than 4 in a short time are dropped (then one per 2 minutes) and counted.
 - There is no clock. Times come from your phone when you open the page. A jam that starts within a minute of an earlier one gets the later time of writing.
 - Without a restart, the uptime and the clock on the page jump back after 45 to 50 days (event times after 45, the uptime after 49.7).
 - A walk recording starts without the device's history, and repeated sightings are thinned. A replay can judge a borderline case differently from the device.

@@ -30,6 +30,13 @@ typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE
 #define DC_F_REPORTED 0x80u  // dc_report handed this follower out; kept while only its level goes up and down
 
 // One stored trust-list entry. Also the NVS layout.
+// A tag that may play its sound for a stranger: away from its owner, and of a network with a known way.
+static inline bool dc_can_ring(uint8_t radio, uint8_t kind, uint8_t away)
+{
+    return radio == DC_RADIO_BLE && away &&
+           (kind == DC_TRK_APPLE_FINDMY || kind == DC_TRK_GOOGLE_FMDN || kind == DC_TRK_OTHER);
+}
+
 typedef struct { uint8_t id[6]; uint8_t user; } dc_allow_ent_t;   // user 1 = the user tapped Trust
 
 typedef struct {

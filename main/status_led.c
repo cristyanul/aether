@@ -1,4 +1,5 @@
 #include "status_led.h"
+#include "finder.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -66,6 +67,15 @@ static void led_task(void *arg)
             bool on = (phase < 3) || (phase >= 5 && phase < 8);
             set_rgb(on ? 220 : 0, 0, 0);
             vTaskDelay(pdMS_TO_TICKS(50));
+            break;
+        }
+        case LED_STATE_FIND: {
+            uint16_t every = finder_blink_ms();
+            if (!every) { set_rgb(3, 0, 6); vTaskDelay(pdMS_TO_TICKS(100)); break; }
+            set_rgb(60, 60, 60);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            set_rgb(0, 0, 0);
+            vTaskDelay(pdMS_TO_TICKS(every - 50));
             break;
         }
         case LED_STATE_MAINTENANCE: set_rgb(0,  0, 20); vTaskDelay(pdMS_TO_TICKS(250)); break;

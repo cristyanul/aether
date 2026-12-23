@@ -34,6 +34,7 @@
 #include "config.h"
 #include "detector.h"
 #include "jam_detect.h"
+#include "ring_tag.h"
 #include "sentinel_uart.h"
 #include "world_sensor.h"
 
@@ -431,6 +432,13 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 static void tick_on_host(struct ble_npl_event *ev)
 {
     (void)ev;
+    if (ring_tag_busy()) {   // it needs the one link there is; a phone comes back by itself afterwards
+        if (s_conn != BLE_HS_CONN_HANDLE_NONE) drop(s_conn);
+        if (s_adv != COMP_OFF) adv_stop();
+        if (s_linking && now_ms() - s_linking_ms >= 2000) s_linking = false;
+        xSemaphoreGive(s_ticked);
+        return;
+    }
     if (s_pair_asked) {
         s_pair_asked = false;
         comp_arm(&s_comp);
@@ -559,6 +567,7 @@ const char *ble_companion_pair_end(uint32_t *age_s)
 
 void ble_companion_set_page_open(bool open) { s_page_open = open; }
 void ble_companion_pair(void)               { s_pair_asked = true; }
+bool ble_companion_idle(void) { return s_conn == BLE_HS_CONN_HANDLE_NONE && s_adv == COMP_OFF && !s_linking; }
 bool ble_companion_linked(void)             { return s_authed; }
 unsigned ble_companion_phones(void)         { return s_phones; }
 
@@ -574,6 +583,7 @@ void ble_companion_pair(void) {}
 bool ble_companion_forget_all(void) { return false; }
 const char *ble_companion_state(void) { return "off"; }
 const char *ble_companion_pair_end(uint32_t *age_s) { *age_s = 0; return ""; }
+bool ble_companion_idle(void) { return true; }
 bool ble_companion_linked(void) { return false; }
 unsigned ble_companion_phones(void) { return 0; }
 

@@ -140,6 +140,18 @@ This is a roadmap. Entries marked `[x] Implemented` keep their original plan tex
 
 ---
 
+## 5a. Ideas taken from SquachWatch — `[x] Implemented`
+
+Written anew: that project is GPL-3, and none of its code or tables is used here.
+
+- Movement judged by the Wi-Fi access points around (`main/place_core.{h,c}`)
+- Alerts that say how sure they are and why (`main/detect_core.c`, `main/alert_core.c`)
+- Recording devices by maker, in three grades (`main/recorder_id.{h,c}`, `tools/check_ids.py`)
+- "Find it" by the status light (`main/find_core.{h,c}`, `main/finder.{h,c}`)
+- "Make it ring" for tags away from their owner (`main/ring_core.{h,c}`, `main/ring_tag.{h,c}`)
+
+---
+
 ## 6. Suggested Phased Roadmap
 
 | Phase | Features | Primary Files / Hardware | Complexity | Why Now |

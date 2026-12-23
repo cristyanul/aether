@@ -259,6 +259,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('sta_ssid').addEventListener('input', e => e.target.setCustomValidity(
         new TextEncoder().encode(e.target.value).length > 32 ? 'The network name is longer than 32 bytes' : ''));
     document.getElementById('btn-pair').addEventListener('click', pairPhone);
+    document.getElementById('btn-seek-off').addEventListener('click', () => askSeek('/api/find', { on: false }));
     document.getElementById('btn-forget').addEventListener('click', forgetPhones);
 
     document.getElementById('config-form').addEventListener('submit', async (e) => {
@@ -524,6 +525,8 @@ async function fetchStatus() {
         jamEl.className = st.jam_at_open ? 'jam-status-alert' : '';
         showLearning(st);
         showWalk(st);
+        document.getElementById('seek-note').textContent = seekError || seekText(st);
+        document.getElementById('btn-seek-off').hidden = !(st.find?.state === 1 || st.ring === 'asked');
         document.getElementById('alert-state').textContent = ALERT_STATES[st.alert_state] || 'None';
         document.getElementById('companion-state').textContent = COMPANION_STATES[st.companion_state] || 'Off';
         document.getElementById('companion-phones').textContent = st.companion_phones || 0;
@@ -632,6 +635,60 @@ function showBlip(d) {
     btn.textContent = isThreat ? 'Trust (ignore)' : 'Untrust';
     btn.onclick = () => setAllow(d.id, isThreat);   // threat/peer -> trust; trusted -> untrust
     el.appendChild(btn);
+    if (!isPeer) el.appendChild(findButton(d.id, d.radio));   // a peer's report does not say on which radio
+    if (d.ring) {
+        const ring = document.createElement('button');
+        ring.className = 'btn';
+        ring.textContent = 'Make it ring';
+        ring.onclick = () => askRing(d.id);
+        el.appendChild(ring);
+    }
+}
+function findButton(id, radio) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn';
+    b.textContent = 'Find it';
+    b.onclick = () => askSeek('/api/find', { id: id, radio: radio });
+    return b;
+}
+async function askSeek(url, body) {
+    let said = '';
+    try {
+        const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body) });
+        const r = await res.json().catch(() => null);
+        if (!res.ok) said = r?.status ?? ('Error ' + res.status);
+    } catch (e) {
+        said = 'Offline — could not reach Aether.';
+    }
+    seekError = said;
+    fetchStatus();
+}
+function askRing(id) {
+    if (confirm('Ask this tag to play its sound once this page is closed?\n\nWhoever put it there may hear it too. ' +
+        'If you do not feel safe, go to a public place or to the police first.\n\nAether connects to the tag for this, ' +
+        'so it transmits, also in Silent.')) askSeek('/api/ring', { id: id });
+}
+let seekError = '';
+const RING_TEXTS = {
+    asked: 'Close this page: Aether then asks the tag to ring.',
+    connecting: 'The tag is being asked to ring.', asking: 'The tag is being asked to ring.', playing: 'The tag is playing its sound.',
+    done: 'The tag took the request to play its sound.',
+    not_found: 'The tag did not answer: it is out of reach, or it has a new address. Find it on the radar again.',
+    unsupported: 'This tag knows none of the ways Aether can ask.',
+    refused: 'The tag refused: it does not play for others while its owner is near.',
+    lost: 'The link to the tag ended before it said that it played.'
+};
+// What was asked for on this page and how the last search or ringing went.
+function seekText(st) {
+    const f = st.find || {}, out = [];
+    if (f.state === 1) out.push('Close this page to find ' + fmtMac(f.id) + ': the light on Aether flashes white, faster the closer you are. ' +
+        'Dim violet: not heard right now. Press BOOT to end.');
+    if (f.state > 1) out.push('Search for ' + fmtMac(f.id) + ': ' + (f.heard
+        ? 'strongest signal ' + f.best + ' dBm, last heard ' + ago(f.silent_s) + '.' : 'it was not heard.'));
+    if (RING_TEXTS[st.ring]) out.push(RING_TEXTS[st.ring]);
+    return out.join(' ');
 }
 const ALLOW_NOTES = {
     ok: '',
@@ -1156,10 +1213,14 @@ async function fetchWorld() {
         const recorders = d.recorders || [];
         document.getElementById('recorder-count').textContent = recorders.length;
         document.getElementById('recorder-table').innerHTML =
-            '<tr><th>what</th><th>maker</th><th>certainty</th><th>dBm</th><th>heard</th></tr>' +
-            (recorders.length ? '' : '<tr><td colspan="5" style="color:#a1a1aa;">None heard.</td></tr>') +
+            '<tr><th>what</th><th>maker</th><th>certainty</th><th>dBm</th><th>heard</th><th></th></tr>' +
+            (recorders.length ? '' : '<tr><td colspan="6" style="color:#a1a1aa;">None heard.</td></tr>') +
             recorders.map(r => '<tr><td>' + esc(r.what) + '</td><td>' + esc(r.maker) + '</td><td>' + esc(r.sure) +
-                '</td><td>' + r.rssi + '</td><td>' + ago(r.age_s) + '</td></tr>').join('');
+                '</td><td>' + r.rssi + '</td><td>' + ago(r.age_s) + '</td><td></td></tr>').join('');
+        // The row's button is added here, not written as text: its id and radio never pass through HTML.
+        document.getElementById('recorder-table').querySelectorAll('tr').forEach((tr, i) => {
+            if (i && recorders[i - 1]) tr.lastElementChild.appendChild(findButton(recorders[i - 1].id, recorders[i - 1].radio));
+        });
 
         const dc = document.getElementById('drone-count');
         if (dc) dc.textContent = drones.length;
