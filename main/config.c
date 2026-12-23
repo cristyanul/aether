@@ -65,6 +65,9 @@ void config_sanitize(aether_cfg_t *c)
     c->softap_ssid[sizeof(c->softap_ssid) - 1] = '\0';
     c->softap_pass[sizeof(c->softap_pass) - 1] = '\0';
     c->alert_webhook[sizeof(c->alert_webhook) - 1] = '\0';
+    c->sta_ssid[sizeof(c->sta_ssid) - 1] = '\0';
+    c->sta_pass[sizeof(c->sta_pass) - 1] = '\0';
+    if (!c->sta_ssid[0]) c->sta_pass[0] = '\0';
     if (c->posture > 3) c->posture = 0;
     if (c->lte_region > 2) c->lte_region = 0;
 }
@@ -169,6 +172,10 @@ static void config_load_keys(nvs_handle_t h)
     load_bool(h, "alrt_en", &s_cfg.alert_enabled);
     n = sizeof(s_cfg.alert_webhook);
     nvs_get_str(h, "alrt_url", s_cfg.alert_webhook, &n);
+    n = sizeof(s_cfg.sta_ssid);
+    nvs_get_str(h, "sta_ssid", s_cfg.sta_ssid, &n);
+    n = sizeof(s_cfg.sta_pass);
+    nvs_get_str(h, "sta_pass", s_cfg.sta_pass, &n);
     load_bool(h, "sent_en", &s_cfg.sentinel_enabled);
     load_bool(h, "s3_tx",   &s_cfg.s3_ism_tx_enabled);
     load_bool(h, "air_adp", &s_cfg.airtime_adaptive);
@@ -296,6 +303,8 @@ esp_err_t config_save(void)
     KEEP(nvs_set_str(h, "pass",     s_cfg.softap_pass));
     KEEP(nvs_set_u8 (h, "alrt_en",  s_cfg.alert_enabled));
     KEEP(nvs_set_str(h, "alrt_url", s_cfg.alert_webhook));
+    KEEP(nvs_set_str(h, "sta_ssid", s_cfg.sta_ssid));
+    KEEP(nvs_set_str(h, "sta_pass", s_cfg.sta_pass));
     KEEP(nvs_set_u8 (h, "sent_en",  s_cfg.sentinel_enabled));
     KEEP(nvs_set_u8 (h, "s3_tx",    s_cfg.s3_ism_tx_enabled));
     KEEP(nvs_set_u8 (h, "air_adp",  s_cfg.airtime_adaptive));

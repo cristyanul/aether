@@ -207,6 +207,20 @@
                             <label>Alert webhook URL (ntfy / Slack / any)</label>
                             <input type="text" id="alert_webhook" maxlength="127" placeholder="https://ntfy.sh/your-topic">
                         </div>
+                        <h3 style="margin-top: 1rem; margin-bottom: 0.5rem; color: #a1a1aa; font-size: 0.9rem;">Wi-Fi for alerts (home network or phone hotspot)</h3>
+                        <p id="sta-hint" style="margin-bottom:0.75rem;color:#a1a1aa;font-size:0.78rem;">2.4 GHz only. Aether joins this network for a few seconds when it has something to send, and does not sense Wi-Fi in that time. It transmits then, also in Silent. Hidden networks are not supported.</p>
+                        <p style="margin-bottom:0.75rem;color:#a1a1aa;font-size:0.78rem;">Phone hotspot: Keep the hotspot switched on and set to 2.4 GHz (iPhone: Maximize Compatibility).</p>
+                        <div class="input-group">
+                            <label for="sta_ssid">Network name</label>
+                            <input type="text" id="sta_ssid" maxlength="32" aria-describedby="sta-hint">
+                        </div>
+                        <div class="input-group">
+                            <label for="sta_pass">Network password</label>
+                            <input type="password" id="sta_pass" autocomplete="new-password" minlength="8" maxlength="64" title="8 to 63 characters, or 64 hex digits">
+                        </div>
+                        <button type="button" class="btn" id="btn-alert-test" aria-describedby="alert-test-note">Send test alert</button>
+                        <p id="alert-test-note" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;">Aether sends it after this page is closed. Save the configuration first.</p>
+                        <p id="alert-test-status" role="status" style="margin-bottom:0.75rem;color:#a1a1aa;font-size:0.78rem;min-height:1em;"></p>
                         <div class="input-group">
                             <label>LTE Band Region (S3 Sentinel)</label>
                             <select id="lte_region">
@@ -232,6 +246,7 @@
                 <div class="stat-row"><span>Wi-Fi probes</span><span class="stat-value" id="stat-wifi">0/s</span></div>
                 <div class="stat-row"><span>AWDL (AirDrop)</span><span class="stat-value" id="stat-awdl">0/s</span></div>
                 <div class="stat-row"><span>RF Jam Detect</span><span id="jam-status">Paused</span></div>
+                <div class="stat-row"><span>Last alert</span><span id="alert-state">None</span></div>
                 <div class="stat-row"><span>RF Mode</span><span class="stat-value" id="stat-airtime">normal</span></div>
                 <div class="stat-row"><span>Swarm Intel RX</span><span class="stat-value" id="stat-swarm-intel">0</span></div>
 

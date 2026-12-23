@@ -53,6 +53,27 @@ static void test_passwords(void) {
     CHECK(!web_password_wpa2(""));
 }
 
+static void test_alert_network(void) {
+    static const char *const OPEN = "This network needs a password. Open networks are not used for alerts.";
+    static const char *const LEN = "Alert Wi-Fi password must be 8 to 63 characters, or 64 hex digits";
+    char p[66];
+    CHECK(web_sta_error("Home", "12345678", "") == NULL);
+    CHECK(web_sta_error("Home", "", "Home") == NULL);                    // empty keeps the stored one
+    CHECK(strcmp(web_sta_error("Home", "", ""), OPEN) == 0);
+    CHECK(strcmp(web_sta_error("Other", "", "Home"), OPEN) == 0);
+    CHECK(web_sta_error("", "", "Home") == NULL);                        // an emptied name clears both
+    CHECK(web_sta_error("", "short", "Home") == NULL);
+    CHECK(strcmp(web_sta_error("Home", "1234567", "Home"), LEN) == 0);
+    memset(p, 'a', 64); p[64] = '\0';
+    CHECK(web_sta_error("Home", p, "") == NULL);                         // 64 hex digits
+    p[0] = 'g';
+    CHECK(strcmp(web_sta_error("Home", p, ""), LEN) == 0);
+    memset(p, 'a', 65); p[65] = '\0';
+    CHECK(strcmp(web_sta_error("Home", p, ""), LEN) == 0);
+    memset(p, 'n', 33); p[33] = '\0';
+    CHECK(strcmp(web_sta_error(p, "12345678", ""), "The network name is longer than 32 bytes") == 0);
+}
+
 // Only a refused password opens the access point; anything else is tried once more, then given up.
 static void test_ap_after_error(void) {
     CHECK(web_ap_after_error(true, false, false) == WEB_AP_OPEN);
@@ -130,6 +151,7 @@ static void test_radar_json(void) {
 int main(void) {
     test_request_allowed();
     test_passwords();
+    test_alert_network();
     test_ap_after_error();
     test_radar_json();
     if (g_fail) { printf("%d FAILED\n", g_fail); return 1; }

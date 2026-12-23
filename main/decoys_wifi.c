@@ -28,6 +28,7 @@
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "config.h"
+#include "remote_alert.h"
 #include "hw_caps.h"
 #include "chan_plan.h"
 #include "airtime_arb.h"
@@ -109,6 +110,9 @@ static uint8_t band_channel(void)
 // (the promiscuous detector rides this channel). Falls back to realistic 1/6/11
 // weighting when solo or swarm is off.
 static uint8_t coverage_channel(const aether_cfg_t *cfg) {
+    // An alert waits for its network: every channel in turn, so that a rare one is heard soon too.
+    static uint8_t sweep;
+    if (remote_alert_listening()) return (uint8_t)(1 + sweep++ % 13);
     if (cfg->swarm_enabled) {
         int nodes = swarm_node_count();
         if (nodes > 1 && (esp_random() % 100) < 50) {
@@ -320,6 +324,10 @@ static void task_wifi(void *arg) {
         const aether_cfg_t *cfg = config_get();
         if (!cfg->wifi_enabled) {
             s_rate = 0;
+            // Nothing else changes the channel now, and the alert network must be heard before it is joined.
+            if (!s_paused && remote_alert_listening()) {
+                esp_wifi_set_channel(coverage_channel(cfg), WIFI_SECOND_CHAN_NONE);
+            }
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }

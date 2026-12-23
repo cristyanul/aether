@@ -39,6 +39,8 @@
 #include "sentinel_uart.h"
 #include "world_sensor.h"
 #include "maintenance.h"
+#include "remote_alert.h"
+#include "wifi_uplink.h"
 static const char *TAG = "aether";
 
 // BOOT button GPIO comes from menuconfig (per-board default in Kconfig.projbuild).
@@ -117,6 +119,8 @@ void app_main(void)
     // ESP-NOW swarm transport (needs Wi-Fi started). Init once; it stays idle
     // until swarm_enabled is toggled on, so it's safe to set up unconditionally.
     swarm_init();
+    wifi_uplink_init();
+    remote_alert_init();   // before the producers below can raise one
 
     ESP_LOGI(TAG, "starting decoy engines");
     // Every engine starts unconditionally and self-gates on its config flag, so

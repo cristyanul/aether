@@ -1,4 +1,4 @@
-// Pure alert rate-limit + formatting. No FreeRTOS/esp_* — host-tested (see
+// Pure alert rate-limit, formatting, queue and delivery session. No FreeRTOS/esp_* — host-tested (see
 // test/alert_core_test.c). remote_alert.c drives it and does the esp_http_client POST.
 #include "alert_core.h"
 #include <stdio.h>
@@ -41,8 +41,8 @@ int alert_format_jam(char *buf, size_t n, unsigned band, int peak_dbm,
         "SDR", "Wi-Fi flood or deauth + SDR", "802.15.4 + SDR", "Wi-Fi flood or deauth + 802.15.4 + SDR",
     };
     const char *b = names[band & 7u];
-    return snprintf(buf, n, "aether: RF jam detected (%s, %d dBm, %u/s, %us)",
-                    b, peak_dbm, rate, dur_s);
+    if (!dur_s) return snprintf(buf, n, "aether: RF jam started (%s, %d dBm, %u/s)", b, peak_dbm, rate);
+    return snprintf(buf, n, "aether: RF jam ended (%s, %d dBm, %u/s, %us)", b, peak_dbm, rate, dur_s);
 }
 
 int alert_format_cell(char *buf, size_t n, unsigned band, unsigned pci,
@@ -68,4 +68,117 @@ int alert_format_rogue_ap(char *buf, size_t n, const char *ssid,
                        ssid ? ssid : "", channel, rssi);
     if (n) alert_clean_text(buf);
     return len;
+}
+
+static void drop(alert_queue_t *q, int i)
+{
+    q->n--;
+    memmove(&q->q[i], &q->q[i + 1], (size_t)(q->n - i) * sizeof(q->q[0]));
+}
+
+bool alert_queue_push(alert_queue_t *q, const char *msg, uint32_t now_ms)
+{
+    bool room = q->n < ALERT_QUEUE_LEN;
+    if (!room) drop(q, 0);
+    alert_item_t *it = &q->q[q->n++];
+    snprintf(it->msg, sizeof(it->msg), "%s", msg);
+    it->tries = 0;
+    it->next_ms = it->created_ms = now_ms;
+    return room;
+}
+
+alert_item_t *alert_queue_due(alert_queue_t *q, uint32_t now_ms)
+{
+    // Waiting only while the retry time is within the longest wait ahead: an item that sat for weeks
+    // without the network is due too, and the counter may wrap.
+    const uint32_t longest = ALERT_RETRY_MS << (ALERT_TRIES - 2);
+    for (int i = 0; i < q->n; i++) {
+        if (q->q[i].next_ms - now_ms - 1u >= longest) return &q->q[i];
+    }
+    return NULL;
+}
+
+void alert_queue_result(alert_queue_t *q, alert_item_t *it, bool ok, uint32_t now_ms)
+{
+    if (ok || ++it->tries >= ALERT_TRIES) drop(q, (int)(it - q->q));
+    else it->next_ms = now_ms + (ALERT_RETRY_MS << (it->tries - 1));
+}
+
+alert_item_t *alert_queue_find(alert_queue_t *q, const alert_item_t *copy)
+{
+    for (int i = 0; i < q->n; i++) {
+        if (q->q[i].created_ms == copy->created_ms && strcmp(q->q[i].msg, copy->msg) == 0) return &q->q[i];
+    }
+    return NULL;
+}
+
+void alert_queue_text(const alert_item_t *it, uint32_t now_ms, char *out, size_t n)
+{
+    char age[24] = "";
+    uint32_t ms = now_ms - it->created_ms;
+    if (ms > 120000u) snprintf(age, sizeof(age), " (%u min ago)", (unsigned)(ms / 60000u));
+    // The age always fits: the message gives way.
+    int room = (int)n - 1 - (int)strlen(age);
+    snprintf(out, n, "%.*s%s", room > 0 ? room : 0, it->msg, age);
+}
+
+bool alert_session_due(alert_queue_t *q, uint32_t now_ms, bool held, uint32_t beacon_age_ms,
+                       uint32_t since_session_ms)
+{
+    return !held && beacon_age_ms <= ALERT_BEACON_AGE_MS && since_session_ms >= ALERT_SESSION_GAP_MS &&
+           alert_queue_due(q, now_ms) != NULL;
+}
+
+static void record(alert_queue_t *q, alert_item_t *it, bool ok, uint32_t now_ms, alert_outcome_t *last)
+{
+    int before = q->n;
+    alert_queue_result(q, it, ok, now_ms);
+    if (ok) *last = ALERT_SENT;
+    else if (q->n < before) *last = ALERT_FAILED;
+}
+
+void alert_session_run(alert_queue_t *q, const alert_link_t *l, alert_outcome_t *last)
+{
+    uint32_t start = l->now_ms();
+    alert_link_result_t joined = l->open(ALERT_CONNECT_MS);
+    if (joined == ALERT_LINK_NOT_STARTED) return;
+    if (joined == ALERT_LINK_FAILED) {
+        l->lock();
+        uint32_t now = l->now_ms();
+        alert_item_t *it;
+        while ((it = alert_queue_due(q, now)) != NULL) record(q, it, false, now, last);
+        l->unlock();
+        return;
+    }
+    // A POST starts only with its full time left; what is left stays queued, without a try used.
+    while (l->ok() && l->now_ms() - start + ALERT_POST_MS <= ALERT_SESSION_MS) {
+        alert_item_t copy;
+        l->lock();
+        alert_item_t *it = alert_queue_due(q, l->now_ms());
+        if (it) copy = *it;
+        l->unlock();
+        if (!it) break;
+
+        char text[ALERT_TEXT_LEN];
+        alert_queue_text(&copy, l->now_ms(), text, sizeof(text));
+        int status = l->post(text);
+        bool ok = status >= 200 && status < 300;
+        if (!ok && l->aborted()) break;   // cut off by the web UI: not a try
+
+        l->lock();
+        it = alert_queue_find(q, &copy);
+        if (it) record(q, it, ok, l->now_ms(), last);
+        l->unlock();
+    }
+    l->close();
+}
+
+uint8_t alert_beacon_channel(const uint8_t *ies, size_t len, uint8_t heard_on)
+{
+    uint8_t ch = heard_on;
+    for (size_t i = 0; ies && i + 2 <= len && i + 2 + ies[i + 1] <= len; i += 2u + ies[i + 1]) {
+        if (ies[i] == 3 && ies[i + 1] == 1) { ch = ies[i + 2]; break; }   // DS Parameter Set
+    }
+    if (ch < 1 || ch > 14) ch = heard_on;
+    return ch >= 1 && ch <= 14 ? ch : 0;
 }

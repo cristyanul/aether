@@ -24,6 +24,29 @@ function jamBand(mask) {
     return ['Wi-Fi flood or deauth', '802.15.4', 'SDR'].filter((_, i) => mask & (1 << i)).join(' + ') || 'unknown';
 }
 
+const ALERT_STATES = {
+    idle: 'None', queued: 'Queued', waiting: 'Waiting for your Wi-Fi to come into range',
+    sent: 'Sent', failed: 'Failed'
+};
+
+// The device never returns the password: the field only says whether one is stored.
+function showStaPassword(set) {
+    const el = document.getElementById('sta_pass');
+    el.value = '';
+    el.placeholder = set ? 'leave blank to keep current' : '8 to 63 characters';
+}
+
+async function sendTestAlert() {
+    const note = document.getElementById('alert-test-status');
+    try {
+        const res = await fetch('/api/alert/test', { method: 'POST' });
+        const r = await res.json().catch(() => null);
+        note.textContent = res.ok ? 'Queued. Aether sends it after this page is closed.' : (r?.status || 'Error ' + res.status);
+    } catch (e) {
+        note.textContent = 'Offline \u2014 could not reach Aether.';
+    }
+}
+
 function syncDeviceClock() {
     fetch('/api/time', {
         method: 'POST',
@@ -97,6 +120,7 @@ document.addEventListener('DOMContentLoaded', () => {
         await fetchStatus();   // the button shows what the device says it is learning
     });
     document.getElementById('btn-close').addEventListener('click', closePage);
+    document.getElementById('btn-alert-test').addEventListener('click', sendTestAlert);
 
     document.getElementById('config-form').addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -124,6 +148,8 @@ document.addEventListener('DOMContentLoaded', () => {
             wifi_interval_ms: parseInt(document.getElementById('wifi_interval_ms').value),
             alert_enabled: document.getElementById('alert_enabled').checked,
             alert_webhook: document.getElementById('alert_webhook').value,
+            sta_ssid: document.getElementById('sta_ssid').value,
+            sta_pass: document.getElementById('sta_pass').value,
             softap_ssid: document.getElementById('softap_ssid').value,
             softap_pass: document.getElementById('softap_pass').value,
             swarm_key: document.getElementById('swarm_key').value,
@@ -142,6 +168,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 body: JSON.stringify(payload)
             });
             if (res.ok) {
+                showStaPassword(payload.sta_ssid !== '');
                 btn.innerText = 'Saved!';
                 setTimeout(() => btn.innerText = origText, 2000);
             } else {
@@ -275,6 +302,8 @@ async function fetchConfig() {
         if (sm) sm.checked = !!cfg.sentry_mode;
         document.getElementById('alert_enabled').checked = cfg.alert_enabled;
         document.getElementById('alert_webhook').value = cfg.alert_webhook || '';
+        document.getElementById('sta_ssid').value = cfg.sta_ssid || '';
+        showStaPassword(cfg.sta_pass_set);
 
         document.getElementById('ble_adv_ms').value = cfg.ble_adv_ms;
         document.getElementById('ble_name_prob').value = cfg.ble_name_prob;
@@ -352,6 +381,7 @@ async function fetchStatus() {
             : st.jam_on ? 'Paused' : 'Off';
         jamEl.className = st.jam_at_open ? 'jam-status-alert' : '';
         showLearning(st);
+        document.getElementById('alert-state').textContent = ALERT_STATES[st.alert_state] || 'None';
         const warn = document.getElementById('swarm-key-warning');
         if (warn) warn.style.display = st.swarm_default_key ? '' : 'none';
         const apWarn = document.getElementById('ap-open-warning');

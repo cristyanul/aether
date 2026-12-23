@@ -27,6 +27,7 @@ idf_component_register(
         "locate.c"
         "alert_core.c"
         "remote_alert.c"
+        "wifi_uplink.c"
         "tracker_id.c"
         "sniff_wifi.c"
         "sniff_ble.c"

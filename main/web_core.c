@@ -31,6 +31,17 @@ bool web_password_wpa2(const char *pass)
     return len >= 8 && len < 64;
 }
 
+const char *web_sta_error(const char *ssid, const char *pass, const char *old_ssid)
+{
+    if (!ssid[0]) return NULL;
+    if (strlen(ssid) > 32) return "The network name is longer than 32 bytes";
+    if (!pass[0]) {
+        return strcmp(ssid, old_ssid) == 0 && old_ssid[0]
+               ? NULL : "This network needs a password. Open networks are not used for alerts.";
+    }
+    return web_password_wpa2(pass) ? NULL : "Alert Wi-Fi password must be 8 to 63 characters, or 64 hex digits";
+}
+
 web_ap_next_t web_ap_after_error(bool password_refused, bool is_open, bool retried)
 {
     if (password_refused && !is_open) return WEB_AP_OPEN;

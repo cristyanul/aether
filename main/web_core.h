@@ -21,6 +21,10 @@ const char *web_password_error(const char *pass);
 // one must be, so that an older password keeps protecting the access point.
 bool web_password_wpa2(const char *pass);
 
+// NULL when the posted alert network is acceptable, else the text for the page. An empty `pass` keeps the
+// stored one, which only a network with the stored name has; an empty `ssid` switches the network off.
+const char *web_sta_error(const char *ssid, const char *pass, const char *old_ssid);
+
 // What to do when setting the access point's configuration fails. Only a refused password may open it.
 typedef enum { WEB_AP_RETRY, WEB_AP_OPEN, WEB_AP_GIVE_UP } web_ap_next_t;
 web_ap_next_t web_ap_after_error(bool password_refused, bool is_open, bool retried);

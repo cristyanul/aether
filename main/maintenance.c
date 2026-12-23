@@ -42,6 +42,8 @@
 #include "pcap_capture.h"
 #include "sniff_ble.h"
 #include "web_core.h"
+#include "remote_alert.h"
+#include "wifi_uplink.h"
 
 static const char *TAG = "aether-maint";
 
@@ -241,6 +243,8 @@ static esp_err_t api_config_get(httpd_req_t *req) {
     cJSON_AddBoolToObject(root, "jam_detect_enabled", c.jam_detect_enabled);
     cJSON_AddBoolToObject(root, "alert_enabled", c.alert_enabled);
     cJSON_AddStringToObject(root, "alert_webhook", c.alert_webhook);
+    cJSON_AddStringToObject(root, "sta_ssid", c.sta_ssid);
+    cJSON_AddBoolToObject(root, "sta_pass_set", c.sta_pass[0] != '\0');
     cJSON_AddBoolToObject(root, "sentinel_enabled", c.sentinel_enabled);
     cJSON_AddBoolToObject(root, "s3_ism_tx_enabled", c.s3_ism_tx_enabled);
     cJSON_AddBoolToObject(root, "airtime_adaptive", c.airtime_adaptive);
@@ -261,9 +265,22 @@ static esp_err_t api_config_get(httpd_req_t *req) {
     return send_cjson(req, root);
 }
 
+// `text` holds no quote or backslash.
+static esp_err_t refuse_config(httpd_req_t *req, const char *text) {
+    httpd_resp_set_status(req, "400 Bad Request");
+    httpd_resp_set_type(req, "application/json");
+    char reply[96];
+    snprintf(reply, sizeof(reply), "{\"status\":\"%s\"}", text);
+    return httpd_resp_sendstr(req, reply);
+}
+
+#define CONFIG_BODY_MAX 2048
+
 static esp_err_t api_config_post(httpd_req_t *req) {
-    char body[1024];
-    if (recv_body(req, body, sizeof(body)) < 0) return httpd_resp_send_500(req);
+    // Too big for the stack; only the server task runs handlers, and no reply is being built here.
+    char *body = s_resp;
+    _Static_assert(CONFIG_BODY_MAX <= sizeof(s_resp), "body does not fit");
+    if (recv_body(req, body, CONFIG_BODY_MAX) < 0) return httpd_resp_send_500(req);
 
     cJSON *root = cJSON_Parse(body);
     if (!cJSON_IsObject(root) ||
@@ -281,16 +298,27 @@ static esp_err_t api_config_post(httpd_req_t *req) {
         const char *bad = web_password_error(pw->valuestring);
         if (bad) {
             cJSON_Delete(root);
-            httpd_resp_set_status(req, "400 Bad Request");
-            httpd_resp_set_type(req, "application/json");
-            char reply[96];
-            snprintf(reply, sizeof(reply), "{\"status\":\"%s\"}", bad);
-            return httpd_resp_sendstr(req, reply);
+            return refuse_config(req, bad);
         }
     }
 
     aether_cfg_t c;
     config_snapshot(&c);
+
+    const cJSON *net = cJSON_GetObjectItemCaseSensitive(root, "sta_ssid");
+    const cJSON *net_pw = cJSON_GetObjectItemCaseSensitive(root, "sta_pass");
+    const char *sta_ssid = cJSON_IsString(net) ? net->valuestring : NULL;
+    const char *sta_pass = cJSON_IsString(net_pw) ? net_pw->valuestring : "";
+    if (sta_ssid) {
+        const char *bad = web_sta_error(sta_ssid, sta_pass, c.sta_ssid);
+        if (bad) {
+            cJSON_Delete(root);
+            return refuse_config(req, bad);
+        }
+        // config_sanitize drops the password of an emptied name.
+        strlcpy(c.sta_ssid, sta_ssid, sizeof(c.sta_ssid));
+        if (sta_pass[0]) strlcpy(c.sta_pass, sta_pass, sizeof(c.sta_pass));
+    }
     uint8_t prev_region = c.lte_region;
 
     c.ble_enabled        = cjson_get_bool(root, "ble_enabled", c.ble_enabled);
@@ -372,7 +400,7 @@ static esp_err_t api_config_post(httpd_req_t *req) {
 }
 
 static esp_err_t api_status_get(httpd_req_t *req) {
-    char buf[896];
+    char buf[960];
     uint32_t uptime = esp_log_timestamp() / 1000;
     int64_t epoch_s = s_epoch_offset_s > 0 ? (s_epoch_offset_s + (int64_t)uptime) : 0;
     uint32_t heap = esp_get_free_heap_size();
@@ -397,7 +425,8 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         "\"jam_active\":%u,\"jam_band\":%u,\"jam_peak\":%d,\"jam_rate\":%u,\"jam_dur\":%u,"
         "\"sentinel_connected\":%u,\"lte_anomaly\":%u,\"airtime_mode\":\"%s\","
         "\"posture\":%u,\"drones\":%u,\"swarm_intel\":%lu,\"ap_open\":%u,\"version\":\"%s\","
-        "\"jam_at_open\":%u,\"jam_on\":%u,\"learn_jam\":%u,\"learn_s\":%lu,\"learn_keep\":%u,\"learn_towers\":%u}",
+        "\"jam_at_open\":%u,\"jam_on\":%u,\"learn_jam\":%u,\"learn_s\":%lu,\"learn_keep\":%u,\"learn_towers\":%u,"
+        "\"alert_state\":\"%s\"}",
         (unsigned long)uptime, (long long)epoch_s, (unsigned long)heap,
         (unsigned long)decoys_ble_rate(),
         (unsigned long)decoys_154_rate(),
@@ -414,9 +443,21 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         esp_app_get_description()->version,
         (unsigned)s_jam_at_open, (unsigned)cfg.jam_detect_enabled,
         (unsigned)(cfg.jam_detect_enabled && jam_detect_learning()),
-        (unsigned long)learn_s, (unsigned)learn_keep, (unsigned)sentinel_lte_learning());
+        (unsigned long)learn_s, (unsigned)learn_keep, (unsigned)sentinel_lte_learning(),
+        remote_alert_state());
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
+}
+
+static esp_err_t api_alert_test_post(httpd_req_t *req) {
+    httpd_resp_set_type(req, "application/json");
+    if (!remote_alert_ready()) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "{\"status\":\"Switch remote alerting on, set the webhook URL and the "
+                                       "Wi-Fi for alerts, and save first.\"}");
+    }
+    remote_alert_test();
+    return httpd_resp_sendstr(req, "{\"status\":\"queued\"}");
 }
 
 static esp_err_t api_reboot_post(httpd_req_t *req) {
@@ -1124,7 +1165,7 @@ static void http_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.lru_purge_enable = true;
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 28; // default is 8; we register 24 and want headroom
+    cfg.max_uri_handlers = 28; // default is 8; we register 25 and want headroom
     cfg.send_wait_timeout = 10;
     cfg.recv_wait_timeout = 10;
     if (httpd_start(&srv, &cfg) != ESP_OK) {
@@ -1139,6 +1180,7 @@ static void http_start(void)
         { .uri = "/api/config", .method = HTTP_POST, .handler = api_config_post },
         { .uri = "/api/status", .method = HTTP_GET,  .handler = api_status_get },
         { .uri = "/api/reboot", .method = HTTP_POST, .handler = api_reboot_post },
+        { .uri = "/api/alert/test", .method = HTTP_POST, .handler = api_alert_test_post },
         { .uri = "/api/close",  .method = HTTP_POST, .handler = api_close_post },
         { .uri = "/api/ota",    .method = HTTP_POST, .handler = api_ota_post },
         { .uri = "/api/threats", .method = HTTP_GET,  .handler = api_threats_get },
@@ -1185,12 +1227,15 @@ static void back_to_sensing(void)
     world_sensor_set_frozen(false);
     jam_detect_set_paused(false);
     detector_set_paused(false);
+    wifi_uplink_hold(false);   // sniffing is back: waiting alerts may leave now
 }
 
 bool webui_start(void)
 {
     if (srv != NULL) return true;
     ESP_LOGW(TAG, "Starting Web UI...");
+    // First: ends an alert session, if one runs, and keeps the radio until sensing is back.
+    wifi_uplink_hold(true);
 
     // Before anything stops: the page shows it, since no verdict is made while it is served.
     s_jam_at_open = config_get()->jam_detect_enabled && jam_detect_alert();

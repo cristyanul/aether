@@ -120,6 +120,7 @@ static void log_verdict(jam_log_t *log, bool jammed, const jam_status_t *st, uin
     if (act == JAM_LOG_START) {
         // An alarm that never ends must be in the log too. Duration 0 marks the start.
         events_record_jam(st->band, st->peak_energy, st->peak_rate, 0);
+        remote_alert_jam(st->band, st->peak_energy, st->peak_rate, 0);
     } else if (act == JAM_LOG_END) {
         // The end entry carries the episode's real peak energy/rate and duration
         // (at the rising edge duration is just 1 s).

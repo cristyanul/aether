@@ -18,7 +18,7 @@ typedef struct {
 } jam_event_t;
 
 void jam_detect_start(void);
-// While the web page has the radio: no verdict is made or logged, a standing alarm stays as it is, and
+// While the web page or an alert session has the radio: no verdict is made or logged, a standing alarm stays as it is, and
 // an open learning window stands still.
 void jam_detect_set_paused(bool paused);
 bool jam_detect_learning(void);   // the normal radio level is still being learned

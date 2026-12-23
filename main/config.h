@@ -56,6 +56,10 @@ typedef struct {
     bool     alert_enabled;      // POST a notification on a follower/jam
     char     alert_webhook[128]; // destination URL (ntfy/Slack/any); empty = disabled
 
+    // Home network or phone hotspot that alerts leave over; empty name = none. WPA2 or newer only.
+    char     sta_ssid[33];
+    char     sta_pass[65];
+
     // ---- S3 SDR Sentinel & Adaptive RF Coexistence ----
     bool     sentinel_enabled;   // listen for paired ESP32-S3 SDR Sentinel over UART
     bool     s3_ism_tx_enabled;  // allow S3 guarded 2.4 GHz ISM TX (CFO decoys, bistatic, self-test)
