@@ -316,16 +316,17 @@ static void set_trust(dc_dev_t *d, bool on)
     d->flags = (uint8_t)((d->flags & ~(TRUST_FLAGS | DC_F_INHERITED)) | want);
 }
 
-// A superseded address lives on in the records that took it over, so a decision
-// about it reaches them too, marked as come through the link.
-static void follow_heirs(dc_state_t *s, const dc_dev_t *d, bool on)
+// A superseded address lives on in the records that took it over, so removed
+// trust reaches them too, marked as come through the link. Given trust never
+// does: a tap meets none of the conditions a link needs to carry it.
+static void distrust_heirs(dc_state_t *s, const dc_dev_t *d)
 {
     for (; d && d->heir; d = &s->dev[d->heir - 1]) {
         dc_dev_t *n = &s->dev[d->heir - 1];
         if (!(n->flags & DC_F_INHERITED)) {
             n->flags = (uint8_t)((n->flags & ~DC_F_OWN_ALLOW) | (n->flags & DC_F_ALLOW ? DC_F_OWN_ALLOW : 0));
         }
-        set_trust(n, on);
+        set_trust(n, false);
         n->flags |= DC_F_INHERITED;
     }
 }
@@ -336,13 +337,12 @@ dc_allow_result_t dc_allow(dc_state_t *s, const uint8_t id[6], bool on)
     int i = allow_index(s, id);
     if (!on) {
         if (d) set_trust(d, false);
-        follow_heirs(s, d, false);
+        distrust_heirs(s, d);
         if (i >= 0) allow_remove(s, i);
         return DC_ALLOW_OK;
     }
     if (d && d->rotating) {
         set_trust(d, true);
-        follow_heirs(s, d, true);
         return DC_ALLOW_SESSION;
     }
     if (i >= 0) {
@@ -356,7 +356,6 @@ dc_allow_result_t dc_allow(dc_state_t *s, const uint8_t id[6], bool on)
         allow_append(s, id, 1);
     }
     if (d) set_trust(d, true);
-    follow_heirs(s, d, true);
     return DC_ALLOW_OK;
 }
 

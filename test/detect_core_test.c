@@ -1070,7 +1070,7 @@ static void test_undo_keeps_duration_and_suspicion(void) {
     CHECK(memcmp(th[0].id, b.id, 6) == 0 && th[0].scenes == 3 && th[0].minutes == 5);
 }
 
-// A decision made on an address that has moved on reaches the successor.
+// Removed trust on an address that has moved on reaches the successors. Trust never does.
 static void test_decision_follows_the_successor(void) {
     static dc_state_t s; dc_init(&s);
     dc_sighting_t a = mk(1, -55, DC_RADIO_BLE); a.rotating = 1;
@@ -1081,9 +1081,39 @@ static void test_decision_follows_the_successor(void) {
     CHECK(dc_allow(&s, a.id, false) == DC_ALLOW_OK);
     CHECK(!trusted(&s, b_id(3)) && (dev(&s, 3)->flags & DC_F_DENY));
     CHECK(dc_allow(&s, a.id, true) == DC_ALLOW_SESSION);
-    CHECK(trusted(&s, b_id(3)) && !(dev(&s, 3)->flags & DC_F_DENY));
+    CHECK(!trusted(&s, b_id(3)) && (dev(&s, 3)->flags & DC_F_DENY));
     dc_ingest(&s, &a, 50000);                             // wrong link: the decision was about 1
-    CHECK(trusted(&s, a.id) && !trusted(&s, b_id(3)));
+    CHECK(trusted(&s, a.id) && !trusted(&s, b_id(3)) && !(dev(&s, 3)->flags & DC_F_DENY));
+}
+
+// A Trust tap (another node can report an address we saw move on) passes none of the link's
+// conditions, so it stays on the tapped address until that one is heard again.
+static void trust_tap_stays(uint8_t old_rot, uint32_t gap, bool removed) {
+    static dc_state_t s; dc_init(&s);
+    dc_sighting_t a = mk(1, -55, DC_RADIO_BLE); a.rotating = old_rot;
+    dc_ingest(&s, &a, 1000);
+    dc_ingest_cfo(&s, DC_RADIO_BLE, a.id, -1000, 40, 1000);
+    CHECK(heard(&s, 2, -1000, 1000 + gap));
+    if (removed) dc_allow(&s, b_id(2), false);
+    dev(&s, 2)->scenes_survived = 5;
+    dc_score(&s, 1000 + gap);
+    dc_dev_t before = *dev(&s, 2);
+    CHECK(before.flags & DC_F_THREAT);
+
+    CHECK(dc_allow(&s, a.id, true) == (old_rot ? DC_ALLOW_SESSION : DC_ALLOW_OK));
+    dc_score(&s, 1000 + gap);
+    CHECK(memcmp(&before, dev(&s, 2), sizeof(before)) == 0);
+    CHECK(dev(&s, 1)->superseded);
+    CHECK(stored(&s, a.id, 1) == !old_rot);
+
+    dc_ingest(&s, &a, 2000 + gap);
+    CHECK(trusted(&s, a.id) && !trusted(&s, b_id(2)));
+}
+
+static void test_trust_tap_never_travels(void) {
+    trust_tap_stays(1, 100000, false);                    // a slow change
+    trust_tap_stays(0, 20000, false);                     // a fixed address
+    trust_tap_stays(1, 20000, true);                      // the user had removed the successor's trust
 }
 
 // Without trust there is nothing to hand over, and a trusted phone's history must not accuse it.
@@ -1278,6 +1308,7 @@ int main(void) {
     test_cfo_report_is_hearing();
     test_undo_keeps_duration_and_suspicion();
     test_decision_follows_the_successor();
+    test_trust_tap_never_travels();
     test_trusted_history_does_not_accuse();
     test_undo_is_exact();
     test_follower_stays_flagged_through_rotation();
