@@ -55,22 +55,39 @@ dc_dev_t *dc_find(dc_state_t *s, const uint8_t id[6])
     return NULL;
 }
 
-// Evict the stalest record (oldest last_seen) to make room.
+// Evict the stalest record (oldest last_seen) to make room. A DC_F_KEEP record
+// goes only when nothing else is left.
 static dc_dev_t *evict_one(dc_state_t *s)
 {
     int oldest = 0;
     for (int i = 1; i < s->ndev; i++) {
-        if (s->dev[i].last_seen_ms < s->dev[oldest].last_seen_ms) oldest = i;
+        int keep = s->dev[i].flags & DC_F_KEEP, okeep = s->dev[oldest].flags & DC_F_KEEP;
+        if (keep < okeep ||
+            (keep == okeep && s->dev[i].last_seen_ms < s->dev[oldest].last_seen_ms)) oldest = i;
     }
     return &s->dev[oldest];
 }
 
-static bool is_allowed(const dc_state_t *s, const uint8_t id[6])
+static int allow_index(const dc_state_t *s, const uint8_t id[6])
 {
     for (int i = 0; i < s->nallow; i++) {
-        if (memcmp(s->allow[i], id, 6) == 0) return true;
+        if (memcmp(s->allow[i].id, id, 6) == 0) return i;
     }
-    return false;
+    return -1;
+}
+
+static void allow_remove(dc_state_t *s, int i)
+{
+    // Shift the tail down over this slot, so the order stays oldest first.
+    memmove(&s->allow[i], &s->allow[i + 1], (size_t)(s->nallow - i - 1) * sizeof(s->allow[0]));
+    s->nallow--;
+}
+
+// Caller checks that there is room and that the id is not stored yet.
+static void allow_append(dc_state_t *s, const uint8_t id[6], uint8_t user)
+{
+    memcpy(s->allow[s->nallow].id, id, 6);
+    s->allow[s->nallow++].user = user;
 }
 
 void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
@@ -88,9 +105,10 @@ void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
         d->fp           = sg->fp;
         d->tracker_kind = sg->tracker_kind;
         d->separated    = sg->separated;
+        d->rotating     = sg->rotating;
         d->rssi_ewma    = sg->rssi;
         d->first_seen_ms = now_ms;
-        if (is_allowed(s, sg->id)) d->flags |= DC_F_ALLOW;
+        if (allow_index(s, sg->id) >= 0) d->flags |= DC_F_ALLOW;
     }
     // EWMA proximity: ewma += (rssi - ewma)/4
     d->rssi_ewma = (int8_t)(d->rssi_ewma + (sg->rssi - d->rssi_ewma) / 4);
@@ -102,9 +120,13 @@ void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
     // Auto-learn: trust devices seen close during a safe window. Wraparound-safe
     // (see dc_due_scene / peer_prune): the raw uint32 ms counter wraps every
     // ~49.7 days, so compare via signed subtraction, not an absolute `now < until`.
-    if ((int32_t)(now_ms - s->safe_until_ms) < 0 && sg->rssi >= s->rssi_close &&
-        !(d->flags & DC_F_ALLOW)) {
-        dc_allow(s, d->id, true);
+    if ((int32_t)(now_ms - s->safe_until_ms) < 0 && sg->rssi >= s->rssi_close) {
+        d->flags |= DC_F_ALLOW;
+        // Learned entries never push out another one.
+        if (s->safe_keep && !d->rotating && s->nallow < DC_ALLOW_MAX &&
+            allow_index(s, d->id) < 0) {
+            allow_append(s, d->id, 0);
+        }
     }
 }
 
@@ -192,31 +214,44 @@ void dc_scene_tick(dc_state_t *s, uint32_t now_ms)
     s->scene_started_ms = now_ms;
 }
 
-void dc_allow(dc_state_t *s, const uint8_t id[6], bool on)
+dc_allow_result_t dc_allow(dc_state_t *s, const uint8_t id[6], bool on)
 {
     dc_dev_t *d = dc_find(s, id);
-    if (on) {
-        if (d) d->flags |= DC_F_ALLOW;
-        // record in the persistent allowlist if room and not present
-        for (int i = 0; i < s->nallow; i++) {
-            if (memcmp(s->allow[i], id, 6) == 0) return;
-        }
-        if (s->nallow < DC_ALLOW_MAX) memcpy(s->allow[s->nallow++], id, 6);
+    int i = allow_index(s, id);
+    if (!on) {
+        if (d) d->flags &= ~(DC_F_ALLOW | DC_F_KEEP);
+        if (i >= 0) allow_remove(s, i);
+        return DC_ALLOW_OK;
+    }
+    if (d && d->rotating) {
+        d->flags |= DC_F_ALLOW | DC_F_KEEP;
+        return DC_ALLOW_SESSION;
+    }
+    if (i >= 0) {
+        s->allow[i].user = 1;
     } else {
-        if (d) d->flags &= ~DC_F_ALLOW;
-        for (int i = 0; i < s->nallow; i++) {
-            if (memcmp(s->allow[i], id, 6) == 0) {
-                // Remove by shifting the tail down over this slot.
-                memmove(&s->allow[i], &s->allow[i + 1], (s->nallow - i - 1) * 6);
-                s->nallow--;
-                break;
-            }
+        if (s->nallow == DC_ALLOW_MAX) {
+            for (i = 0; i < s->nallow && s->allow[i].user; i++) { }
+            if (i == s->nallow) return DC_ALLOW_FULL;
+            allow_remove(s, i);
         }
+        allow_append(s, id, 1);
+    }
+    if (d) d->flags |= DC_F_ALLOW;
+    return DC_ALLOW_OK;
+}
+
+void dc_allow_load(dc_state_t *s, const uint8_t *blob, size_t len, size_t stride)
+{
+    s->nallow = 0;
+    for (size_t off = 0; off + stride <= len && s->nallow < DC_ALLOW_MAX; off += stride) {
+        allow_append(s, blob + off, stride > 6 && blob[off + 6]);
     }
 }
 
-void dc_begin_safe(dc_state_t *s, uint32_t now_ms, uint32_t dur_ms)
+void dc_begin_safe(dc_state_t *s, uint32_t now_ms, uint32_t dur_ms, bool keep)
 {
+    s->safe_keep = keep;
     s->safe_until_ms = now_ms + dur_ms;
     // Re-learning the surroundings re-establishes the per-kind tracker baselines.
     memset(s->kind_baseline, 0, sizeof(s->kind_baseline));
@@ -340,7 +375,7 @@ int dc_allowlist(const dc_state_t *s, uint8_t out[][6], int max)
 {
     int n = s->nallow;
     if (n > max) n = max;
-    for (int i = 0; i < n; i++) memcpy(out[i], s->allow[i], 6);
+    for (int i = 0; i < n; i++) memcpy(out[i], s->allow[i].id, 6);
     return n;
 }
 

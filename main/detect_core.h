@@ -17,6 +17,10 @@ typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE
 // device-record flags
 #define DC_F_ALLOW   0x01u   // trusted ("my device")
 #define DC_F_THREAT  0x02u   // currently scored as a follower
+#define DC_F_KEEP    0x04u   // user-trusted rotating address: the trust lives only in this record
+
+// One stored trust-list entry. Also the NVS layout.
+typedef struct { uint8_t id[6]; uint8_t user; } dc_allow_ent_t;   // user 1 = the user tapped Trust
 
 typedef struct {
     dc_radio_t radio;
@@ -26,6 +30,7 @@ typedef struct {
     uint16_t   fp;            // fingerprint (BLE payload / Wi-Fi OUI+IE hash)
     uint8_t    tracker_kind;  // dc_tracker_t
     uint8_t    separated;     // 1 = tracker in DULT separated / offline-finding mode
+    uint8_t    rotating;      // 1 = private address that changes: never stored as trusted
 } dc_sighting_t;
 
 typedef struct {
@@ -40,6 +45,7 @@ typedef struct {
     uint8_t  scenes_survived;
     uint8_t  flags;
     uint8_t  separated;       // 1 = seen advertising in DULT separated mode (sticky)
+    uint8_t  rotating;        // see dc_sighting_t
     uint8_t  in_prev_scene;   // scene-model scratch
     uint8_t  in_curr_scene;
     int32_t  cfo_hz;          // PHY carrier frequency offset from S3 Sentinel (optional)
@@ -93,8 +99,9 @@ typedef struct {
 typedef struct {
     dc_dev_t dev[DC_MAX_DEVICES];
     int      ndev;
-    uint8_t  allow[DC_ALLOW_MAX][6];
+    dc_allow_ent_t allow[DC_ALLOW_MAX];   // oldest first
     int      nallow;
+    bool     safe_keep;       // this safe window also stores what it trusts
     uint32_t scene_started_ms;
     uint32_t safe_until_ms;
     // tunables (set by dc_init)
@@ -138,8 +145,23 @@ void dc_scene_tick(dc_state_t *s, uint32_t now_ms);
 void     dc_score(dc_state_t *s, uint32_t now_ms);
 int      dc_threats(const dc_state_t *s, dc_threat_t *out, int max);
 uint32_t dc_threat_count(const dc_state_t *s);
-void     dc_allow(dc_state_t *s, const uint8_t id[6], bool on);
-void dc_begin_safe(dc_state_t *s, uint32_t now_ms, uint32_t dur_ms);
+
+// NOT_SAVED is never returned by dc_allow; the device glue uses it when the write fails.
+typedef enum { DC_ALLOW_FULL = 0, DC_ALLOW_OK, DC_ALLOW_SESSION, DC_ALLOW_NOT_SAVED } dc_allow_result_t;
+
+// The user's Trust / Untrust. A rotating address is trusted until restart only.
+// A stable one is stored; a full list gives up its oldest learned entry.
+dc_allow_result_t dc_allow(dc_state_t *s, const uint8_t id[6], bool on);
+
+// Devices seen close during a safe window are trusted. `keep` also stores the
+// non-rotating ones, while there is room.
+void dc_begin_safe(dc_state_t *s, uint32_t now_ms, uint32_t dur_ms, bool keep);
+
+// Replace the trust list with a stored one. `stride` is sizeof(dc_allow_ent_t),
+// or 6 for the old MAC-only list (imported as learned). A damaged blob keeps its
+// whole entries, up to DC_ALLOW_MAX.
+void dc_allow_load(dc_state_t *s, const uint8_t *blob, size_t len, size_t stride);
+
 
 // Currently-heard devices flagged THREAT or ALLOW (mutually exclusive), with
 // their category. For the radar blips. Returns count (<= max).

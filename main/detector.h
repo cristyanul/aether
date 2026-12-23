@@ -26,7 +26,8 @@ int      detector_allowlist(uint8_t (*out)[6], int max);
 int      detector_kind_alerts(dc_kind_alert_t *out, int max);
 int      detector_threatlog(threat_log_t *out, int max);   // newest-first
 bool     detector_alert(void);   // local threat OR live peer report (drives the LED)
-void     detector_allow(const uint8_t id[6], bool on);
+// DC_ALLOW_NOT_SAVED: applied until restart, but not written to flash.
+dc_allow_result_t detector_allow(const uint8_t id[6], bool on);
 void     detector_begin_safe(void);
 void     detector_hint_macro_move(void);
 void     detector_report_cfo(dc_radio_t radio, const uint8_t id[6], int32_t cfo_hz, uint16_t sigma_hz);

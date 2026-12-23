@@ -377,9 +377,22 @@ function showBlip(d) {
     btn.onclick = () => setAllow(d.id, isThreat);   // threat/peer -> trust; trusted -> untrust
     el.appendChild(btn);
 }
+const ALLOW_NOTES = {
+    ok: '',
+    session: 'This device changes its address. It stays trusted until Aether restarts.',
+    full: 'The trusted list is full. Remove a device first.',
+    'not saved': 'Could not save. The change lasts until Aether restarts.'
+};
 async function setAllow(id, on) {
-    await fetch('/api/allow', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: id, on: on }) });
+    const note = document.getElementById('allow-note');
+    try {
+        const res = await fetch('/api/allow', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: id, on: on }) });
+        const r = await res.json().catch(() => null);
+        note.textContent = ALLOW_NOTES[r?.status] ?? ('Error ' + res.status);
+    } catch (e) {
+        note.textContent = 'Offline — could not reach Aether.';
+    }
     document.getElementById('blip-detail').style.display = 'none';
     fetchRadar();
 }

@@ -559,9 +559,18 @@ static esp_err_t api_allow_post(httpd_req_t *req) {
     }
     bool on = cjson_get_bool(root, "on", true); // default add
     cJSON_Delete(root);
-    detector_allow(id, on);
+    dc_allow_result_t r = detector_allow(id, on);
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
+    switch (r) {
+    case DC_ALLOW_OK:      return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
+    case DC_ALLOW_SESSION: return httpd_resp_sendstr(req, "{\"status\":\"session\"}");
+    case DC_ALLOW_FULL:
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "{\"status\":\"full\"}");
+    default:
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "{\"status\":\"not saved\"}");
+    }
 }
 
 static esp_err_t api_safe_post(httpd_req_t *req) {

@@ -11,6 +11,7 @@
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "nvs.h"
+#include <stdlib.h>
 #include <string.h>
 
 static const char *TAG = "aether-detect";
@@ -18,33 +19,51 @@ static const char *TAG = "aether-detect";
 #define SAFE_WINDOW_MS   180000u   // 3 min learning window (boot + on demand)
 
 #define DET_NS    "aether-det"
-#define DET_KEY   "allow"
+#define DET_KEY   "allow2"   // dc_allow_ent_t[]
+#define OLD_KEY   "allow"    // 6-byte MACs, imported once
 
 static dc_state_t       s_state;
 static QueueHandle_t    s_queue;
 static SemaphoreHandle_t s_lock;   // guards s_state for UI reads
 
+// Reads the whole blob whatever its size, so a damaged list is not dropped whole.
+static esp_err_t allow_read(nvs_handle_t h, const char *key, size_t stride)
+{
+    size_t sz = 0;
+    esp_err_t err = nvs_get_blob(h, key, NULL, &sz);
+    if (err != ESP_OK) return err;
+    uint8_t *buf = malloc(sz ? sz : 1);
+    if (!buf) return ESP_ERR_NO_MEM;
+    err = nvs_get_blob(h, key, buf, &sz);
+    if (err == ESP_OK) dc_allow_load(&s_state, buf, sz, stride);
+    free(buf);
+    return err;
+}
+
+static bool allow_save(void)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(DET_NS, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, DET_KEY, s_state.allow, s_state.nallow * sizeof(s_state.allow[0]));
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK) ESP_LOGE(TAG, "trust list not saved: %s", esp_err_to_name(err));
+    return err == ESP_OK;
+}
+
 static void allow_load(void)
 {
     nvs_handle_t h;
-    if (nvs_open(DET_NS, NVS_READONLY, &h) != ESP_OK) return;
-    size_t sz = sizeof(s_state.allow);
-    uint8_t buf[sizeof(s_state.allow)];
-    if (nvs_get_blob(h, DET_KEY, buf, &sz) == ESP_OK && (sz % 6) == 0) {
-        int n = (int)(sz / 6);
-        if (n > DC_ALLOW_MAX) n = DC_ALLOW_MAX;
-        memcpy(s_state.allow, buf, n * 6);
-        s_state.nallow = n;
-    }
-    nvs_close(h);
-}
-
-static void allow_save(void)
-{
-    nvs_handle_t h;
     if (nvs_open(DET_NS, NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_blob(h, DET_KEY, s_state.allow, s_state.nallow * 6);
-    nvs_commit(h);
+    // The old key counts only while the new one does not exist, so a power cut
+    // before the erase cannot bring removed entries back.
+    if (allow_read(h, DET_KEY, sizeof(dc_allow_ent_t)) == ESP_ERR_NVS_NOT_FOUND &&
+        allow_read(h, OLD_KEY, 6) == ESP_OK && allow_save()) {
+        nvs_erase_key(h, OLD_KEY);
+        nvs_commit(h);
+    }
     nvs_close(h);
 }
 
@@ -205,21 +224,21 @@ uint32_t detector_threat_count(void)
     return n;
 }
 
-void detector_allow(const uint8_t id[6], bool on)
+dc_allow_result_t detector_allow(const uint8_t id[6], bool on)
 {
-    if (!s_lock) return;
-    if (xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) {
-        dc_allow(&s_state, id, on);
-        allow_save();
-        xSemaphoreGive(s_lock);
-    }
+    if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return DC_ALLOW_NOT_SAVED;
+    dc_allow_result_t r = dc_allow(&s_state, id, on);
+    // SESSION and FULL leave the stored list as it was.
+    if (r == DC_ALLOW_OK && !allow_save()) r = DC_ALLOW_NOT_SAVED;
+    xSemaphoreGive(s_lock);
+    return r;
 }
 
 void detector_begin_safe(void)
 {
     if (!s_lock) return;
     if (xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) {
-        dc_begin_safe(&s_state, now_ms(), SAFE_WINDOW_MS);
+        dc_begin_safe(&s_state, now_ms(), SAFE_WINDOW_MS, true);
         xSemaphoreGive(s_lock);
     }
 }
@@ -299,9 +318,9 @@ static void detector_task(void *arg)
         }
         memcpy(kind_reported, kflag, sizeof(kind_reported));
 
-        // Auto-learn (the boot/safe window) grows the allowlist in RAM; persist
-        // it so the learned home baseline survives a reboot or reflash. Growth
-        // only happens during a safe window, so this is not a hot-path write.
+        // "I'm safe" grows the allowlist in RAM; persist it so the learned home
+        // baseline survives a reboot or reflash. Growth only happens during that
+        // window, so this is not a hot-path write.
         if (s_state.nallow != allow_before) allow_save();
         xSemaphoreGive(s_lock);
         if (scene_due) sentinel_on_scene_change();
@@ -318,7 +337,7 @@ void detector_start(void)
     s_queue = xQueueCreate(32, sizeof(dc_sighting_t));
     if (!s_lock || !s_queue) { ESP_LOGE(TAG, "alloc failed"); return; }
     s_state.scene_started_ms = now_ms();
-    dc_begin_safe(&s_state, now_ms(), SAFE_WINDOW_MS); // learn at boot
+    dc_begin_safe(&s_state, now_ms(), SAFE_WINDOW_MS, false); // learn at boot, for this session only
     xTaskCreate(detector_task, "aether_det", 4096, NULL, 4, NULL);
     ESP_LOGW(TAG, "follower detection started (learning %lus)",
              (unsigned long)(SAFE_WINDOW_MS / 1000));

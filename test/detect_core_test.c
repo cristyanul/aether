@@ -142,7 +142,7 @@ static void test_scoring(void) {
 
 static void test_safe_window_autolearn(void) {
     dc_state_t s; dc_init(&s);
-    dc_begin_safe(&s, 0, 5000);          // safe for 5s
+    dc_begin_safe(&s, 0, 5000, false);          // safe for 5s
     dc_sighting_t mine = mk(0x20, -40, DC_RADIO_BLE);
     dc_ingest(&s, &mine, 1000);          // close + within window -> auto-trust
     CHECK(dc_find(&s, mine.id)->flags & DC_F_ALLOW);
@@ -194,7 +194,7 @@ static void kind_scene(dc_state_t *s, uint32_t *t, const uint8_t *fm_tail, int n
 static void test_kind_baseline_owner_aware(void) {
     dc_state_t s; dc_init(&s);
     s.scene_ms = 1000; s.persist_scenes = 3;
-    dc_begin_safe(&s, 0, 4000);                 // learn window covers the baseline scenes
+    dc_begin_safe(&s, 0, 4000, false);                 // learn window covers the baseline scenes
 
     uint32_t t = 100;
     dc_sighting_t fm = mk_fm(0x01, -50); dc_ingest(&s, &fm, t);     // your AirTag
@@ -259,7 +259,7 @@ static void test_kind_survives_mac_rotation(void) {
 static void test_own_tracker_not_flagged_after_rotation(void) {
     dc_state_t s; dc_init(&s);
     s.scene_ms = 1000; s.persist_scenes = 3;
-    dc_begin_safe(&s, 0, 2000);                 // safe window covers only the baseline scene
+    dc_begin_safe(&s, 0, 2000, false);                 // safe window covers only the baseline scene
 
     uint32_t t = 100;
     dc_sighting_t a0 = mk_fm(0x01, -50); dc_ingest(&s, &a0, t);   // your AirTag, MAC-A
@@ -293,7 +293,7 @@ static void test_own_tracker_not_flagged_after_rotation(void) {
 static void test_safe_window_wraparound(void) {
     dc_state_t s; dc_init(&s);
     uint32_t base = 0xFFFFF000u;          // near the u32 wrap point
-    dc_begin_safe(&s, base, 8000);        // window ends at base+8000, which wraps past 0
+    dc_begin_safe(&s, base, 8000, false);        // window ends at base+8000, which wraps past 0
     dc_sighting_t mine = mk(0x20, -40, DC_RADIO_BLE);
     dc_ingest(&s, &mine, base + 2000);    // 2s into the window -> should auto-trust
     CHECK(dc_find(&s, mine.id)->flags & DC_F_ALLOW);
@@ -331,7 +331,7 @@ static void test_peer_corroboration(void) {
 static void run_separated_scenario(dc_state_t *s, uint8_t follow_sep) {
     dc_init(s);
     s->scene_ms = 1000;
-    dc_begin_safe(s, 0, 5000);                       // safe window: learn baseline
+    dc_begin_safe(s, 0, 5000, false);                       // safe window: learn baseline
     uint32_t t = 100;
     dc_sighting_t mine = mk_fm(0x01, -50); mine.separated = 0;   // your own AirTag
     dc_ingest(s, &mine, t);
@@ -418,6 +418,137 @@ static void test_cfo_frame_finds_ble_device(void) {
     CHECK(id[0] == 0xc1 && id[5] == 0x66);
 }
 
+// Stable (non-rotating) ids, numbered.
+static dc_sighting_t mk_st(uint8_t last) {
+    dc_sighting_t s = mk(last, -40, DC_RADIO_BLE);
+    s.id[0] = 0x5a;
+    return s;
+}
+
+static bool stored(const dc_state_t *s, const uint8_t id[6], uint8_t user) {
+    for (int i = 0; i < s->nallow; i++)
+        if (memcmp(s->allow[i].id, id, 6) == 0) return s->allow[i].user == user;
+    return false;
+}
+
+static bool trusted(dc_state_t *s, const uint8_t id[6]) {
+    dc_dev_t *d = dc_find(s, id);
+    return d && (d->flags & DC_F_ALLOW);
+}
+
+// 40 stable devices seen close inside a safe window.
+static void learn40(dc_state_t *s, bool keep) {
+    dc_init(s);
+    dc_begin_safe(s, 0, 5000, keep);
+    for (uint8_t i = 0; i < 40; i++) {
+        dc_sighting_t x = mk_st(i); dc_ingest(s, &x, 1000);
+        CHECK(trusted(s, x.id));
+    }
+}
+
+static void test_learning_window_storage(void) {
+    dc_state_t s;
+    learn40(&s, false);                          // boot window: session only
+    CHECK(s.nallow == 0);
+    learn40(&s, true);                           // "I'm safe": stored, never evicts
+    CHECK(s.nallow == DC_ALLOW_MAX);
+    for (uint8_t i = 0; i < DC_ALLOW_MAX; i++) CHECK(stored(&s, mk_st(i).id, 0));
+
+    // trusted by the boot window, then "I'm safe": it gets stored after all
+    dc_init(&s);
+    dc_sighting_t a = mk_st(1);
+    dc_begin_safe(&s, 0, 5000, false);
+    dc_ingest(&s, &a, 1000);
+    dc_begin_safe(&s, 2000, 5000, true);
+    dc_ingest(&s, &a, 3000);
+    CHECK(stored(&s, a.id, 0));
+}
+
+static void test_user_trust_on_full_list(void) {
+    dc_state_t s; learn40(&s, true);
+    dc_sighting_t mine = mk_st(100);
+    CHECK(dc_allow(&s, mine.id, true) == DC_ALLOW_OK);
+    CHECK(s.nallow == DC_ALLOW_MAX);
+    CHECK(stored(&s, mine.id, 1));
+    CHECK(!stored(&s, mk_st(0).id, 0));          // the oldest learned entry is the one gone
+    for (uint8_t i = 1; i < DC_ALLOW_MAX; i++) CHECK(stored(&s, mk_st(i).id, 0));
+
+    // an existing learned entry becomes a user entry
+    CHECK(dc_allow(&s, mk_st(5).id, true) == DC_ALLOW_OK);
+    CHECK(s.nallow == DC_ALLOW_MAX);
+    CHECK(stored(&s, mk_st(5).id, 1));
+
+    // 32 user entries: a 33rd is refused and nothing changes
+    dc_init(&s);
+    for (uint8_t i = 0; i < DC_ALLOW_MAX; i++) CHECK(dc_allow(&s, mk_st(i).id, true) == DC_ALLOW_OK);
+    dc_sighting_t extra = mk_st(200); dc_ingest(&s, &extra, 1000);
+    static dc_state_t before;
+    before = s;
+    CHECK(dc_allow(&s, extra.id, true) == DC_ALLOW_FULL);
+    CHECK(memcmp(&before, &s, sizeof(s)) == 0);
+    CHECK(dc_allow(&s, mk_st(3).id, false) == DC_ALLOW_OK);   // removing always works
+    CHECK(dc_allow(&s, extra.id, true) == DC_ALLOW_OK);
+}
+
+static void test_rotating_trust_is_session_only(void) {
+    dc_state_t s; dc_init(&s);
+    dc_sighting_t r = mk_st(1); r.rotating = 1;
+    dc_begin_safe(&s, 0, 5000, true);
+    dc_ingest(&s, &r, 1000);
+    CHECK(trusted(&s, r.id));
+    CHECK(s.nallow == 0);
+
+    dc_sighting_t r2 = mk_st(2); r2.rotating = 1;
+    dc_ingest(&s, &r2, 6000);                    // after the window
+    CHECK(!trusted(&s, r2.id));
+    CHECK(dc_allow(&s, r2.id, true) == DC_ALLOW_SESSION);
+    CHECK(trusted(&s, r2.id));
+    CHECK(s.nallow == 0);
+
+    // the user's session trust is not lost when the device table churns
+    for (int i = 0; i < 2 * DC_MAX_DEVICES; i++) {
+        dc_sighting_t c = mk((uint8_t)i, -50, DC_RADIO_WIFI); c.id[1] = (uint8_t)(i >> 8);
+        dc_ingest(&s, &c, 7000u + (uint32_t)i);
+    }
+    CHECK(trusted(&s, r2.id));
+    CHECK(s.ndev == DC_MAX_DEVICES);
+
+    CHECK(dc_allow(&s, r2.id, false) == DC_ALLOW_OK);       // no list entry, still works
+    CHECK(!trusted(&s, r2.id));
+}
+
+static void test_untrust_clears_flag_and_entry(void) {
+    dc_state_t s; dc_init(&s);
+    dc_sighting_t a = mk_st(1); dc_ingest(&s, &a, 1000);
+    CHECK(dc_allow(&s, a.id, true) == DC_ALLOW_OK);
+    CHECK(trusted(&s, a.id) && s.nallow == 1);
+    CHECK(dc_allow(&s, a.id, false) == DC_ALLOW_OK);
+    CHECK(!trusted(&s, a.id) && s.nallow == 0);
+}
+
+static void test_allow_load(void) {
+    dc_state_t s; dc_init(&s);
+    static uint8_t blob[40 * 7];
+    for (int i = 0; i < 40; i++) {
+        uint8_t *e = &blob[i * 7];
+        memset(e, 0, 7); e[5] = (uint8_t)i; e[6] = (uint8_t)(i & 1);
+    }
+    dc_allow_load(&s, blob, 2 * 7 + 3, 7);       // torn tail: whole entries survive
+    CHECK(s.nallow == 2);
+    CHECK(s.allow[0].user == 0 && s.allow[1].user == 1 && s.allow[1].id[5] == 1);
+    dc_allow_load(&s, blob, sizeof(blob), 7);    // oversize: first DC_ALLOW_MAX
+    CHECK(s.nallow == DC_ALLOW_MAX);
+    CHECK(s.allow[DC_ALLOW_MAX - 1].id[5] == DC_ALLOW_MAX - 1);
+
+    static const uint8_t old[13] = { 1,2,3,4,5,6, 7,8,9,10,11,12, 13 };   // old 6-byte list
+    dc_allow_load(&s, old, sizeof(old), 6);
+    CHECK(s.nallow == 2);
+    CHECK(s.allow[0].user == 0 && s.allow[1].user == 0);
+    CHECK(memcmp(s.allow[1].id, old + 6, 6) == 0);
+    dc_allow_load(&s, old, 0, 6);
+    CHECK(s.nallow == 0);
+}
+
 int main(void) {
     test_ingest_adds_and_updates();
     test_scene_survival();
@@ -434,6 +565,11 @@ int main(void) {
     test_macro_move_hint_forces_scene_change();
     test_cfo_relinks_rotated_mac();
     test_cfo_frame_finds_ble_device();
+    test_learning_window_storage();
+    test_user_trust_on_full_list();
+    test_rotating_trust_is_session_only();
+    test_untrust_clears_flag_and_entry();
+    test_allow_load();
     if (g_fail) { printf("%d CHECK(s) FAILED\n", g_fail); return 1; }
     printf("OK\n"); return 0;
 }

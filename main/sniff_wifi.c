@@ -78,6 +78,7 @@ static void rx_cb(void *buf, wifi_promiscuous_pkt_type_t type)
     dc_sighting_t s = {0};
     s.radio   = DC_RADIO_WIFI;
     memcpy(s.id, src, 6);
+    s.rotating = (src[0] & 0x02) != 0;   // locally administered = randomised
     s.rssi    = p->rx_ctrl.rssi;
     s.channel = p->rx_ctrl.channel;
     s.fp      = ies ? fp_wifi_probe(ies, ies_len) : 0;
