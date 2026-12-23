@@ -2,20 +2,22 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include "place_core.h"   // place_t
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// 44 bytes each, all of it static RAM on the C6. 256 already find a follower among 250 devices; the rest is
+// 48 bytes each, all of it static RAM on the C6. 256 already find a follower among 250 devices; the rest is
 // room for a place where most of them are close, and for a flood of made-up addresses.
 #define DC_MAX_DEVICES 384
 #define DC_KEEP_MAX    (DC_MAX_DEVICES / 2)   // records worth keeping that may push newcomers out
 #define DC_ALLOW_MAX   32
 
 typedef enum { DC_RADIO_BLE = 0, DC_RADIO_WIFI = 1 } dc_radio_t;
-typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE, DC_TRK_GOOGLE_FMDN } dc_tracker_t;
-#define DC_TRK_COUNT 5   // number of dc_tracker_t values (index by the enum)
+typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE, DC_TRK_GOOGLE_FMDN,
+               DC_TRK_CHIPOLO, DC_TRK_OTHER } dc_tracker_t;   // OTHER: speaks the common tracker format, network unknown
+#define DC_TRK_COUNT 7   // number of dc_tracker_t values (index by the enum)
 
 // device-record flags
 #define DC_F_ALLOW   0x01u   // trusted ("my device")
@@ -28,17 +30,25 @@ typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE
 #define DC_F_REPORTED 0x80u  // dc_report handed this follower out; kept while only its level goes up and down
 
 // One stored trust-list entry. Also the NVS layout.
+// A tag that may play its sound for a stranger: away from its owner, and of a network with a known way.
+static inline bool dc_can_ring(uint8_t radio, uint8_t kind, uint8_t away)
+{
+    return radio == DC_RADIO_BLE && away &&
+           (kind == DC_TRK_APPLE_FINDMY || kind == DC_TRK_GOOGLE_FMDN || kind == DC_TRK_OTHER);
+}
+
 typedef struct { uint8_t id[6]; uint8_t user; } dc_allow_ent_t;   // user 1 = the user tapped Trust
 
 typedef struct {
     dc_radio_t radio;
-    uint8_t    id[6];
+    uint8_t    id[6];         // in frame order (AA:BB:..) for both radios
     int8_t     rssi;
     uint8_t    channel;
     uint16_t   fp;            // fingerprint (BLE payload / Wi-Fi OUI+IE hash)
     uint8_t    tracker_kind;  // dc_tracker_t
     uint8_t    separated;     // 1 = tracker in DULT separated / offline-finding mode
     uint8_t    rotating;      // 1 = private address that changes: never stored as trusted
+    uint8_t    random_addr;   // BLE: 1 = a random address, 0 = a public one; needed to connect to it
 } dc_sighting_t;
 
 typedef struct {
@@ -61,6 +71,8 @@ typedef struct {
     bool     has_cfo;
     bool     superseded;      // the device moved to a new address: this record is spent
     int8_t   rssi_ewma;
+    int8_t   rssi_then[2];    // rssi_ewma at the end of the last scene and of the one before
+    uint8_t  random_addr;     // see dc_sighting_t
     // What scenes_survived and first_seen_ms would be had this record not taken
     // over another: a wrong link is undone by going back to them.
     uint8_t  own_scenes;
@@ -69,13 +81,19 @@ typedef struct {
     uint32_t own_first_ms;
 } dc_dev_t;
 
+// How sure we are that it follows. MAYBE: only a swarm peer says so.
+typedef enum { DC_MAYBE = 0, DC_LIKELY, DC_VERY_LIKELY } dc_sure_t;
+
 typedef struct {
     uint8_t  id[6];
     uint8_t  radio;
     uint8_t  tracker_kind;
     int8_t   rssi;
     uint16_t minutes;   // observed duration, minutes
-    uint8_t  scenes;
+    uint8_t  scenes;    // moves it stayed through; of a tracker that changes its address: its kind
+    uint8_t  sure;      // dc_sure_t
+    bool     away;      // a tracker seen away from its owner
+    int8_t   trend;     // against a minute ago: 1 closer, -1 farther
     uint16_t fp;        // fingerprint (for kind+fp peer matching across MAC churn)
     bool     from_peer; // a swarm peer reported this address: no need to tell the swarm
 } dc_threat_t;
@@ -88,7 +106,8 @@ typedef struct {
     uint8_t kind;       // dc_tracker_t
     uint8_t present;    // distinct close devices of this kind in the latest scene
     uint8_t baseline;   // learned normal count (yours)
-    uint8_t scenes;     // scene changes survived above baseline
+    uint8_t scenes;     // scene changes survived, by the count that raised it
+    bool    away;       // raised (also) by trackers away from their owner, whatever the baseline
 } dc_kind_alert_t;
 
 // A threat reported by a swarm peer (shared over ESP-NOW). Used to corroborate:
@@ -110,7 +129,9 @@ typedef struct {
     uint8_t  tracker_kind;
     int8_t   rssi;
     uint16_t minutes;
-    uint8_t  scenes;
+    uint8_t  scenes, sure;   // the four as in dc_threat_t
+    bool     away;
+    int8_t   trend;
     uint8_t  category;  // dc_category_t
 } dc_radar_t;
 
@@ -158,6 +179,7 @@ typedef struct {
 
     // External macro-location movement hint (e.g. LTE serving-cell handover from S3).
     bool      macro_move_hint;
+    uint8_t   place;          // place_t, for the scene that ends next
 } dc_state_t;
 
 void      dc_init(dc_state_t *s);
@@ -217,6 +239,10 @@ void dc_ingest_peer(dc_state_t *s, const uint8_t id[6], uint8_t kind,
 // Hint from an external macro-location anchor (LTE cell handover) that physical
 // movement occurred; forces scene_change=true on the next dc_scene_tick().
 void dc_hint_macro_move(dc_state_t *s);
+
+// What the access points say about the scene that ends next. PLACE_SAME: devices came and went, but we did not
+// move, so nothing followed us. PLACE_NEW counts as movement, like the hint above, which outweighs PLACE_SAME.
+void dc_hint_place(dc_state_t *s, place_t place);
 
 // Attach a Carrier Frequency Offset measurement (from the S3 SDR Sentinel) to a
 // device. A new device and one that just went silent are linked as one device

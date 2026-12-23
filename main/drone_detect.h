@@ -35,6 +35,7 @@ typedef struct {
     int8_t   rssi;
     uint16_t freq_mhz;
     bool     has_loc;
+    bool     own_loc;   // the drone's own position, not the operator's
     int32_t  lat_e7;    // latitude * 1e7
     int32_t  lon_e7;    // longitude * 1e7
     int16_t  alt_m;     // geodetic altitude (meters)
@@ -45,11 +46,17 @@ typedef struct {
 typedef struct {
     drone_rec_t tracks[DRONE_MAX_TRACKS];
     int         ntracks;
+    int         newest;     // the track created last
 } drone_state_t;
 
 void drone_init(drone_state_t *s);
 
-// Returns true when a NEW drone track is created (rising edge for alerts/logs).
+// A network name that a drone or its remote control sends.
+bool drone_ssid(const char *ssid, size_t len);
+
+// The ingest functions return true when a NEW drone track is created (rising edge for alerts/logs):
+// drone_newest() is that track.
+const drone_rec_t *drone_newest(const drone_state_t *s);
 bool drone_ingest_ble(drone_state_t *s, const uint8_t mac[6], int8_t rssi,
                       const uint8_t *adv, uint8_t len, uint32_t now_ms);
 

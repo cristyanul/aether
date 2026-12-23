@@ -136,10 +136,9 @@ uint32_t sentinel_plmn(int mcc, int mnc, int mnc_digits);
 // Parse one NUL-terminated line from the S3 Sentinel. Returns true on success.
 bool sentinel_parse_line(const char *line, sentinel_msg_t *out);
 
-// Frame order (AA:BB:..) to NimBLE ble_addr_t.val order (least significant byte first).
-void sentinel_mac_to_addr(const uint8_t mac[6], uint8_t addr[6]);
-// The id the detector knows a CFO report's device by: NimBLE order for BLE, frame order for Wi-Fi.
-void sentinel_cfo_id(const sentinel_cfo_t *c, uint8_t id[6]);
+// Frame order (AA:BB:..), used everywhere here, to NimBLE's ble_addr_t.val order (least significant byte
+// first) and back.
+void sentinel_mac_swap(const uint8_t from[6], uint8_t to[6]);
 
 // Format a command frame "$CMD,<cmd>[,<arg>]*<XXXX>\n" into buf.
 // Returns the number of bytes written (excluding NUL), or -1 on error/truncation.

@@ -29,6 +29,7 @@
 #include "esp_event.h"
 #include "config.h"
 #include "remote_alert.h"
+#include "finder.h"
 #include "hw_caps.h"
 #include "chan_plan.h"
 #include "airtime_arb.h"
@@ -119,6 +120,10 @@ static uint8_t sweep_channel(void)
 static uint8_t coverage_channel(const aether_cfg_t *cfg) {
     // Only every 4th hop sweeps: a flood or deauth is still found on the usual channels.
     static uint8_t hop;
+    // A search listens every other hop where its device was heard; the hops between go on sensing the rest.
+    static bool other;
+    uint8_t wanted = finder_channel();
+    if (wanted && (other = !other)) return wanted;
     if (remote_alert_listening() && hop++ % 4 == 0) return sweep_channel();
     if (cfg->swarm_enabled) {
         int nodes = swarm_node_count();

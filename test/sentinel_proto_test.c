@@ -130,7 +130,7 @@ int main(void)
 
     // 8f. Frame order to NimBLE order
     uint8_t addr[6];
-    sentinel_mac_to_addr(decoy, addr);
+    sentinel_mac_swap(decoy, addr);
     assert(memcmp(addr, (uint8_t[6]){ 0x11, 0x00, 0x10, 0xe7, 0x0a, 0xc6 }, 6) == 0);
 
     // 8g. End of one LTE scan, also when it found nothing

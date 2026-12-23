@@ -5,6 +5,7 @@
 #include "events.h"
 #include "remote_alert.h"
 #include "walk_store.h"
+#include "finder.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -132,6 +133,24 @@ static void journal_save(void)
     }
 }
 
+// The access points around. Its own lock: beacons come from the Wi-Fi task, which must not wait for s_lock.
+static place_state_t s_place;
+static portMUX_TYPE  s_place_mux = portMUX_INITIALIZER_UNLOCKED;
+
+void detector_report_ap(const uint8_t bssid[6], int8_t rssi)
+{
+    taskENTER_CRITICAL(&s_place_mux);
+    place_heard(&s_place, bssid, rssi);
+    taskEXIT_CRITICAL(&s_place_mux);
+}
+
+void detector_wifi_busy(void)
+{
+    taskENTER_CRITICAL(&s_place_mux);
+    place_spoil(&s_place);
+    taskEXIT_CRITICAL(&s_place_mux);
+}
+
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
 // The walk recording gets what the core got, with the core's time. Called under s_lock, right after.
@@ -156,6 +175,17 @@ void detector_hint_macro_move(void)
     }
 }
 
+// Called with the lock held, when an address was found to go on under a new one.
+static void follow_search(void)
+{
+    uint32_t silent_s;
+    find_t f = finder_get(&silent_s);
+    const dc_dev_t *d = f.mode == FIND_RUNNING ? dc_find(&s_state, f.id) : NULL;
+    if (!d || d->radio != f.radio || !d->heir) return;
+    while (d->heir) d = &s_state.dev[d->heir - 1];
+    finder_moved(d->id);
+}
+
 void detector_report_cfo(dc_radio_t radio, const uint8_t id[6], int32_t cfo_hz, uint16_t sigma_hz)
 {
     if (!s_lock || !id) return;
@@ -171,8 +201,19 @@ void detector_report_cfo(dc_radio_t radio, const uint8_t id[6], int32_t cfo_hz, 
             memcpy(r.d.cfo.id, id, 6);
             walk_store_put(&r);
         }
+        if (linked) follow_search();
         xSemaphoreGive(s_lock);
     }
+}
+
+bool detector_ring_target(const uint8_t id[6], bool *random_addr)
+{
+    if (!s_lock || xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) != pdTRUE) return false;
+    const dc_dev_t *d = dc_find(&s_state, id);
+    bool ok = d && dc_can_ring(d->radio, d->tracker_kind, d->separated);
+    if (ok) *random_addr = d->random_addr;
+    xSemaphoreGive(s_lock);
+    return ok;
 }
 
 void detector_shift_cfo(int32_t delta_ppb)
@@ -313,7 +354,10 @@ static void detector_task(void *arg)
         bool got = (xQueueReceive(s_queue, &sg, pdMS_TO_TICKS(1000)) == pdTRUE);
         if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) continue;
         uint32_t t = now_ms();
-        if (s_paused) s_state.safe_until_ms = window_held(s_state.safe_until_ms, last_ms, t);
+        if (s_paused) {
+            detector_wifi_busy();
+            s_state.safe_until_ms = window_held(s_state.safe_until_ms, last_ms, t);
+        }
         last_ms = t;
         uint32_t walk = walk_store_session();
         if (walk && walk != walk_seen) {   // a new recording starts from what the core holds
@@ -338,8 +382,14 @@ static void detector_task(void *arg)
 
         bool scene_due = dc_due_scene(&s_state, t);
         if (scene_due) {
+            taskENTER_CRITICAL(&s_place_mux);
+            place_t place = place_judge(&s_place);
+            place_next(&s_place, place == PLACE_NEW || s_state.macro_move_hint);
+            taskEXIT_CRITICAL(&s_place_mux);
+            dc_hint_place(&s_state, place);
             dc_scene_tick(&s_state, t);
-            walk_mark(WALK_SCENE, t);
+            walk_rec_t r = { .type = WALK_SCENE, .t_ms = t, .d.place = (uint8_t)place };
+            walk_store_put(&r);
         }
         dc_score(&s_state, t);
 
@@ -360,7 +410,7 @@ static void detector_task(void *arg)
         if (nrep) journal_save();
         for (int i = 0; i < nrep; i++) {
             events_record_follower(rep[i].radio, rep[i].tracker_kind, rep[i].rssi, rep[i].minutes);
-            remote_alert_follower(rep[i].radio, rep[i].tracker_kind, rep[i].rssi, rep[i].minutes);
+            remote_alert_follower(&rep[i]);
             // Loop guard: never re-broadcast a threat a peer reported.
             if (!rep[i].from_peer) {
                 swarm_threat_t out = {0};

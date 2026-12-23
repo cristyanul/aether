@@ -154,6 +154,16 @@
                         </label>
                         <span class="label-text">Low-Power Sentry Mode (idle PS)</span>
                     </div>
+
+                    <div class="input-group">
+                        <label for="recorder_alert">Alerts about recording devices</label>
+                        <select id="recorder_alert" aria-describedby="recorder-hint">
+                            <option value="0">None</option>
+                            <option value="1">Only sure ones</option>
+                            <option value="2">Likely ones too</option>
+                        </select>
+                    </div>
+                    <p id="recorder-hint" style="margin-bottom:0.75rem;color:#a1a1aa;font-size:0.78rem;">Sure: police cameras, plate readers, street microphones. Likely: camera glasses, surveillance and action cameras; near houses there are many.</p>
                     <div class="advanced-configs" style="margin-top: 2rem; border-top: 1px solid rgba(255,255,255,0.1); padding-top: 1rem;">
                         <h3 style="margin-bottom: 1rem; color: #a1a1aa; font-size: 0.9rem;">BLE Advanced</h3>
                         <div class="input-group">
@@ -290,6 +300,8 @@
                 <p class="radar-caption">Distance = signal strength · direction is not measured</p>
                 <p id="radar-more" role="status" class="radar-caption" hidden></p>
                 <div id="blip-detail" class="blip-detail" style="display:none;"></div>
+                <p id="seek-note" role="status" class="radar-caption"></p>
+                <button id="btn-seek-off" class="btn" type="button" hidden>Cancel</button>
                 <p id="allow-note" role="status" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;min-height:1em;"></p>
                 <button id="btn-safe" class="btn" style="margin-top:1rem;">I'm safe — learn surroundings</button>
                 <p id="safe-note" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;"></p>
@@ -369,6 +381,11 @@
                     <span class="cat-pill">Unicast Deauth <strong id="wc-deauth">0</strong></span>
                     <span class="cat-pill">Matter <strong id="wc-matter">0</strong></span>
                 </div>
+                <details class="trusted-box" open style="margin-top:0.75rem;">
+                    <summary>Recording devices (<span id="recorder-count">0</span>)</summary>
+                    <table id="recorder-table" class="log-table"></table>
+                    <p style="margin-top:.4rem;color:#a1a1aa;font-size:0.78rem;">One line for each maker, heard in the last 10 minutes. A camera that is recording without sending anything cannot be heard.</p>
+                </details>
                 <details class="trusted-box" open style="margin-top:0.75rem;">
                     <summary>Airspace: Drones &amp; VTX (<span id="drone-count">0</span>)</summary>
                     <canvas id="airspace-map" width="280" height="160" class="airspace-map-canvas"></canvas>

@@ -42,6 +42,8 @@
 #include "remote_alert.h"
 #include "wifi_uplink.h"
 #include "walk_store.h"
+#include "finder.h"
+#include "ring_tag.h"
 static const char *TAG = "aether";
 
 // BOOT button GPIO comes from menuconfig (per-board default in Kconfig.projbuild).
@@ -175,9 +177,10 @@ void app_main(void)
                 resumed_ms = esp_log_timestamp();
             }
         }
-        // Asked for on the page: the self-test, the ping, then the recording, so that the tests are not part
+        // Asked for on the page: the self-test, the ping, a tag's sound, then the recording, so that the tests are not part
         // of the walk. Requests are in RAM: a restart forgets them.
-        if (!ui_active && esp_log_timestamp() - resumed_ms >= AFTER_PAGE_MS && !sentinel_tests_step()) {
+        if (!ui_active && esp_log_timestamp() - resumed_ms >= AFTER_PAGE_MS && !sentinel_tests_step() &&
+            !ring_tag_step()) {
             walk_store_ui(false);
         }
         uint32_t delay_ms = 50;
@@ -215,6 +218,7 @@ void app_main(void)
             // Jam (active spectrum attack) takes visual priority over a follower alert.
             if (jam)        st = LED_STATE_JAM;
             else if (alert) st = LED_STATE_ALERT;
+            if (finder_running()) st = LED_STATE_FIND;   // the wearer asked for it and is looking at the light
             if (ui_failed && esp_log_timestamp() - ui_failed_at >= 2000) ui_failed = false;
             if (ui_failed) st = LED_STATE_ERROR;
             status_led_set(st);

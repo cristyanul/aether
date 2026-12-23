@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define WALK_MAGIC "AEW2"          // file header: magic, then 4 zero bytes
+#define WALK_MAGIC "AEW3"          // file header: magic, then 4 zero bytes
 #define WALK_HEADER_LEN 8
 #define WALK_REC_MAX 96            // no encoded record is longer
 #define WALK_BLOCK_LEN 4096u
@@ -26,7 +26,7 @@ extern "C" {
 
 typedef enum {
     WALK_SIGHTING = 1, WALK_CFO = 2, WALK_CELL = 3, WALK_SCAN_END = 4, WALK_JAM = 5,
-    WALK_SCENE = 6,       // the detector closed a scene
+    WALK_SCENE = 6,       // the detector closed a scene, with what the access points said
     WALK_MOVE = 7,        // the LTE guard told the detector that we moved
     WALK_SHIFT = 8,       // the S3 changed its crystal correction: dc_shift_cfo
     WALK_PEER = 9,        // a swarm peer's report
@@ -76,6 +76,7 @@ typedef struct {
         } jam;
         uint16_t seq;          // WALK_BLOCK
         int32_t shift_ppb;
+        uint8_t place;         // WALK_SCENE: place_t
         struct { uint8_t op, flags; uint32_t left_ms, max_ms; } lte;
         struct { uint32_t safe_left_ms, scene_age_ms; uint8_t safe_keep, baseline[DC_TRK_COUNT]; } det;
         struct { uint8_t id[6]; uint8_t flags, user, stored; } trust;

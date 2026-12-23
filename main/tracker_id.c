@@ -30,21 +30,35 @@ uint8_t tracker_identify(const uint8_t *data, uint8_t len)
 
         if (t == 0x16 && vl >= 2) {           // Service Data - 16-bit UUID
             uint16_t uuid = (uint16_t)(v[0] | (v[1] << 8));
-            // Samsung SmartTag broadcasts 0xFD5A only in offline finding, i.e.
-            // separated from its owner's phone — so this is the DULT separated state.
-            if (uuid == 0xFD5A) return DC_TRK_SAMSUNG | TRK_F_SEPARATED;
+            // A Samsung SmartTag sends 0xFD5A always; the low three bits of the first byte are its state.
+            // 2 and 3: without its owner for a while. The others: with the owner, or only just lost.
+            if (uuid == 0xFD5A) {
+                uint8_t state = vl >= 3 ? v[2] & 7 : 0;
+                return DC_TRK_SAMSUNG | (state == 2 || state == 3 ? TRK_F_SEPARATED : 0);
+            }
             // Tile advertises continuously; separation is not encoded, so kind only.
-            if (uuid == 0xFEED) return DC_TRK_TILE;
+            if (uuid == 0xFEED || uuid == 0xFEEC) return DC_TRK_TILE;
             // Google Find My Device Network (FMDN) over Eddystone UUID 0xFEAA:
             // frame type 0x40 = nearby/normal, 0x41 = unwanted-tracking / separated.
             if (uuid == 0xFEAA && vl >= 3) {
                 if (v[2] == 0x41) return DC_TRK_GOOGLE_FMDN | TRK_F_SEPARATED;
                 if (v[2] == 0x40) return DC_TRK_GOOGLE_FMDN;
             }
-            // DULT accessory service UUID 0xFE44 (separated unwanted-tracking advert)
-            if (uuid == 0xFE44) return DC_TRK_GOOGLE_FMDN | TRK_F_SEPARATED;
-            // Chipolo service UUID 0xFE33
-            if (uuid == 0xFE33) return DC_TRK_TILE;
+            // The common format of the IETF draft (DULT): the network, then the near-owner bit.
+            if (uuid == 0xFCB2 && vl >= 4) {
+                uint8_t kind = v[2] == 1 ? DC_TRK_APPLE_FINDMY : v[2] == 2 ? DC_TRK_GOOGLE_FMDN : DC_TRK_OTHER;
+                return kind | (v[3] & 1 ? 0 : TRK_F_SEPARATED);
+            }
+            // Chipolo's own network. Its newer tags are on Apple's or Google's, and count as those.
+            if (uuid == 0xFE33) return DC_TRK_CHIPOLO;
+        }
+
+        if (t == 0x02 || t == 0x03) {         // List of 16-bit service UUIDs
+            for (int k = 0; k + 1 < vl; k += 2) {
+                uint16_t uuid = (uint16_t)(v[k] | (v[k + 1] << 8));
+                if (uuid == 0xFEED || uuid == 0xFEEC) return DC_TRK_TILE;
+                if (uuid == 0xFE33) return DC_TRK_CHIPOLO;
+            }
         }
 
         i += 1 + l;

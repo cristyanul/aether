@@ -69,9 +69,9 @@ int web_radar_json(char *buf, size_t n, const dc_radar_t *dev, int ndev, uint32_
     size_t o = 0;
     put(buf, n, &o, 0, "{\"flagged\":%lu,\"kinds\":[", (unsigned long)flagged);
     for (int i = 0; i < nkinds; i++) {
-        if (!put(buf, n, &o, CLOSE_ROOM, "%s{\"kind\":\"%s\",\"present\":%u,\"baseline\":%u,\"scenes\":%u}",
+        if (!put(buf, n, &o, CLOSE_ROOM, "%s{\"kind\":\"%s\",\"present\":%u,\"baseline\":%u,\"scenes\":%u,\"away\":%u}",
                  i ? "," : "", evlog_tracker_name(kinds[i].kind), kinds[i].present, kinds[i].baseline,
-                 kinds[i].scenes)) {
+                 kinds[i].scenes, kinds[i].away)) {
             ndev = ntrust = 0;   // no short row may slip into the room an alert did not get
             break;
         }
@@ -81,10 +81,12 @@ int web_radar_json(char *buf, size_t n, const dc_radar_t *dev, int ndev, uint32_
         const uint8_t *id = dev[i].id;
         if (!put(buf, n, &o, CLOSE_ROOM,
                  "%s{\"id\":\"%02x%02x%02x%02x%02x%02x\",\"radio\":\"%s\",\"kind\":\"%s\","
-                 "\"rssi\":%d,\"dist_dm\":%d,\"minutes\":%u,\"scenes\":%u,\"cat\":\"%s\"}",
+                 "\"rssi\":%d,\"dist_dm\":%d,\"minutes\":%u,\"scenes\":%u,\"sure\":%u,\"away\":%u,\"trend\":%d,\"ring\":%u,\"cat\":\"%s\"}",
                  i ? "," : "", id[0], id[1], id[2], id[3], id[4], id[5],
                  dev[i].radio == DC_RADIO_BLE ? "ble" : "wifi", evlog_tracker_name(dev[i].tracker_kind),
                  dev[i].rssi, locate_distance_dm(dev[i].rssi, -50), dev[i].minutes, dev[i].scenes,
+                 dev[i].sure, dev[i].away, dev[i].trend,
+                 dev[i].category != DC_CAT_PEER && dc_can_ring(dev[i].radio, dev[i].tracker_kind, dev[i].away),
                  dev[i].category == DC_CAT_THREAT ? "threat" :
                  dev[i].category == DC_CAT_PEER   ? "peer" : "trusted")) break;
     }

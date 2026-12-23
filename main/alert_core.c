@@ -34,12 +34,18 @@ void alert_clean_text(char *s)
     }
 }
 
-int alert_format_follower(char *buf, size_t n, const char *kind_name,
-                          int radio_wifi, int rssi, int minutes)
+int alert_format_follower(char *buf, size_t n, const char *kind_name, const dc_threat_t *t)
 {
-    return snprintf(buf, n, "aether: follower detected (%s, %s, %d dBm, %d min)",
-                    radio_wifi ? "Wi-Fi" : "BLE", kind_name ? kind_name : "device",
-                    rssi, minutes);
+    static const char *const SURE[] = { "may be", "is likely", "is very likely" };
+    char moves[32] = "";
+    if (t->scenes) snprintf(moves, sizeof(moves), ", through %u move%s", t->scenes, t->scenes == 1 ? "" : "s");
+    return snprintf(buf, n, "aether: %s %s following you: %u min%s%s%s%s (%s, %d dBm)",
+                    t->tracker_kind == DC_TRK_NONE || !kind_name ? "a device" : kind_name,
+                    SURE[t->sure <= DC_VERY_LIKELY ? t->sure : DC_MAYBE], t->minutes, moves,
+                    t->away ? ", away from its owner" : "",
+                    t->trend > 0 ? ", getting closer" : t->trend < 0 ? ", getting farther" : "",
+                    t->from_peer ? ", another Aether saw it too" : "",
+                    t->radio == DC_RADIO_WIFI ? "Wi-Fi" : "Bluetooth", t->rssi);
 }
 
 int alert_format_jam(char *buf, size_t n, unsigned band, int peak_dbm,
@@ -237,4 +243,11 @@ uint8_t alert_beacon_channel(const uint8_t *ies, size_t len, uint8_t heard_on)
     }
     if (ch < 1 || ch > 14) ch = heard_on;
     return ch >= 1 && ch <= 14 ? ch : 0;
+}
+
+int alert_format_recorder(char *buf, size_t n, const char *what, const char *maker, const char *sure,
+                          int radio_wifi, int rssi)
+{
+    return snprintf(buf, n, "aether: recording device nearby: %s, %s (%s; %s, %d dBm)", what, maker, sure,
+                    radio_wifi ? "Wi-Fi" : "Bluetooth", rssi);
 }

@@ -46,9 +46,22 @@ static void test_kinds_independent(void) {
 
 static void test_format_sanity(void) {
     char buf[128];
-    int n = alert_format_follower(buf, sizeof(buf), "AirTag", 0, -55, 12);
-    CHECK(n > 0 && n < (int)sizeof(buf));
-    CHECK(strstr(buf, "AirTag") != NULL);
+    char msg[160];
+    dc_threat_t t = { .tracker_kind = DC_TRK_APPLE_FINDMY, .rssi = -55, .minutes = 12, .scenes = 3, .sure = DC_VERY_LIKELY,
+                      .away = true, .trend = 1 };
+    alert_format_follower(msg, sizeof(msg), "Apple Find My", &t);
+    CHECK(!strcmp(msg, "aether: Apple Find My is very likely following you: 12 min, through 3 moves, "
+                       "away from its owner, getting closer (Bluetooth, -55 dBm)"));
+    alert_format_follower(msg, sizeof(msg), "device", &(dc_threat_t){ .radio = DC_RADIO_WIFI, .rssi = -60, .minutes = 9,
+                                                                      .scenes = 1, .sure = DC_LIKELY });
+    CHECK(!strcmp(msg, "aether: a device is likely following you: 9 min, through 1 move (Wi-Fi, -60 dBm)"));
+    t.rssi = -128; t.minutes = 65535; t.scenes = 255; t.trend = -1;   // the longest there is
+    CHECK(alert_format_follower(msg, sizeof(msg), "Google Find My", &t) < (int)sizeof(msg));
+    t.sure = DC_MAYBE; t.scenes = 2; t.from_peer = true;
+    CHECK(alert_format_follower(msg, sizeof(msg), "Google Find My", &t) < (int)sizeof(msg));
+    CHECK(strstr(msg, "may be following you") && strstr(msg, "another Aether saw it too"));
+    CHECK(alert_format_recorder(msg, sizeof(msg), "doorbell or home camera", "Ray-Ban or Oakley", "likely", 1, -100) < 160);
+    CHECK(!strcmp(msg, "aether: recording device nearby: doorbell or home camera, Ray-Ban or Oakley (likely; Wi-Fi, -100 dBm)"));
     int m = alert_format_jam(buf, sizeof(buf), 2, -43, 166, 32);
     CHECK(m > 0 && m < (int)sizeof(buf));
     int j = alert_format_jam(buf, sizeof(buf), 4, -38, 0, 10);

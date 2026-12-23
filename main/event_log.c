@@ -4,6 +4,7 @@
 #include "event_log.h"
 #include "detect_core.h"   // dc_tracker_t
 #include "drone_detect.h"  // drone_src_name
+#include "recorder_id.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -14,7 +15,7 @@ void evlog_init(evlog_t *l)
 
 bool evlog_fakeable(uint8_t kind)
 {
-    return kind == EVLOG_DRONE || kind == EVLOG_ROGUE_AP;
+    return kind == EVLOG_DRONE || kind == EVLOG_ROGUE_AP || kind == EVLOG_RECORDER;
 }
 
 // Ring index of the entry `age` places after the oldest.
@@ -88,6 +89,7 @@ const char *evlog_kind_name(uint8_t k)
         case EVLOG_CELL_ANOMALY: return "cell_anomaly";
         case EVLOG_DRONE:        return "drone";
         case EVLOG_ROGUE_AP:     return "rogue_ap";
+        case EVLOG_RECORDER:     return "recorder";
         default:                 return "none";
     }
 }
@@ -99,6 +101,8 @@ const char *evlog_tracker_name(uint8_t k)
         case DC_TRK_SAMSUNG:      return "Samsung tag";
         case DC_TRK_TILE:         return "Tile";
         case DC_TRK_GOOGLE_FMDN:  return "Google Find My";
+        case DC_TRK_CHIPOLO:      return "Chipolo";
+        case DC_TRK_OTHER:        return "Other tracker";
         default:                  return "device";
     }
 }
@@ -144,6 +148,10 @@ int evlog_format_json(const evlog_entry_t *e, char *buf, size_t n)
                 else PUT("%c", c);
             }
             PUT("\"");
+            break;
+        case EVLOG_RECORDER:
+            PUT(",\"maker\":\"%s\",\"what\":\"%s\",\"sure\":\"%s\",\"rssi\":%d", rec_maker_name(e->d.recorder.maker),
+                rec_what(e->d.recorder.maker), rec_sure_name(e->d.recorder.sure), e->d.recorder.rssi);
             break;
         default: break;
     }

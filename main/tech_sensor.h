@@ -34,6 +34,7 @@ typedef enum {
 typedef struct {
     uint8_t  mac[6];
     uint8_t  cat;      // tech_cat_t
+    bool     matter;   // offers to be set up over Matter
     uint32_t last_ms;
 } tech_seen_t;
 
@@ -81,8 +82,6 @@ typedef struct {
     int              npans;
     uint16_t         deauth_targeted_count;
     uint32_t         deauth_last_ms;
-    uint16_t         matter_count;
-    uint32_t         matter_last_ms;
     char             last_evil_ssid[33];
 } tech_state_t;
 
@@ -102,7 +101,6 @@ tech_cat_t tech_classify_wifi_beacon(tech_state_t *s, const uint8_t bssid[6],
                                      uint32_t now_ms, bool *evil_twin_raised);
 
 void tech_note_targeted_deauth(tech_state_t *s, uint32_t now_ms);
-void tech_note_matter(tech_state_t *s, uint32_t now_ms);
 
 tech_cat_t tech_classify_ble(tech_state_t *s, const uint8_t mac[6], int8_t rssi,
                              const uint8_t *adv, uint8_t len, uint32_t now_ms);

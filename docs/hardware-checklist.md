@@ -86,7 +86,18 @@ This step needs temporary log lines, so it is for somebody who can build the fir
 - **Address changes:** if your own phone is flagged after it changes its address, note whether "CFO listening" shows hits. The limits for following a new address are `LINK_SIGMA_HZ` and `LINK_RSSI_DB` in the same file.
 - **Towers:** false tower flags while you stand still or drive: note the flag from the replay. The thresholds are the `LTE_` constants at the top of `main/lte_guard.c`.
 
-## 9. Alerts over Wi-Fi (if you use them)
+- **Same place or not:** Aether now asks the Wi-Fi access points first. Stay at home for an hour while people pass by: nothing may be flagged. The thresholds are at the top of `main/place_core.c`.
+
+## 9. Find it, make it ring (with a tag of your own)
+
+- **Do:** leave the tag away from its phone until it counts as separated (an AirTag can take hours) and until it is on the radar. Tap it, press "Find it", close the page, walk towards it and away.
+- **Look:** the light.
+- **Normal:** white flashes, clearly faster next to the tag than two rooms away.
+- **If not:** set `FIND_FAR_DBM` and `FIND_NEAR_DBM` in `main/find_core.h` to the levels that the radar shows far away and next to it.
+- **Then:** open the page, tap the tag, "Make it ring", close the page, wait a minute, open it again. **Normal:** the tag plays, and the page says that it took the request.
+- **If not:** note the text on the page and the `aether-ring` lines of the serial log. Check that "Free Heap" is as before, that devices are still seen afterwards, and that a paired phone comes back.
+
+## 10. Alerts over Wi-Fi (if you use them)
 
 - **Do:** fill in the webhook, network name and password, save, press "Send test alert", close the page.
 - **Look:** the message on your phone, "Last webhook alert" on the page, the C6 serial log (`joining on channel ... only`, `alert POST failed`, `not enough memory for HTTPS`).
@@ -100,7 +111,7 @@ This step needs temporary log lines, so it is for somebody who can build the fir
   - with a Wi-Fi monitor, if you have one: what Aether calls out before it joins, and on which channels
   - that Aether senses normally afterwards
 
-## 10. Phone companion (if you use it)
+## 11. Phone companion (if you use it)
 
 Its pairing security has had no independent review.
 
@@ -111,7 +122,7 @@ Its pairing security has had no independent review.
 - **If alerts do not arrive:** check that the app is subscribed to `0004`. If messages are cut short, set the app to ask for larger messages (MTU). Note what the C6 serial log says and report it.
 - **If a phone can pair without typing the PIN, switch the companion off and report it.**
 
-## 11. Recording, storage and update
+## 12. Recording, storage and update
 
 - **Do:** note "Free Heap" before the first recording. Record a long walk, download it, replay it. Then update the C6 from its web page with `build/aether.bin`.
 - **Look:** the recording line on the page; "Rx / CRC Err"; serial log.

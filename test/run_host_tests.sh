@@ -16,29 +16,35 @@ OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 
 fail=0
-run() {
+one() {
     name="$1"; shift
     if ! $CC $CFLAGS "$@" -lm -o "$OUT/$name" 2>"$OUT/$name.log"; then
         echo "BUILD FAIL: $name"
         cat "$OUT/$name.log"
-        fail=1
-        return
-    fi
-    if "$OUT/$name" >"$OUT/$name.out" 2>&1; then
+        : >"$OUT/failed"
+    elif "$OUT/$name" >"$OUT/$name.out" 2>&1; then
         echo "PASS: $name  ($(tail -1 "$OUT/$name.out"))"
     else
         echo "FAIL: $name"
         cat "$OUT/$name.out"
-        fail=1
+        : >"$OUT/failed"
     fi
+}
+# Six suites at a time; each prints its result in one piece.
+run() {
+    while [ "$(jobs -rp | wc -l)" -ge 6 ]; do sleep 0.05; done
+    { r="$(one "$@")"; printf '%s\n' "$r"; } &
 }
 
 run awdl    test/awdl_build_test.c   main/decoys_awdl.c
 run thread  test/thread_build_test.c main/decoys_thread.c
 run tracker test/tracker_id_test.c   main/tracker_id.c
 run detect  -O2 test/detect_core_test.c  main/detect_core.c main/sentinel_proto.c
+run place   test/place_core_test.c   main/place_core.c
+run find    test/find_core_test.c    main/find_core.c
+run ring    test/ring_core_test.c    main/ring_core.c
 run jam     -O2 test/jam_core_test.c main/jam_core.c   # hours of simulated air
-run evlog   test/event_log_test.c    main/event_log.c main/drone_detect.c main/sentinel_proto.c
+run evlog   test/event_log_test.c    main/event_log.c main/recorder_id.c main/drone_detect.c main/sentinel_proto.c
 run fprint  test/fingerprint_test.c  main/fingerprint.c
 run persona test/persona_test.c      main/persona.c
 run swplan  test/swarm_plan_test.c   main/swarm_plan.c
@@ -49,11 +55,12 @@ run compan  test/companion_core_test.c main/companion_core.c main/alert_core.c
 run sentpr  test/sentinel_proto_test.c main/sentinel_proto.c
 run ltegrd  -O2 test/lte_guard_test.c    main/lte_guard.c main/sentinel_proto.c
 run walk    -O2 test/walk_rec_test.c main/walk_rec.c main/detect_core.c main/jam_core.c main/lte_guard.c \
-    main/sentinel_proto.c main/event_log.c main/drone_detect.c
-run webcore test/web_core_test.c     main/web_core.c main/locate.c main/event_log.c main/drone_detect.c main/sentinel_proto.c
+    main/sentinel_proto.c main/event_log.c main/recorder_id.c main/drone_detect.c
+run webcore test/web_core_test.c     main/web_core.c main/locate.c main/event_log.c main/recorder_id.c main/drone_detect.c main/sentinel_proto.c
 run airarb  test/airtime_arb_test.c  main/airtime_arb.c
 run drone   test/drone_detect_test.c main/drone_detect.c main/sentinel_proto.c
-run tech    test/tech_sensor_test.c  main/tech_sensor.c main/tracker_id.c
+run tech    test/tech_sensor_test.c  main/tech_sensor.c main/tracker_id.c main/drone_detect.c main/sentinel_proto.c
+run recid   test/recorder_id_test.c  main/recorder_id.c
 run cfocore -O2 test/cfo_core_test.c     main/cfo_core.c
 run pcaprng test/pcap_ring_test.c    main/pcap_ring.c
 run spec    -O2 -Wframe-larger-than=2048 test/spec_core_test.c main/spec_core.c
@@ -68,6 +75,9 @@ run decwifi -I"$OUT/idf" test/decoys_wifi_test.c main/decoys_awdl.c main/persona
 run ltesch  test/lte_sched_test.c    sentinel_s3/main/lte_sched.c
 run vtx     -O2 test/vtx_core_test.c sentinel_s3/main/vtx_core.c main/spec_core.c main/drone_detect.c
 run ltescg  -O2 -flto test/lte_scan_guard_test.c sentinel_s3/main/lte_sched.c main/lte_guard.c main/sentinel_proto.c   # weeks of simulated scans
+
+wait
+[ -e "$OUT/failed" ] && fail=1
 
 if ! command -v node >/dev/null 2>&1; then
     echo "SKIP: webui (node not found)"

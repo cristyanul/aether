@@ -359,6 +359,10 @@ static void test_separated_tracker_flags_despite_baseline(void) {
     CHECK(s.kind_baseline[DC_TRK_APPLE_FINDMY] == 1);   // count path can't flag (1 !> 1)
     CHECK(s.kind_flag[DC_TRK_APPLE_FINDMY]);            // separated path flags it
     CHECK(dc_threat_count(&s) > 0);
+    // The alert carries the count that raised it, not the one that stayed at zero.
+    dc_kind_alert_t ka[DC_TRK_COUNT];
+    CHECK(dc_kind_alerts(&s, ka, DC_TRK_COUNT) == 1);
+    CHECK(ka[0].away && ka[0].scenes == 3);
 }
 
 static void test_nonseparated_at_baseline_not_flagged(void) {
@@ -383,6 +387,78 @@ static void test_macro_move_hint_forces_scene_change(void) {
     CHECK(dc_find(&s, a.id)->scenes_survived == 1);
 }
 
+// Guests come and go around a neighbour who stays: `place` says whether we moved meanwhile.
+static int followers_in(place_t place) {
+    dc_state_t s; dc_init(&s);
+    for (int i = 0; i < 8; i++) {
+        uint32_t t = 1000u * (uint32_t)(i + 1);
+        dc_sighting_t stays = mk(1, -50, DC_RADIO_WIFI), tag = mk_fm(1, -50), c = mk((uint8_t)(10 + 3 * i), -50, DC_RADIO_WIFI);
+        dc_ingest(&s, &stays, t);
+        dc_ingest(&s, &tag, t);
+        for (int k = 0; k < 3; k++, c.id[5]++) dc_ingest(&s, &c, t);
+        dc_hint_place(&s, place);
+        dc_scene_tick(&s, t + 900);
+        dc_score(&s, t + 900);
+    }
+    return (int)dc_threat_count(&s);
+}
+
+static void test_place(void) {
+    CHECK(followers_in(PLACE_UNKNOWN) == 2);
+    CHECK(followers_in(PLACE_NEW) == 2);
+    CHECK(followers_in(PLACE_SAME) == 0);
+    // The verdict holds for one scene, and a cell-tower move outweighs it.
+    dc_state_t s; dc_init(&s);
+    dc_sighting_t a = mk(1, -50, DC_RADIO_WIFI);
+    for (int i = 1; i <= 3; i++) {
+        dc_ingest(&s, &a, 1000u * (uint32_t)i);
+        if (i == 2) { dc_hint_macro_move(&s); dc_hint_place(&s, PLACE_SAME); }
+        dc_scene_tick(&s, 1000u * (uint32_t)i + 900);
+    }
+    CHECK(dc_find(&s, a.id)->scenes_survived == 1 && s.place == PLACE_UNKNOWN);
+}
+
+// What an alert says about why.
+static void test_reasons(void) {
+    dc_state_t s; dc_init(&s);
+    dc_sighting_t f = mk(0x09, -68, DC_RADIO_WIFI);
+    survive(&s, &f, 3);
+    dc_score(&s, 5000);
+    dc_threat_t t;
+    CHECK(dc_threats(&s, &t, 1) == 1 && t.scenes == 3 && t.sure == DC_LIKELY && !t.away && t.trend == 0);
+    dc_init(&s);
+    survive(&s, &f, 6);
+    dc_score(&s, 9000);
+    CHECK(dc_threats(&s, &t, 1) == 1 && t.sure == DC_VERY_LIKELY);
+    // Closer and farther, still told right after the scene has ended.
+    for (int k = 0; k < 8; k++) { f.rssi = -40; dc_ingest(&s, &f, 9100); }
+    dc_scene_tick(&s, 9900);
+    CHECK(dc_threats(&s, &t, 1) == 1 && t.trend == 1);
+    for (int k = 0; k < 8; k++) { f.rssi = -66; dc_ingest(&s, &f, 10100); }
+    dc_scene_tick(&s, 10900);
+    CHECK(dc_threats(&s, &t, 1) == 1 && t.trend == -1);
+    dc_scene_tick(&s, 11900);
+    CHECK(dc_threats(&s, &t, 1) == 1 && t.trend == 0);
+
+    // A tag that has just changed its address has no scenes of its own: its kind's count is told.
+    run_separated_scenario(&s, 1);
+    dc_sighting_t again = mk_fm(0x55, -50);
+    again.separated = 1;
+    dc_ingest(&s, &again, 20000);
+    dc_score(&s, 20000);
+    dc_radar_t r[8];
+    int n = dc_radar(&s, r, 8), i = 0;
+    while (i < n && memcmp(r[i].id, again.id, 6)) i++;
+    CHECK(i < n && r[i].scenes >= 3 && r[i].away && r[i].sure == DC_VERY_LIKELY);
+
+    // Only another Aether says so.
+    dc_init(&s);
+    dc_ingest(&s, &f, 1000);
+    dc_ingest_peer(&s, f.id, DC_TRK_NONE, 0, -50, 1000);
+    dc_score(&s, 1000);
+    CHECK(dc_threats(&s, &t, 1) == 1 && t.from_peer && t.sure == DC_MAYBE);
+}
+
 static void test_cfo_relinks_rotated_mac(void) {
     dc_state_t s; dc_init(&s);
     dc_sighting_t old_dev = mk(0x10, -55, DC_RADIO_WIFI);
@@ -398,26 +474,19 @@ static void test_cfo_relinks_rotated_mac(void) {
     CHECK(dc_find(&s, old_dev.id)->superseded);
 }
 
-// The S3 sends AA:BB:.. and the C6 sniffer stores NimBLE order: a CFO report must find that device.
+// Both radios' ids are in frame order, as the S3 sends them: a CFO report must find that device.
 static void test_cfo_frame_finds_ble_device(void) {
     dc_state_t s; dc_init(&s);
     dc_sighting_t sg = mk(0, -55, DC_RADIO_BLE);
-    static const uint8_t nimble[6] = { 0x66, 0x55, 0x44, 0x33, 0x22, 0xc1 };
-    memcpy(sg.id, nimble, 6);
+    static const uint8_t nimble[6] = { 0x66, 0x55, 0x44, 0x33, 0x22, 0xc1 };   // as the Bluetooth stack has it
+    sentinel_mac_swap(nimble, sg.id);
     dc_ingest(&s, &sg, 1000);
 
     sentinel_msg_t m;
     CHECK(sentinel_parse_line("CFO,0,c1:22:33:44:55:66,-9000,-60,37,80", &m));
-    uint8_t id[6];
-    sentinel_cfo_id(&m.d.cfo, id);
-    dc_ingest_cfo(&s, (dc_radio_t)m.d.cfo.radio, id, m.d.cfo.cfo_hz, m.d.cfo.sigma_hz, 1100);
-    CHECK(dc_find(&s, nimble)->has_cfo);
-    CHECK(dc_find(&s, nimble)->cfo_hz == -9000);
-
-    // Wi-Fi ids are already in frame order
-    CHECK(sentinel_parse_line("CFO,1,c1:22:33:44:55:66,0,-60,6,80", &m));
-    sentinel_cfo_id(&m.d.cfo, id);
-    CHECK(id[0] == 0xc1 && id[5] == 0x66);
+    dc_ingest_cfo(&s, (dc_radio_t)m.d.cfo.radio, m.d.cfo.mac, m.d.cfo.cfo_hz, m.d.cfo.sigma_hz, 1100);
+    CHECK(dc_find(&s, sg.id)->has_cfo);
+    CHECK(dc_find(&s, sg.id)->cfo_hz == -9000);
 }
 
 // Stable (non-rotating) ids, numbered.
@@ -1724,6 +1793,8 @@ int main(void) {
     test_separated_tracker_flags_despite_baseline();
     test_nonseparated_at_baseline_not_flagged();
     test_macro_move_hint_forces_scene_change();
+    test_place();
+    test_reasons();
     test_cfo_relinks_rotated_mac();
     test_cfo_frame_finds_ble_device();
     test_learning_window_storage();

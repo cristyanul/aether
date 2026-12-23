@@ -8,10 +8,10 @@ CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
 
 # Decoys broadcast, the scan observes, and the phone companion (ble_companion.c) is the
-# one peripheral that accepts a connection. CENTRAL stays off.
+# one peripheral that accepts a connection. CENTRAL makes a tag play its sound (ring_tag.c).
 CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
 CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
-CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
 CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
 
 # Phone companion: one link, LE Secure Connections only, bonds in NVS (a fifth phone replaces the

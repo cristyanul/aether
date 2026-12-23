@@ -30,6 +30,7 @@ bool ble_companion_forget_all(void);           // removes every bond; waits, and
 const char *ble_companion_state(void);
 // How the last pairing mode ended: "", "paired", "timeout", "pins", "unsaved", "stopped"; and how long ago.
 const char *ble_companion_pair_end(uint32_t *age_s);
+bool ble_companion_idle(void);                 // nothing on the air and no link; host task only
 bool ble_companion_linked(void);               // a paired phone is connected
 unsigned ble_companion_phones(void);           // bonded phones
 

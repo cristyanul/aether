@@ -259,6 +259,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('sta_ssid').addEventListener('input', e => e.target.setCustomValidity(
         new TextEncoder().encode(e.target.value).length > 32 ? 'The network name is longer than 32 bytes' : ''));
     document.getElementById('btn-pair').addEventListener('click', pairPhone);
+    document.getElementById('btn-seek-off').addEventListener('click', () => askSeek('/api/find', { on: false }));
     document.getElementById('btn-forget').addEventListener('click', forgetPhones);
 
     document.getElementById('config-form').addEventListener('submit', async (e) => {
@@ -277,6 +278,7 @@ document.addEventListener('DOMContentLoaded', () => {
             airtime_adaptive: document.getElementById('airtime_adaptive').checked,
             companion_ble_enabled: document.getElementById('companion_ble_enabled')?.checked || false,
             sentry_mode: document.getElementById('sentry_mode')?.checked || false,
+            recorder_alert: parseInt(document.getElementById('recorder_alert').value, 10),
             ble_adv_ms: parseInt(document.getElementById('ble_adv_ms').value),
             ble_name_prob: parseInt(document.getElementById('ble_name_prob').value),
             ble_mfg_prob: parseInt(document.getElementById('ble_mfg_prob').value),
@@ -435,6 +437,7 @@ async function fetchConfig() {
         document.getElementById('airtime_adaptive').checked = cfg.airtime_adaptive !== false;
         const cb = document.getElementById('companion_ble_enabled');
         if (cb) cb.checked = !!cfg.companion_ble_enabled;
+        document.getElementById('recorder_alert').value = String(cfg.recorder_alert ?? 1);
         const sm = document.getElementById('sentry_mode');
         if (sm) sm.checked = !!cfg.sentry_mode;
         document.getElementById('alert_enabled').checked = cfg.alert_enabled;
@@ -522,6 +525,8 @@ async function fetchStatus() {
         jamEl.className = st.jam_at_open ? 'jam-status-alert' : '';
         showLearning(st);
         showWalk(st);
+        document.getElementById('seek-note').textContent = seekError || seekText(st);
+        document.getElementById('btn-seek-off').hidden = !(st.find?.state === 1 || st.ring === 'asked');
         document.getElementById('alert-state').textContent = ALERT_STATES[st.alert_state] || 'None';
         document.getElementById('companion-state').textContent = COMPANION_STATES[st.companion_state] || 'Off';
         document.getElementById('companion-phones').textContent = st.companion_phones || 0;
@@ -604,6 +609,17 @@ function drawRadar(devices) {
     // Drop blips for devices that are no longer present.
     svg.querySelectorAll('.blip').forEach(b => { if (!seen[b.getAttribute('data-id')]) b.remove(); });
 }
+// Why a device is on the radar, in words.
+function whyText(d) {
+    if (d.cat === 'peer') return 'Maybe: another Aether reported it.';
+    if (d.cat !== 'threat') return 'You trust it.';
+    return ['May be following you', 'Likely following you', 'Very likely following you'][d.sure] + ': ' + [
+        'with you for ' + d.minutes + ' min',
+        d.scenes ? 'stayed through ' + d.scenes + (d.scenes === 1 ? ' move' : ' moves') : 'another Aether reported it',
+        d.away ? 'away from its owner' : '',
+        d.trend > 0 ? 'was getting closer' : d.trend < 0 ? 'was getting farther away' : ''
+    ].filter(Boolean).join(', ') + '.';
+}
 function showBlip(d) {
     const el = document.getElementById('blip-detail');
     const isPeer = d.cat === 'peer';
@@ -613,13 +629,66 @@ function showBlip(d) {
     const dist = (d.dist_dm != null) ? ' · ~' + (d.dist_dm / 10).toFixed(1) + ' m' : '';
     el.innerHTML = '<div class="bd-mac">' + fmtMac(d.id) + '</div>' +
         '<div class="bd-meta">' + d.rssi + ' dBm' + dist + ' · ' + esc(d.kind) + ' · ' + esc(d.radio.toUpperCase()) +
-        (isPeer ? ' · reported by another node' :
-         d.cat === 'threat' ? ' · ' + d.minutes + ' min · ' + d.scenes + ' scenes' : '') + '</div>';
+        '</div><div class="bd-meta">' + whyText(d) + '</div>';
     const btn = document.createElement('button');
     btn.className = 'btn' + (isThreat ? ' danger' : '');
     btn.textContent = isThreat ? 'Trust (ignore)' : 'Untrust';
     btn.onclick = () => setAllow(d.id, isThreat);   // threat/peer -> trust; trusted -> untrust
     el.appendChild(btn);
+    if (!isPeer) el.appendChild(findButton(d.id, d.radio));   // a peer's report does not say on which radio
+    if (d.ring) {
+        const ring = document.createElement('button');
+        ring.className = 'btn';
+        ring.textContent = 'Make it ring';
+        ring.onclick = () => askRing(d.id);
+        el.appendChild(ring);
+    }
+}
+function findButton(id, radio) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn';
+    b.textContent = 'Find it';
+    b.onclick = () => askSeek('/api/find', { id: id, radio: radio });
+    return b;
+}
+async function askSeek(url, body) {
+    let said = '';
+    try {
+        const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body) });
+        const r = await res.json().catch(() => null);
+        if (!res.ok) said = r?.status ?? ('Error ' + res.status);
+    } catch (e) {
+        said = 'Offline — could not reach Aether.';
+    }
+    seekError = said;
+    fetchStatus();
+}
+function askRing(id) {
+    if (confirm('Ask this tag to play its sound once this page is closed?\n\nWhoever put it there may hear it too. ' +
+        'If you do not feel safe, go to a public place or to the police first.\n\nAether connects to the tag for this, ' +
+        'so it transmits, also in Silent.')) askSeek('/api/ring', { id: id });
+}
+let seekError = '';
+const RING_TEXTS = {
+    asked: 'Close this page: Aether then asks the tag to ring.',
+    connecting: 'The tag is being asked to ring.', asking: 'The tag is being asked to ring.', playing: 'The tag is playing its sound.',
+    done: 'The tag took the request to play its sound.',
+    not_found: 'The tag did not answer: it is out of reach, or it has a new address. Find it on the radar again.',
+    unsupported: 'This tag knows none of the ways Aether can ask.',
+    refused: 'The tag refused: it does not play for others while its owner is near.',
+    lost: 'The link to the tag ended before it said that it played.'
+};
+// What was asked for on this page and how the last search or ringing went.
+function seekText(st) {
+    const f = st.find || {}, out = [];
+    if (f.state === 1) out.push('Close this page to find ' + fmtMac(f.id) + ': the light on Aether flashes white, faster the closer you are. ' +
+        'Dim violet: not heard right now. Press BOOT to end.');
+    if (f.state > 1) out.push('Search for ' + fmtMac(f.id) + ': ' + (f.heard
+        ? 'strongest signal ' + f.best + ' dBm, last heard ' + ago(f.silent_s) + '.' : 'it was not heard.'));
+    if (RING_TEXTS[st.ring]) out.push(RING_TEXTS[st.ring]);
+    return out.join(' ');
 }
 const ALLOW_NOTES = {
     ok: '',
@@ -733,7 +802,7 @@ async function fetchEvents() {
         if (log.length === 0) {
             html += '<tr><td colspan="3" style="color:#a1a1aa;">No events recorded.</td></tr>';
         }
-        [['drone', 'drone sightings'], ['rogue_ap', 'fake access points']].forEach(([kind, what]) => {
+        [['drone', 'drone sightings'], ['rogue_ap', 'fake access points'], ['recorder', 'recording devices']].forEach(([kind, what]) => {
             const n = Number(data.dropped?.[kind]) || 0;
             if (n) html += '<tr><td colspan="3">' + n + ' more ' + what + ' were not logged (too many at once)</td></tr>';
         });
@@ -764,6 +833,9 @@ async function fetchEvents() {
             } else if (e.kind === 'rogue_ap') {
                 label = 'Evil Twin';
                 detail = "'" + (e.ssid || '') + "' · ch " + e.ch + ' · ' + e.rssi + ' dBm';
+            } else if (e.kind === 'recorder') {
+                label = 'Recording device';
+                detail = e.what + ' · ' + e.maker + ' · ' + e.sure + ' · ' + e.rssi + ' dBm';
             } else if (e.kind === 'boot') {
                 label = 'Boot';
                 detail = 'device started';
@@ -937,8 +1009,8 @@ function renderKindAlerts(kinds) {
     box.innerHTML = kinds.map(k => {
         const extra = Math.max(0, (k.present || 0) - (k.baseline || 0));
         return '⚠ <strong>' + esc(k.kind) + '</strong> tracker following you — ' +
-            k.present + ' present, ' + k.baseline + ' expected' +
-            ' (' + extra + ' unexplained, survived ' + k.scenes + ' moves)';
+            k.present + ' present, ' + k.baseline + ' expected (' +
+            (k.away ? 'away from its owner' : extra + ' unexplained') + ', stayed through ' + k.scenes + ' moves)';
     }).join('<br>');
 }
 
@@ -1137,6 +1209,18 @@ async function fetchWorld() {
                 kb.style.display = 'none';
             }
         }
+
+        const recorders = d.recorders || [];
+        document.getElementById('recorder-count').textContent = recorders.length;
+        document.getElementById('recorder-table').innerHTML =
+            '<tr><th>what</th><th>maker</th><th>certainty</th><th>dBm</th><th>heard</th><th></th></tr>' +
+            (recorders.length ? '' : '<tr><td colspan="6" style="color:#a1a1aa;">None heard.</td></tr>') +
+            recorders.map(r => '<tr><td>' + esc(r.what) + '</td><td>' + esc(r.maker) + '</td><td>' + esc(r.sure) +
+                '</td><td>' + r.rssi + '</td><td>' + ago(r.age_s) + '</td><td></td></tr>').join('');
+        // The row's button is added here, not written as text: its id and radio never pass through HTML.
+        document.getElementById('recorder-table').querySelectorAll('tr').forEach((tr, i) => {
+            if (i && recorders[i - 1]) tr.lastElementChild.appendChild(findButton(recorders[i - 1].id, recorders[i - 1].radio));
+        });
 
         const dc = document.getElementById('drone-count');
         if (dc) dc.textContent = drones.length;

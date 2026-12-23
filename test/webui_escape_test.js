@@ -8,7 +8,8 @@ const vm = require('vm');
 const LABEL = '"><img src=x onerror=1>&\'';
 const drone = { src: LABEL, label: LABEL, rssi: -60, freq: 2437, has_loc: true, lat: 45.1, lon: 25.2, alt: 30 };
 const api = {
-    '/api/world': { summary: {}, drones: [drone, { ...drone, label: '=1+1' }] },
+    '/api/world': { summary: {}, drones: [drone, { ...drone, label: '=1+1' }],
+        recorders: [{ what: LABEL, maker: LABEL, sure: LABEL, rssi: -50, age_s: 70 }] },
     '/api/events': { log: [
         { kind: 'rogue_ap', boot: 1, uptime_min: 2, ch: 6, rssi: -40, ssid: LABEL },
         { kind: 'drone', boot: 1, uptime_min: 2, src: LABEL, rssi: -40, freq: 2437 },
@@ -23,7 +24,7 @@ const api = {
 
 const els = {};
 const canvas = new Proxy({}, { get: () => () => {} });
-const element = () => ({ innerHTML: '', textContent: '', style: {}, getContext: () => canvas, click() {}, appendChild() {} });
+const element = () => ({ innerHTML: '', textContent: '', style: {}, getContext: () => canvas, click() {}, appendChild() {}, querySelectorAll: () => [] });
 const sockets = [];
 const files = [];
 const page = vm.createContext({
@@ -48,9 +49,16 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../webui/app.js'), 'utf8')
     await page.fetchEvents();
     await page.fetchThreatLog();
     page.renderKindAlerts([{ kind: LABEL, present: 3, baseline: 1, scenes: 2 }]);
-    page.showBlip({ id: 'aabbccddeeff', cat: 'threat', rssi: -50, kind: LABEL, radio: LABEL, minutes: 3, scenes: 2 });
+    page.showBlip({ id: 'aabbccddeeff', cat: 'threat', rssi: -50, kind: LABEL, radio: LABEL, minutes: 3, scenes: 1, sure: 1, trend: 1, away: 1 });
+    assert(els['blip-detail'].innerHTML.includes('Likely following you: with you for 3 min, stayed through 1 move, away from its owner, was getting closer.'));
+    assert.strictEqual(page.seekText({ ring: 'none', find: { state: 0 } }), '');
+    assert(page.seekText({ ring: 'refused', find: { state: 3, id: 'aabbccddeeff', heard: 1, best: -48, silent_s: 5 } })
+        .includes('strongest signal -48 dBm'));
+    assert(page.seekText({ ring: 'asked', find: { state: 1, id: 'aabbccddeeff' } }).startsWith('Close this page to find'));
+    page.renderKindAlerts([{ kind: LABEL, present: 1, baseline: 1, scenes: 3, away: 1 }]);
+    assert(els['kind-alerts'].innerHTML.includes('(away from its owner, stayed through 3 moves)'));
     // Case-insensitive: the blip detail writes the radio in capitals.
-    for (const id of ['drone-table', 'event-log-table', 'log-table', 'kind-alerts', 'blip-detail']) {
+    for (const id of ['drone-table', 'recorder-table', 'event-log-table', 'log-table', 'kind-alerts', 'blip-detail']) {
         const html = els[id].innerHTML;
         assert(/&lt;img src=x/i.test(html), id + ' did not render the label');
         assert(!/<img/i.test(html), id + ' has raw markup');

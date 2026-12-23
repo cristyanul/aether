@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include "detect_core.h"   // dc_threat_t
 
 #ifdef __cplusplus
 extern "C" {
@@ -11,7 +12,8 @@ extern "C" {
 // edge-driven by the event producers; this enforces a per-kind cooldown so a
 // flapping detector can't spam the user's phone.
 typedef enum {
-    ALERT_FOLLOWER = 0, ALERT_JAM, ALERT_JAM_END, ALERT_CELL, ALERT_DRONE, ALERT_ROGUE_AP, ALERT_KIND_COUNT
+    ALERT_FOLLOWER = 0, ALERT_JAM, ALERT_JAM_END, ALERT_CELL, ALERT_DRONE, ALERT_ROGUE_AP,
+    ALERT_RECORDER, ALERT_KIND_COUNT
 } alert_kind_t;
 
 typedef struct {
@@ -107,9 +109,8 @@ bool alert_ssid_same(const char *want, const char *got, size_t got_len);
 uint8_t alert_beacon_channel(const uint8_t *ies, size_t len, uint8_t heard_on);
 
 // Build the notification message into buf (snprintf semantics; returns the would-be
-// length). radio_wifi: nonzero = Wi-Fi, 0 = BLE.
-int alert_format_follower(char *buf, size_t n, const char *kind_name,
-                          int radio_wifi, int rssi, int minutes);
+// length). The follower's says what it is, how sure that is, and why.
+int alert_format_follower(char *buf, size_t n, const char *kind_name, const dc_threat_t *t);
 int alert_format_jam(char *buf, size_t n, unsigned band, int peak_dbm,
                      unsigned rate, unsigned dur_s);
 int alert_format_cell(char *buf, size_t n, unsigned band, unsigned pci,
@@ -118,6 +119,8 @@ int alert_format_drone(char *buf, size_t n, const char *src, const char *label,
                        unsigned freq_mhz, int rssi);
 int alert_format_rogue_ap(char *buf, size_t n, const char *ssid,
                           unsigned channel, int rssi);
+int alert_format_recorder(char *buf, size_t n, const char *what, const char *maker, const char *sure,
+                          int radio_wifi, int rssi);
 
 #ifdef __cplusplus
 }
