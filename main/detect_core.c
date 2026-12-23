@@ -247,7 +247,8 @@ void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
         d->tracker_kind = sg->tracker_kind;
         d->separated    = sg->separated;
         d->rotating     = sg->rotating;
-        d->rssi_ewma    = sg->rssi;
+        d->rssi_ewma    = d->rssi_then[0] = d->rssi_then[1] = sg->rssi;
+        d->random_addr  = sg->random_addr;
         d->first_seen_ms = now_ms;
         if (allow_index(s, sg->id) >= 0) d->flags |= DC_F_ALLOW;
     } else if (d->superseded) {
@@ -367,6 +368,8 @@ void dc_scene_tick(dc_state_t *s, uint32_t now_ms)
     for (int i = 0; i < s->ndev; i++) {
         s->dev[i].in_prev_scene = s->dev[i].in_curr_scene;
         s->dev[i].in_curr_scene = 0;
+        s->dev[i].rssi_then[1] = s->dev[i].rssi_then[0];
+        s->dev[i].rssi_then[0] = s->dev[i].rssi_ewma;
     }
     s->scene_started_ms = now_ms;
 }
@@ -527,10 +530,35 @@ static uint16_t minutes_of(const dc_dev_t *d)
     return (uint16_t)((d->last_seen_ms - d->first_seen_ms) / 60000u);
 }
 
+// Alerts go out as a scene ends, so this looks back to the end of the scene before.
+#define TREND_DB 6
+static int8_t trend_of(const dc_dev_t *d)
+{
+    int diff = d->rssi_ewma - d->rssi_then[1];
+    return diff >= TREND_DB ? 1 : diff <= -TREND_DB ? -1 : 0;
+}
+
+static uint8_t moves_of(const dc_state_t *s, const dc_dev_t *d)
+{
+    uint8_t k = d->tracker_kind, n = d->scenes_survived;
+    if (k == DC_TRK_NONE || k >= DC_TRK_COUNT || !s->kind_flag[k]) return n;
+    if (s->kind_scenes_survived[k] > n) n = s->kind_scenes_survived[k];
+    if (d->separated && s->kind_sep_survived[k] > n) n = s->kind_sep_survived[k];
+    return n;
+}
+
+static uint8_t sure_of(const dc_state_t *s, const dc_dev_t *d)
+{
+    int moves = moves_of(s, d);
+    if (moves < s->persist_scenes) return DC_MAYBE;
+    return d->separated || moves >= 2 * s->persist_scenes ? DC_VERY_LIKELY : DC_LIKELY;
+}
+
 static dc_threat_t threat_of(const dc_state_t *s, const dc_dev_t *d)
 {
     dc_threat_t t = { .radio = d->radio, .tracker_kind = d->tracker_kind, .rssi = d->rssi_ewma,
-                      .minutes = minutes_of(d), .scenes = d->scenes_survived, .fp = d->fp };
+                      .minutes = minutes_of(d), .scenes = moves_of(s, d), .sure = sure_of(s, d),
+                      .away = d->separated, .trend = trend_of(d), .fp = d->fp };
     memcpy(t.id, d->id, 6);
     for (int i = 0; i < s->npeer; i++) t.from_peer |= memcmp(s->peer[i].id, d->id, 6) == 0;
     return t;
@@ -570,10 +598,11 @@ int dc_report(dc_state_t *s, uint32_t now_ms, dc_threat_t *out, int max)
     return n;
 }
 
-static dc_radar_t radar_of(const dc_dev_t *d, uint8_t category)
+static dc_radar_t radar_of(const dc_state_t *s, const dc_dev_t *d, uint8_t category)
 {
     dc_radar_t r = { .radio = d->radio, .tracker_kind = d->tracker_kind, .rssi = d->rssi_ewma,
-                     .minutes = minutes_of(d), .scenes = d->scenes_survived, .category = category };
+                     .minutes = minutes_of(d), .scenes = moves_of(s, d), .sure = sure_of(s, d),
+                     .away = d->separated, .trend = trend_of(d), .category = category };
     memcpy(r.id, d->id, 6);
     return r;
 }
@@ -583,25 +612,23 @@ int dc_radar(const dc_state_t *s, dc_radar_t *out, int max)
     int n = 0;
     const dc_dev_t *last[2] = { NULL, NULL };
     for (const dc_dev_t *d; n < max && (d = next_threat(s, last, (uint8_t)n, 0)); ) {
-        out[n++] = radar_of(d, DC_CAT_THREAT);
+        out[n++] = radar_of(s, d, DC_CAT_THREAT);
     }
     // Peer-reported threats not matched to a local device: show as their own
     // category so the user sees "another node flagged this nearby".
     for (int i = 0; i < s->npeer && n < max; i++) {
         if (s->peer[i].matched) continue;
+        out[n] = (dc_radar_t){ .radio = DC_RADIO_BLE };   // origin radio unknown; default
         memcpy(out[n].id, s->peer[i].id, 6);
-        out[n].radio        = DC_RADIO_BLE;   // origin radio unknown; default
         out[n].tracker_kind = s->peer[i].tracker_kind;
         out[n].rssi         = s->peer[i].rssi;
-        out[n].minutes      = 0;
-        out[n].scenes       = 0;
         out[n].category     = DC_CAT_PEER;
         n++;
     }
     for (int i = 0; i < s->ndev && n < max; i++) {
         const dc_dev_t *d = &s->dev[i];
         // A superseded one keeps its trust, but is not around.
-        if (!d->superseded && (d->flags & (DC_F_THREAT | DC_F_ALLOW)) == DC_F_ALLOW) out[n++] = radar_of(d, DC_CAT_TRUSTED);
+        if (!d->superseded && (d->flags & (DC_F_THREAT | DC_F_ALLOW)) == DC_F_ALLOW) out[n++] = radar_of(s, d, DC_CAT_TRUSTED);
     }
     return n;
 }

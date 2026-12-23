@@ -179,12 +179,11 @@ static void raise_alert(uint8_t kind, const char *msg)
     if (send && ble_companion_wanted()) ble_companion_notify(kind, msg);
 }
 
-void remote_alert_follower(uint8_t radio, uint8_t tracker_kind, int8_t rssi, uint16_t minutes)
+void remote_alert_follower(const dc_threat_t *t)
 {
     if (!any_path()) return;
     char msg[160];
-    alert_format_follower(msg, sizeof(msg), evlog_tracker_name(tracker_kind),
-                          radio == DC_RADIO_WIFI, rssi, minutes);
+    alert_format_follower(msg, sizeof(msg), evlog_tracker_name(t->tracker_kind), t);
     raise_alert(ALERT_FOLLOWER, msg);
 }
 

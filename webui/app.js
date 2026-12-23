@@ -604,6 +604,17 @@ function drawRadar(devices) {
     // Drop blips for devices that are no longer present.
     svg.querySelectorAll('.blip').forEach(b => { if (!seen[b.getAttribute('data-id')]) b.remove(); });
 }
+// Why a device is on the radar, in words.
+function whyText(d) {
+    if (d.cat === 'peer') return 'Maybe: another Aether reported it.';
+    if (d.cat !== 'threat') return 'You trust it.';
+    return ['May be following you', 'Likely following you', 'Very likely following you'][d.sure] + ': ' + [
+        'with you for ' + d.minutes + ' min',
+        d.scenes ? 'stayed through ' + d.scenes + (d.scenes === 1 ? ' move' : ' moves') : 'another Aether reported it',
+        d.away ? 'away from its owner' : '',
+        d.trend > 0 ? 'was getting closer' : d.trend < 0 ? 'was getting farther away' : ''
+    ].filter(Boolean).join(', ') + '.';
+}
 function showBlip(d) {
     const el = document.getElementById('blip-detail');
     const isPeer = d.cat === 'peer';
@@ -613,8 +624,7 @@ function showBlip(d) {
     const dist = (d.dist_dm != null) ? ' · ~' + (d.dist_dm / 10).toFixed(1) + ' m' : '';
     el.innerHTML = '<div class="bd-mac">' + fmtMac(d.id) + '</div>' +
         '<div class="bd-meta">' + d.rssi + ' dBm' + dist + ' · ' + esc(d.kind) + ' · ' + esc(d.radio.toUpperCase()) +
-        (isPeer ? ' · reported by another node' :
-         d.cat === 'threat' ? ' · ' + d.minutes + ' min · ' + d.scenes + ' scenes' : '') + '</div>';
+        '</div><div class="bd-meta">' + whyText(d) + '</div>';
     const btn = document.createElement('button');
     btn.className = 'btn' + (isThreat ? ' danger' : '');
     btn.textContent = isThreat ? 'Trust (ignore)' : 'Untrust';

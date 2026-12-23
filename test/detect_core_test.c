@@ -418,6 +418,47 @@ static void test_place(void) {
     CHECK(dc_find(&s, a.id)->scenes_survived == 1 && s.place == PLACE_UNKNOWN);
 }
 
+// What an alert says about why.
+static void test_reasons(void) {
+    dc_state_t s; dc_init(&s);
+    dc_sighting_t f = mk(0x09, -68, DC_RADIO_WIFI);
+    survive(&s, &f, 3);
+    dc_score(&s, 5000);
+    dc_threat_t t;
+    CHECK(dc_threats(&s, &t, 1) == 1 && t.scenes == 3 && t.sure == DC_LIKELY && !t.away && t.trend == 0);
+    dc_init(&s);
+    survive(&s, &f, 6);
+    dc_score(&s, 9000);
+    CHECK(dc_threats(&s, &t, 1) == 1 && t.sure == DC_VERY_LIKELY);
+    // Closer and farther, still told right after the scene has ended.
+    for (int k = 0; k < 8; k++) { f.rssi = -40; dc_ingest(&s, &f, 9100); }
+    dc_scene_tick(&s, 9900);
+    CHECK(dc_threats(&s, &t, 1) == 1 && t.trend == 1);
+    for (int k = 0; k < 8; k++) { f.rssi = -66; dc_ingest(&s, &f, 10100); }
+    dc_scene_tick(&s, 10900);
+    CHECK(dc_threats(&s, &t, 1) == 1 && t.trend == -1);
+    dc_scene_tick(&s, 11900);
+    CHECK(dc_threats(&s, &t, 1) == 1 && t.trend == 0);
+
+    // A tag that has just changed its address has no scenes of its own: its kind's count is told.
+    run_separated_scenario(&s, 1);
+    dc_sighting_t again = mk_fm(0x55, -50);
+    again.separated = 1;
+    dc_ingest(&s, &again, 20000);
+    dc_score(&s, 20000);
+    dc_radar_t r[8];
+    int n = dc_radar(&s, r, 8), i = 0;
+    while (i < n && memcmp(r[i].id, again.id, 6)) i++;
+    CHECK(i < n && r[i].scenes >= 3 && r[i].away && r[i].sure == DC_VERY_LIKELY);
+
+    // Only another Aether says so.
+    dc_init(&s);
+    dc_ingest(&s, &f, 1000);
+    dc_ingest_peer(&s, f.id, DC_TRK_NONE, 0, -50, 1000);
+    dc_score(&s, 1000);
+    CHECK(dc_threats(&s, &t, 1) == 1 && t.from_peer && t.sure == DC_MAYBE);
+}
+
 static void test_cfo_relinks_rotated_mac(void) {
     dc_state_t s; dc_init(&s);
     dc_sighting_t old_dev = mk(0x10, -55, DC_RADIO_WIFI);
@@ -1753,6 +1794,7 @@ int main(void) {
     test_nonseparated_at_baseline_not_flagged();
     test_macro_move_hint_forces_scene_change();
     test_place();
+    test_reasons();
     test_cfo_relinks_rotated_mac();
     test_cfo_frame_finds_ble_device();
     test_learning_window_storage();

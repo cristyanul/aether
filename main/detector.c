@@ -385,7 +385,7 @@ static void detector_task(void *arg)
         if (nrep) journal_save();
         for (int i = 0; i < nrep; i++) {
             events_record_follower(rep[i].radio, rep[i].tracker_kind, rep[i].rssi, rep[i].minutes);
-            remote_alert_follower(rep[i].radio, rep[i].tracker_kind, rep[i].rssi, rep[i].minutes);
+            remote_alert_follower(&rep[i]);
             // Loop guard: never re-broadcast a threat a peer reported.
             if (!rep[i].from_peer) {
                 swarm_threat_t out = {0};

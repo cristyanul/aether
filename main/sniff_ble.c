@@ -77,6 +77,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     s.channel = 37;
     // Private (resolvable or not) addresses change; static random ones have both top bits set.
     s.rotating = addr->type == BLE_ADDR_RANDOM && (addr->val[5] & 0xC0) != 0xC0;
+    s.random_addr = addr->type == BLE_ADDR_RANDOM;
     if (len > 0 && data) {
         uint8_t tid = tracker_identify(data, len);
         s.tracker_kind = tid & TRK_KIND_MASK;

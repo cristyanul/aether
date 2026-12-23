@@ -1,6 +1,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include "detect_core.h"   // dc_threat_t
 
 // Remote alerting: a short notification to the user's webhook when a follower, jam, drone, fake cell or fake
 // access point is confirmed. Raising one only rate-limits it (alert_core.h), hands it to the phone companion
@@ -14,7 +15,7 @@
 #define TLS_MIN_FREE      (43 * 1024)
 
 void remote_alert_init(void);   // before anything can raise an alert
-void remote_alert_follower(uint8_t radio, uint8_t tracker_kind, int8_t rssi, uint16_t minutes);
+void remote_alert_follower(const dc_threat_t *t);
 void remote_alert_jam(uint8_t band, int8_t peak_energy, uint16_t rate, uint16_t dur_s);   // 0 s: it started
 void remote_alert_cell(uint8_t band, uint16_t pci, uint8_t flags, int16_t sig_dbm);
 void remote_alert_drone(const char *src, const char *label, uint16_t freq_mhz, int8_t rssi);

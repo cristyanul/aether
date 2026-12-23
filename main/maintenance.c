@@ -68,7 +68,7 @@ static volatile bool s_close_requested;
 static bool s_jam_at_open;
 
 // For the large replies, too big for the stack. Only the server task runs handlers, so one is enough.
-static char s_resp[4096];
+static char s_resp[5120];
 
 // ---------------------------------------------------------------- Wi-Fi SoftAP
 static bool wifi_softap_start(void)

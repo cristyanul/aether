@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-// 44 bytes each, all of it static RAM on the C6. 256 already find a follower among 250 devices; the rest is
+// 48 bytes each, all of it static RAM on the C6. 256 already find a follower among 250 devices; the rest is
 // room for a place where most of them are close, and for a flood of made-up addresses.
 #define DC_MAX_DEVICES 384
 #define DC_KEEP_MAX    (DC_MAX_DEVICES / 2)   // records worth keeping that may push newcomers out
@@ -41,6 +41,7 @@ typedef struct {
     uint8_t    tracker_kind;  // dc_tracker_t
     uint8_t    separated;     // 1 = tracker in DULT separated / offline-finding mode
     uint8_t    rotating;      // 1 = private address that changes: never stored as trusted
+    uint8_t    random_addr;   // BLE: 1 = a random address, 0 = a public one; needed to connect to it
 } dc_sighting_t;
 
 typedef struct {
@@ -63,6 +64,8 @@ typedef struct {
     bool     has_cfo;
     bool     superseded;      // the device moved to a new address: this record is spent
     int8_t   rssi_ewma;
+    int8_t   rssi_then[2];    // rssi_ewma at the end of the last scene and of the one before
+    uint8_t  random_addr;     // see dc_sighting_t
     // What scenes_survived and first_seen_ms would be had this record not taken
     // over another: a wrong link is undone by going back to them.
     uint8_t  own_scenes;
@@ -71,13 +74,19 @@ typedef struct {
     uint32_t own_first_ms;
 } dc_dev_t;
 
+// How sure we are that it follows. MAYBE: only a swarm peer says so.
+typedef enum { DC_MAYBE = 0, DC_LIKELY, DC_VERY_LIKELY } dc_sure_t;
+
 typedef struct {
     uint8_t  id[6];
     uint8_t  radio;
     uint8_t  tracker_kind;
     int8_t   rssi;
     uint16_t minutes;   // observed duration, minutes
-    uint8_t  scenes;
+    uint8_t  scenes;    // moves it stayed through; of a tracker that changes its address: its kind
+    uint8_t  sure;      // dc_sure_t
+    bool     away;      // a tracker seen away from its owner
+    int8_t   trend;     // against a minute ago: 1 closer, -1 farther
     uint16_t fp;        // fingerprint (for kind+fp peer matching across MAC churn)
     bool     from_peer; // a swarm peer reported this address: no need to tell the swarm
 } dc_threat_t;
@@ -113,7 +122,9 @@ typedef struct {
     uint8_t  tracker_kind;
     int8_t   rssi;
     uint16_t minutes;
-    uint8_t  scenes;
+    uint8_t  scenes, sure;   // the four as in dc_threat_t
+    bool     away;
+    int8_t   trend;
     uint8_t  category;  // dc_category_t
 } dc_radar_t;
 
