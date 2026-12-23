@@ -108,7 +108,7 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../webui/app.js'), 'utf8')
     assert(!els['btn-safe'] || !els['btn-safe'].textContent, 'the button keeps its name');
     await status({ learn_s: 180, learn_keep: 1 });
     assert.strictEqual(els['jam-status'].textContent, 'Paused');
-    assert.strictEqual(note(), 'Learning devices after "I\'m safe", 3:00 left: they are stored.' + later);
+    assert.strictEqual(note(), 'Learning devices after "I\'m safe", 3:00 left. Devices with a fixed address are stored, others are trusted until Aether restarts.' + later);
     await status({ jam_on: 0, learn_s: 0, learn_jam: 0 });
     assert.strictEqual(els['jam-status'].textContent, 'Off');
     assert.strictEqual(note(), '');

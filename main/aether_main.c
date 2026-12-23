@@ -79,15 +79,17 @@ static bool button_pressed(void)
 // init succeeded — mark it valid so the bootloader keeps it. If the new image
 // had instead crashed before here, the bootloader rolls back to the previous
 // good app on reset (requires CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE).
-static void ota_confirm_healthy(void)
+// True when no rollback can follow any more.
+static bool ota_confirm_healthy(void)
 {
     const esp_partition_t *running = esp_ota_get_running_partition();
     esp_ota_img_states_t state;
-    if (esp_ota_get_state_partition(running, &state) == ESP_OK &&
-        state == ESP_OTA_IMG_PENDING_VERIFY) {
-        ESP_LOGW(TAG, "new OTA image booted cleanly; marking valid");
-        esp_ota_mark_app_valid_cancel_rollback();
-    }
+    esp_err_t err = esp_ota_get_state_partition(running, &state);
+    if (err == ESP_ERR_NOT_FOUND || err == ESP_ERR_NOT_SUPPORTED) return true;   // not installed by an update
+    if (err != ESP_OK) return false;
+    if (state != ESP_OTA_IMG_PENDING_VERIFY) return true;
+    ESP_LOGW(TAG, "new OTA image booted cleanly; marking valid");
+    return esp_ota_mark_app_valid_cancel_rollback() == ESP_OK;
 }
 
 void app_main(void)
@@ -141,8 +143,9 @@ void app_main(void)
     sentinel_uart_start();
     status_led_set(LED_STATE_RUNNING);
 
-    ota_confirm_healthy(); // keep this image (or let the bootloader roll back)
-    storage_remove_old_page();   // only now: a rolled-back firmware still serves it from there
+    // Keep this image (or let the bootloader roll back). A rolled-back firmware still serves the old page
+    // from storage, so it goes only once the image is confirmed.
+    if (ota_confirm_healthy()) storage_remove_old_page();
 
     button_init();
     bool ui_active = false;

@@ -69,7 +69,8 @@ void jam_detect_set_paused(bool paused) { s_paused = paused; }
 bool jam_detect_learning(void)
 {
     if (!s_lock || xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) != pdTRUE) return false;
-    bool learning = s_state.learning;
+    // Also over when its time ran out while detection was off and no tick closed it.
+    bool learning = s_state.learning && (int32_t)(s_state.learn_until_ms - now_ms()) > 0;
     xSemaphoreGive(s_lock);
     return learning;
 }
@@ -136,6 +137,7 @@ static void jam_task(void *arg)
     static jam_log_t log;
     jam_status_t episode_st = {0};   // latest status of the in-progress episode
     int resume_secs = 0;
+    bool was_off = false;
     uint32_t last_ms = now_ms();
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -162,6 +164,7 @@ static void jam_task(void *arg)
             // Toggled off: no verdict stays on the UI/LED, and nothing fed meanwhile is kept.
             s_wifi_trip = false;
             was_jammed = false;
+            was_off = true;
             log_verdict(&log, false, &episode_st, now_ms());
             if (xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) { jam_reset(&s_state); xSemaphoreGive(s_lock); }
             continue;
@@ -175,6 +178,9 @@ static void jam_task(void *arg)
 
         if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) continue;
         uint32_t t = now_ms();
+        // Switched on with no quiet level learned since the start: learn one now, or there is never one.
+        if (was_off && s_state.learning) jam_begin_safe(&s_state, t, SAFE_WINDOW_MS);
+        was_off = false;
         jam_feed_wifi(&s_state, &w, t);
         jam_feed_ed(&s_state, &e, t);
         if (resume_secs && jam_active(&s_state)) {

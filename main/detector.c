@@ -259,6 +259,7 @@ void detector_set_paused(bool paused) { s_paused = paused; }
 uint32_t detector_learn_left_s(bool *keep)
 {
     *keep = false;
+    if (!config_get()->detect_enabled) return 0;   // nothing is learned while it is off
     if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return 0;
     int32_t left = (int32_t)(s_state.safe_until_ms - now_ms());
     *keep = s_state.safe_keep;

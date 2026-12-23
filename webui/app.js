@@ -269,7 +269,7 @@ function showLearning(st) {
     const time = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
     document.getElementById('safe-note').textContent = [
         !left ? '' : (st.learn_keep
-            ? 'Learning devices after "I\'m safe", ' + time + ' left: they are stored.'
+            ? 'Learning devices after "I\'m safe", ' + time + ' left. Devices with a fixed address are stored, others are trusted until Aether restarts.'
             : 'Learning devices after start-up, ' + time + ' left: trusted for this session only.') +
             ' Device learning continues when you close this page.',
         // Without the S3 the tower window cannot close, and "I'm safe" opens none.
