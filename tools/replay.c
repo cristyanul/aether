@@ -28,6 +28,7 @@ typedef struct {
     uint32_t expired_ms;
     bool stays[DC_MAX_DEVICES];   // the address in this slot of the detector is heard again soon
     bool crowded;
+    uint32_t crowded_ms;
 } replay_t;
 
 static void emit(replay_t *p, uint8_t type, uint32_t t, const uint8_t *id, const uint8_t *old, int a, int b, int c)
@@ -93,7 +94,10 @@ static void take_in(replay_t *p, const dc_sighting_t *s, uint32_t t)
     dc_ingest(det, s, t);
     int slot = (int)(dc_find(det, s->id) - det->dev);
     // One heard this recently had to go: the device may have forgotten one that is still around in its place.
-    p->crowded |= t - was[slot] <= STAYS_MS;
+    if (!p->crowded && t - was[slot] <= STAYS_MS) {
+        p->crowded = true;
+        p->crowded_ms = t;
+    }
     p->stays[slot] = false;
     for (int i = 0; i < det->ndev; i++) {
         if (i != slot) det->dev[i].last_seen_ms = was[i];
@@ -397,6 +401,7 @@ bool replay_run(const uint8_t *buf, size_t n, const replay_opt_t *opt, replay_si
         for (int k = 0; k < DC_TRK_COUNT; k++) p.alert = p.alert || p.kind[k];
     }
     sum->crowded = p.crowded;
+    sum->crowded_ms = p.crowded_ms;
     if (count) sum->duration_ms = (uint32_t)((int64_t)item[count - 1].at - item[0].at);
     free(heard);
     free(item);
@@ -520,9 +525,10 @@ int main(int argc, char **argv)
                (unsigned)sum.damaged, (unsigned)sum.gaps, (unsigned)sum.skipped);
     }
     if (sum.crowded) {
-        printf("More than %d addresses were around within a few seconds: the detector holds no more, so it forgot "
-               "some of them. Device and replay can differ there: the replay can also raise a follower that the "
-               "device had lost.\n", DC_MAX_DEVICES);
+        uint32_t s = (sum.crowded_ms - s_first) / 1000u;
+        printf("More than %d addresses were around within a few seconds, first at %u:%02u: the detector holds no more, "
+               "so it forgot some of them. Device and replay can differ from there on: the replay can also raise a "
+               "follower that the device had lost.\n", DC_MAX_DEVICES, (unsigned)(s / 60), (unsigned)(s % 60));
     }
     if (!s_any) printf("No records.\n");
     printf("\n%u addresses (a device that changes its address counts more than once), %.1f min, "

@@ -890,7 +890,7 @@ static void test_crowd(void)
     rec_close();
     uint32_t at[4];
     int rssi[4];
-    assert(stored(100000, at, rssi, 4) == 2 && at[1] == 18998 && STAYS_MS >= at[1]);
+    assert(stored(100000, at, rssi, 4) == 2 && at[1] == 18998 && STAYS_MS >= at[1] && STAYS_MS - at[1] < 10);
 
     crowd(80, 60, 8, 5, 100, 100);
     replay_sum_t sum = replay(file_len, &(replay_opt_t){ 0 });
@@ -904,7 +904,8 @@ static void test_crowd(void)
 
     crowd(250, 60, 3, 5, 100, 100);                  // more than the detector's 96: size and reading only
     sum = replay(file_len, &(replay_opt_t){ 0 });
-    assert(sum.crowded && !sum.damaged && !sum.skipped && sum.used == file_len && !pack.dropped);
+    assert(sum.crowded && sum.crowded_ms - T0 < 5000);   // told when it was so first
+    assert(!sum.damaged && !sum.skipped && sum.used == file_len && !pack.dropped);
     printf("250 around: %.0f B/s\n", (double)file_len / (3 * 60));
 }
 

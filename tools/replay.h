@@ -24,7 +24,8 @@ typedef struct {
     size_t used;       // bytes read
     uint32_t damaged, gaps, skipped;   // blocks given up, blocks missing, records lost with them
     bool cut;          // the file ends inside a record
-    bool crowded;      // more addresses at once than the detector holds
+    bool crowded;      // more addresses at once than the detector holds,
+    uint32_t crowded_ms;   // for the first time then
 } replay_sum_t;
 
 // False when the buffer is no recording of this format (or there is no memory for it).
