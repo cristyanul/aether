@@ -1,6 +1,7 @@
 // tech_sensor.c — Pure-C ecosystem classifier & Evil-Twin AP detector.
 
 #include "tech_sensor.h"
+#include "drone_detect.h"   // drone_ssid
 #include "tracker_id.h"
 
 #include <ctype.h>
@@ -68,28 +69,30 @@ void tech_init(tech_state_t *s)
     memset(s, 0, sizeof(*s));
 }
 
-static bool str_contains_ci(const char *hay, size_t hlen, const char *needle)
+// Is `word` in the name, starting where a word starts and, unless it ends in '*', ending where one ends? A digit
+// after it is an end too: "cam12" is a camera, "Campus" is none.
+static bool has_word(const char *name, size_t len, const char *word)
 {
-    size_t nlen = strlen(needle);
-    if (nlen == 0 || hlen < nlen) return false;
-    for (size_t i = 0; i + nlen <= hlen; i++) {
+    size_t n = strlen(word);
+    bool open = word[n - 1] == '*';
+    if (open) n--;
+    for (size_t i = 0; i + n <= len; i++) {
+        if (i && isalnum((unsigned char)name[i - 1])) continue;
         size_t j = 0;
-        while (j < nlen &&
-               tolower((unsigned char)hay[i + j]) == tolower((unsigned char)needle[j])) {
-            j++;
-        }
-        if (j == nlen) return true;
+        while (j < n && tolower((unsigned char)name[i + j]) == word[j]) j++;
+        if (j == n && (open || i + n == len || !isalpha((unsigned char)name[i + n]) ||
+                       !isalpha((unsigned char)word[n - 1]))) return true;
     }
     return false;
 }
 
-static void upsert_seen(tech_state_t *s, const uint8_t mac[6], tech_cat_t cat, uint32_t now_ms)
+static tech_seen_t *upsert_seen(tech_state_t *s, const uint8_t mac[6], tech_cat_t cat, uint32_t now_ms)
 {
     for (int i = 0; i < s->nseen; i++) {
         if (memcmp(s->seen[i].mac, mac, 6) == 0) {
             if (cat != TECH_CAT_UNKNOWN) s->seen[i].cat = (uint8_t)cat;
             s->seen[i].last_ms = now_ms;
-            return;
+            return &s->seen[i];
         }
     }
     int idx;
@@ -104,36 +107,30 @@ static void upsert_seen(tech_state_t *s, const uint8_t mac[6], tech_cat_t cat, u
     memcpy(s->seen[idx].mac, mac, 6);
     s->seen[idx].cat = (uint8_t)cat;
     s->seen[idx].last_ms = now_ms;
+    s->seen[idx].matter = false;
+    return &s->seen[idx];
 }
 
 static tech_cat_t classify_ssid(const char *ssid, size_t len)
 {
     if (!ssid || len == 0) return TECH_CAT_INFRA;
 
-    static const char *const DRONES[] = {
-        "dji-", "dji_", "tello-", "mavic", "parrot", "anafi", "skydio", "autel",
-        "expresslrs", "hdzero", "walksnail", "avata", "hoverair", "betaflight",
-        "holystone", "potensic", "yuneec"
-    };
-    for (size_t i = 0; i < sizeof(DRONES) / sizeof(DRONES[0]); i++) {
-        if (str_contains_ci(ssid, len, DRONES[i])) return TECH_CAT_DRONE;
-    }
+    if (drone_ssid(ssid, len)) return TECH_CAT_DRONE;
 
     static const char *const CAMERAS[] = {
-        "ring-", "arlo", "wyze", "reolink", "hik", "dahua", "ipc-", "eufy", "blink", "cam",
-        "flock", "axon", "axis", "unifi", "protect", "insta360", "gopro", "tapo", "ezviz", "foscam"
+        "ring-", "arlo", "wyze", "reolink", "hik", "hikvision", "dahua", "ipc-", "eufy", "blink-", "cam", "ipcam",
+        "camera", "flock", "axon", "axis-", "insta360", "gopro", "tapo", "ezviz", "foscam"
     };
     for (size_t i = 0; i < sizeof(CAMERAS) / sizeof(CAMERAS[0]); i++) {
-        if (str_contains_ci(ssid, len, CAMERAS[i])) return TECH_CAT_CAMERA;
+        if (has_word(ssid, len, CAMERAS[i])) return TECH_CAT_CAMERA;
     }
 
     static const char *const SMART[] = {
-        "shelly", "tasmota", "esp_", "sonos", "hue", "tuya", "aqara", "roborock", "matter",
-        "sonoff", "zigbee", "thread", "homepod", "nest", "switchbot", "govee",
-        "meross", "kasa", "wiz", "yeelight", "ecobee"
+        "shelly*", "tasmota", "esp_", "sonos", "hue", "tuya", "aqara", "roborock", "matter-", "sonoff", "zigbee",
+        "thread-", "homepod", "nest", "switchbot", "govee", "meross", "kasa_", "wiz_", "yeelight", "ecobee"
     };
     for (size_t i = 0; i < sizeof(SMART) / sizeof(SMART[0]); i++) {
-        if (str_contains_ci(ssid, len, SMART[i])) return TECH_CAT_SMARTHOME;
+        if (has_word(ssid, len, SMART[i])) return TECH_CAT_SMARTHOME;
     }
 
     return TECH_CAT_INFRA;
@@ -266,16 +263,6 @@ void tech_note_targeted_deauth(tech_state_t *s, uint32_t now_ms)
     s->deauth_last_ms = now_ms;
 }
 
-void tech_note_matter(tech_state_t *s, uint32_t now_ms)
-{
-    if (!s) return;
-    if ((uint32_t)(now_ms - s->matter_last_ms) > TECH_STALE_MS) {
-        s->matter_count = 0;
-    }
-    s->matter_count++;
-    s->matter_last_ms = now_ms;
-}
-
 tech_cat_t tech_classify_ble(tech_state_t *s, const uint8_t mac[6], int8_t rssi,
                              const uint8_t *adv, uint8_t len, uint32_t now_ms)
 {
@@ -283,6 +270,7 @@ tech_cat_t tech_classify_ble(tech_state_t *s, const uint8_t mac[6], int8_t rssi,
     if (!s || !mac) return TECH_CAT_UNKNOWN;
 
     tech_cat_t cat = TECH_CAT_UNKNOWN;
+    bool matter = false;
     if (adv && len > 0) {
         uint8_t tid = tracker_identify(adv, len);
         if ((tid & TRK_KIND_MASK) != DC_TRK_NONE) {
@@ -296,14 +284,22 @@ tech_cat_t tech_classify_ble(tech_state_t *s, const uint8_t mac[6], int8_t rssi,
                 const uint8_t *val = &adv[i + 2];
                 size_t vlen = alen - 1;
 
-                if (atype == 0x16 && vlen >= 2) {
-                    uint16_t uuid = (uint16_t)val[0] | ((uint16_t)val[1] << 8);
-                    if (uuid == 0xFFFA)      cat = TECH_CAT_DRONE;
-                    else if (uuid == 0xFFF6) cat = TECH_CAT_SMARTHOME; // Matter
-                    else if (uuid == 0x3081 || uuid == 0x3082 || uuid == 0x3083)
-                        cat = TECH_CAT_PERSONAL; // Flipper Zero BLE
-                    else if (uuid == 0xFE9F || uuid == 0xFEAA)
-                        cat = TECH_CAT_TRACKER;  // Google/Eddystone beacon
+                if (atype == 0x16 || atype == 0x02 || atype == 0x03) {
+                    // Service data has one 16-bit UUID in front, a list has nothing else.
+                    size_t uuids = atype == 0x16 ? 2 : vlen;
+                    for (size_t k = 0; k + 1 < vlen && k < uuids && cat == TECH_CAT_UNKNOWN; k += 2) {
+                        uint16_t uuid = (uint16_t)val[k] | ((uint16_t)val[k + 1] << 8);
+                        if (uuid == 0xFFFA) {
+                            cat = TECH_CAT_DRONE;
+                        } else if (uuid == 0xFFF6) {      // Matter
+                            cat = TECH_CAT_SMARTHOME;
+                            matter = true;
+                        } else if (uuid == 0x3081 || uuid == 0x3082 || uuid == 0x3083) {
+                            cat = TECH_CAT_PERSONAL;      // Flipper Zero
+                        } else if (uuid == 0xFEAA) {      // Eddystone: a beacon of a shop or a building
+                            cat = TECH_CAT_INFRA;
+                        }
+                    }
                 } else if (atype == 0xFF && vlen >= 2) {
                     uint16_t cid = (uint16_t)val[0] | ((uint16_t)val[1] << 8);
                     switch (cid) {
@@ -333,7 +329,7 @@ tech_cat_t tech_classify_ble(tech_state_t *s, const uint8_t mac[6], int8_t rssi,
         }
     }
 
-    if (cat != TECH_CAT_UNKNOWN) upsert_seen(s, mac, cat, now_ms);
+    if (cat != TECH_CAT_UNKNOWN) upsert_seen(s, mac, cat, now_ms)->matter |= matter;
     return cat;
 }
 
@@ -369,6 +365,7 @@ void tech_get_summary(const tech_state_t *s, tech_summary_t *out, uint32_t now_m
         if ((uint32_t)(now_ms - s->seen[i].last_ms) > TECH_STALE_MS) continue;
         uint8_t c = s->seen[i].cat;
         if (c < TECH_CAT_COUNT) out->counts[c]++;
+        out->matter_count += s->seen[i].matter;
     }
     for (int i = 0; i < s->naps; i++) {
         if ((uint32_t)(now_ms - s->aps[i].last_ms) > TECH_STALE_MS) continue;
@@ -384,9 +381,6 @@ void tech_get_summary(const tech_state_t *s, tech_summary_t *out, uint32_t now_m
     }
     if ((uint32_t)(now_ms - s->deauth_last_ms) <= TECH_STALE_MS) {
         out->deauth_targeted_count = s->deauth_targeted_count;
-    }
-    if ((uint32_t)(now_ms - s->matter_last_ms) <= TECH_STALE_MS) {
-        out->matter_count = s->matter_count;
     }
     for (int i = 0; i < s->npans; i++) {
         if ((uint32_t)(now_ms - s->pan_last_ms[i]) <= TECH_STALE_MS) {

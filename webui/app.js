@@ -937,8 +937,8 @@ function renderKindAlerts(kinds) {
     box.innerHTML = kinds.map(k => {
         const extra = Math.max(0, (k.present || 0) - (k.baseline || 0));
         return '⚠ <strong>' + esc(k.kind) + '</strong> tracker following you — ' +
-            k.present + ' present, ' + k.baseline + ' expected' +
-            ' (' + extra + ' unexplained, survived ' + k.scenes + ' moves)';
+            k.present + ' present, ' + k.baseline + ' expected (' +
+            (k.away ? 'away from its owner' : extra + ' unexplained') + ', stayed through ' + k.scenes + ' moves)';
     }).join('<br>');
 }
 

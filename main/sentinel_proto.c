@@ -255,15 +255,9 @@ static bool parse_tx(char *tok[], int ntok, sentinel_msg_t *out)
     return true;
 }
 
-void sentinel_mac_to_addr(const uint8_t mac[6], uint8_t addr[6])
+void sentinel_mac_swap(const uint8_t from[6], uint8_t to[6])
 {
-    for (int i = 0; i < 6; i++) addr[i] = mac[5 - i];
-}
-
-void sentinel_cfo_id(const sentinel_cfo_t *c, uint8_t id[6])
-{
-    if (c->radio == 0) sentinel_mac_to_addr(c->mac, id);
-    else memcpy(id, c->mac, 6);
+    for (int i = 0; i < 6; i++) to[i] = from[5 - i];
 }
 
 bool sentinel_parse_line(const char *line, sentinel_msg_t *out)

@@ -666,6 +666,7 @@ static void test_walk(void)
     assert(replay_run(file, 3, &(replay_opt_t){ 0 }, sink, NULL, &none) && none.cut);
     assert(!replay_run((const uint8_t *)"nonsense", 8, &(replay_opt_t){ 0 }, sink, NULL, &none));
     assert(!replay_run((const uint8_t *)"AEW1\0\0\0\0", 8, &(replay_opt_t){ 0 }, sink, NULL, &none));
+    assert(!replay_run((const uint8_t *)"AEW2\0\0\0\0", 8, &(replay_opt_t){ 0 }, sink, NULL, &none));
     file[file_len / 2] ^= 0x10;
     sum = replay(file_len, &(replay_opt_t){ 0 });
     assert(sum.damaged == 1 || sum.cut);

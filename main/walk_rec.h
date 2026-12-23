@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define WALK_MAGIC "AEW2"          // file header: magic, then 4 zero bytes
+#define WALK_MAGIC "AEW3"          // file header: magic, then 4 zero bytes
 #define WALK_HEADER_LEN 8
 #define WALK_REC_MAX 96            // no encoded record is longer
 #define WALK_BLOCK_LEN 4096u

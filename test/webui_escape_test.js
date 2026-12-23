@@ -49,6 +49,8 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../webui/app.js'), 'utf8')
     await page.fetchThreatLog();
     page.renderKindAlerts([{ kind: LABEL, present: 3, baseline: 1, scenes: 2 }]);
     page.showBlip({ id: 'aabbccddeeff', cat: 'threat', rssi: -50, kind: LABEL, radio: LABEL, minutes: 3, scenes: 2 });
+    page.renderKindAlerts([{ kind: LABEL, present: 1, baseline: 1, scenes: 3, away: 1 }]);
+    assert(els['kind-alerts'].innerHTML.includes('(away from its owner, stayed through 3 moves)'));
     // Case-insensitive: the blip detail writes the radio in capitals.
     for (const id of ['drone-table', 'event-log-table', 'log-table', 'kind-alerts', 'blip-detail']) {
         const html = els[id].innerHTML;

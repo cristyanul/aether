@@ -58,6 +58,7 @@ static drone_rec_t *upsert_track(drone_state_t *s, uint8_t src, const uint8_t id
             if (freq_mhz) r->freq_mhz = freq_mhz;
             // If previously stale (> 120s), treat re-appearance as a fresh rising edge.
             *is_new = ((uint32_t)(now_ms - r->last_ms) > DRONE_STALE_MS);
+            if (*is_new) s->newest = i;
             r->last_ms = now_ms;
             return r;
         }
@@ -81,7 +82,20 @@ static drone_rec_t *upsert_track(drone_state_t *s, uint8_t src, const uint8_t id
     r->first_ms = now_ms;
     r->last_ms  = now_ms;
     *is_new = true;
+    s->newest = idx;
     return r;
+}
+
+const drone_rec_t *drone_newest(const drone_state_t *s) { return &s->tracks[s->newest]; }
+
+// 0/0 is how Remote ID says that a position is not known.
+static bool position(const uint8_t *p, int32_t *lat, int32_t *lon)
+{
+    int32_t a = read_le_i32(p), o = read_le_i32(p + 4);
+    if ((!a && !o) || a > 900000000 || a < -900000000 || o > 1800000000 || o < -1800000000) return false;
+    *lat = a;
+    *lon = o;
+    return true;
 }
 
 static void parse_odid_single(const uint8_t *msg, size_t len, drone_rec_t *rec)
@@ -99,18 +113,12 @@ static void parse_odid_single(const uint8_t *msg, size_t len, drone_rec_t *rec)
         rec->label[o] = '\0';
     } else if (msg_type == 0x1u) {
         // Location/Vector: lat_e7 @ 5..8, lon_e7 @ 9..12, geodetic alt @ 15..16 (0.5m, -1000m)
-        rec->lat_e7 = read_le_i32(&msg[5]);
-        rec->lon_e7 = read_le_i32(&msg[9]);
+        if (position(&msg[5], &rec->lat_e7, &rec->lon_e7)) rec->has_loc = rec->own_loc = true;
         uint16_t raw_alt = read_le_u16(&msg[15]);
-        rec->alt_m = (int16_t)((int32_t)(raw_alt / 2u) - 1000);
-        rec->has_loc = true;
+        if (raw_alt) rec->alt_m = (int16_t)((int32_t)(raw_alt / 2u) - 1000);   // 0: not known
     } else if (msg_type == 0x4u) {
         // System: operator lat_e7 @ 2..5, lon_e7 @ 6..9 (fallback location if no UA loc)
-        if (!rec->has_loc) {
-            rec->lat_e7 = read_le_i32(&msg[2]);
-            rec->lon_e7 = read_le_i32(&msg[6]);
-            rec->has_loc = true;
-        }
+        if (!rec->own_loc && position(&msg[2], &rec->lat_e7, &rec->lon_e7)) rec->has_loc = true;
     } else if (msg_type == 0x5u) {
         // Operator ID: bytes 2..21 = 20-byte ASCII Operator ID (used when label is empty)
         if (!rec->label[0]) {
@@ -184,10 +192,10 @@ static bool match_prefix_ci(const char *s, size_t slen, const char *pfx)
     return true;
 }
 
-static bool is_drone_ssid(const char *ssid, size_t len)
+bool drone_ssid(const char *ssid, size_t len)
 {
     static const char *const PFXS[] = {
-        "DJI-", "DJI_", "TELLO-", "MAVIC", "PARROT", "ANAFI",
+        "DJI-", "DJI_", "TELLO-", "MAVIC", "ANAFI", "BebopDrone-", "Bebop2-", "ardrone2_",
         "SKYDIO", "AUTEL", "ExpressLRS", "HDZero", "Walksnail",
         "DJI-Neo", "DJI-Avata", "DJI-Flip", "DJI-Air", "DJI-Mini",
         "Betaflight", "HolyStone", "Holy Stone", "Potensic",
@@ -207,19 +215,26 @@ static bool is_drone_oui(const uint8_t mac[6])
         { 0x48, 0x1C, 0xB9 }, // DJI
         { 0x90, 0x03, 0xB7 }, // Parrot
         { 0xA0, 0x14, 0x3D }, // Parrot
-        { 0xEC, 0x5B, 0x73 }, // Autel
         { 0x38, 0x1D, 0x14 }, // Skydio
-        { 0xE0, 0xB6, 0xF5 }, // Yuneec
         { 0x04, 0xA8, 0x5A }, // DJI
         { 0x8C, 0x58, 0x23 }, // DJI
-        { 0x18, 0x73, 0x0F }, // DJI
+        { 0x0C, 0x9A, 0xE6 }, // DJI
+        { 0x4C, 0x43, 0xF6 }, // DJI
+        { 0x58, 0xB8, 0x58 }, // DJI
+        { 0x88, 0x29, 0x85 }, // DJI
+        { 0xE4, 0x7A, 0x2C }, // DJI
+        { 0x00, 0x12, 0x1C }, // Parrot
+        { 0x00, 0x26, 0x7E }, // Parrot
+        { 0x90, 0x3A, 0xE6 }, // Parrot
     };
     for (size_t i = 0; i < sizeof(OUIS) / sizeof(OUIS[0]); i++) {
         if (mac[0] == OUIS[i][0] && mac[1] == OUIS[i][1] && mac[2] == OUIS[i][2]) {
             return true;
         }
     }
-    return false;
+    // Small blocks, shared with other makers: Yuneec, Autel.
+    return (mac[0] == 0xE0 && mac[1] == 0xB6 && mac[2] == 0xF5 && mac[3] >> 4 == 0x8) ||
+           (mac[0] == 0x18 && mac[1] == 0xD7 && mac[2] == 0x93 && mac[3] >> 4 == 0x6);
 }
 
 size_t drone_wifi_body_len(uint16_t sig_len, size_t head)
@@ -247,7 +262,7 @@ bool drone_ingest_wifi(drone_state_t *s, const uint8_t mac[6], int8_t rssi,
         const uint8_t *val = &ies[i + 2];
 
         if (id == 0x00 && ilen > 0) {
-            if (is_drone_ssid((const char *)val, ilen)) {
+            if (drone_ssid((const char *)val, ilen)) {
                 ssid_match = true;
                 size_t cp = ilen < sizeof(ssid) - 1 ? ilen : sizeof(ssid) - 1;
                 memcpy(ssid, val, cp);

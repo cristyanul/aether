@@ -99,6 +99,8 @@ const char *evlog_tracker_name(uint8_t k)
         case DC_TRK_SAMSUNG:      return "Samsung tag";
         case DC_TRK_TILE:         return "Tile";
         case DC_TRK_GOOGLE_FMDN:  return "Google Find My";
+        case DC_TRK_CHIPOLO:      return "Chipolo";
+        case DC_TRK_OTHER:        return "Other tracker";
         default:                  return "device";
     }
 }

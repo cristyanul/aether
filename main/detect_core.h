@@ -14,8 +14,9 @@ extern "C" {
 #define DC_ALLOW_MAX   32
 
 typedef enum { DC_RADIO_BLE = 0, DC_RADIO_WIFI = 1 } dc_radio_t;
-typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE, DC_TRK_GOOGLE_FMDN } dc_tracker_t;
-#define DC_TRK_COUNT 5   // number of dc_tracker_t values (index by the enum)
+typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE, DC_TRK_GOOGLE_FMDN,
+               DC_TRK_CHIPOLO, DC_TRK_OTHER } dc_tracker_t;   // OTHER: speaks the common tracker format, network unknown
+#define DC_TRK_COUNT 7   // number of dc_tracker_t values (index by the enum)
 
 // device-record flags
 #define DC_F_ALLOW   0x01u   // trusted ("my device")
@@ -32,7 +33,7 @@ typedef struct { uint8_t id[6]; uint8_t user; } dc_allow_ent_t;   // user 1 = th
 
 typedef struct {
     dc_radio_t radio;
-    uint8_t    id[6];
+    uint8_t    id[6];         // in frame order (AA:BB:..) for both radios
     int8_t     rssi;
     uint8_t    channel;
     uint16_t   fp;            // fingerprint (BLE payload / Wi-Fi OUI+IE hash)
@@ -88,7 +89,8 @@ typedef struct {
     uint8_t kind;       // dc_tracker_t
     uint8_t present;    // distinct close devices of this kind in the latest scene
     uint8_t baseline;   // learned normal count (yours)
-    uint8_t scenes;     // scene changes survived above baseline
+    uint8_t scenes;     // scene changes survived, by the count that raised it
+    bool    away;       // raised (also) by trackers away from their owner, whatever the baseline
 } dc_kind_alert_t;
 
 // A threat reported by a swarm peer (shared over ESP-NOW). Used to corroborate:

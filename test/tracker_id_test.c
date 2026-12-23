@@ -72,10 +72,16 @@ static void test_identify_apple_separated_flag(void)
 
 static void test_identify_samsung_separated_flag(void)
 {
-    uint8_t adv[] = { 0x03, 0x16, 0x5A, 0xFD };   // SmartTag offline finding
-    uint8_t id = tracker_identify(adv, sizeof(adv));
-    CHECK((id & TRK_KIND_MASK) == DC_TRK_SAMSUNG);
-    CHECK(id & TRK_F_SEPARATED);
+    // The low three bits of the first data byte: 2 and 3 are "lost for a while", the rest is with or just off
+    // its owner. The higher bits say other things.
+    for (int state = 0; state < 8; state++) {
+        uint8_t adv[] = { 0x04, 0x16, 0x5A, 0xFD, (uint8_t)(0x10 | state) };
+        uint8_t id = tracker_identify(adv, sizeof(adv));
+        CHECK((id & TRK_KIND_MASK) == DC_TRK_SAMSUNG);
+        CHECK(!!(id & TRK_F_SEPARATED) == (state == 2 || state == 3));
+    }
+    uint8_t bare[] = { 0x03, 0x16, 0x5A, 0xFD };
+    CHECK(tracker_identify(bare, sizeof(bare)) == DC_TRK_SAMSUNG);
 }
 
 static void test_identify_tile_not_separated(void)
@@ -107,12 +113,27 @@ static void test_google_fmdn_nearby_and_separated(void)
 
 static void test_dult_and_chipolo(void)
 {
-    uint8_t dult[]    = { 0x03, 0x16, 0x44, 0xFE };
+    // Service 0xFCB2, then the network, then the near-owner bit.
+    static const struct { uint8_t net, near, want; } D[] = {
+        { 1, 0, DC_TRK_APPLE_FINDMY | TRK_F_SEPARATED }, { 1, 1, DC_TRK_APPLE_FINDMY },
+        { 2, 0, DC_TRK_GOOGLE_FMDN | TRK_F_SEPARATED },  { 2, 0xFF, DC_TRK_GOOGLE_FMDN },
+        { 9, 0xFE, DC_TRK_OTHER | TRK_F_SEPARATED },
+    };
+    for (size_t i = 0; i < sizeof(D) / sizeof(D[0]); i++) {
+        uint8_t adv[] = { 0x05, 0x16, 0xB2, 0xFC, D[i].net, D[i].near };
+        CHECK(tracker_identify(adv, sizeof(adv)) == D[i].want);
+    }
+    uint8_t cut[] = { 0x04, 0x16, 0xB2, 0xFC, 1 };          // too short to say anything
+    CHECK(tracker_identify(cut, sizeof(cut)) == DC_TRK_NONE);
+    uint8_t other[]   = { 0x05, 0x16, 0x44, 0xFE, 1, 0 };   // 0xFE44 belongs to a phone company
+    CHECK(tracker_identify(other, sizeof(other)) == DC_TRK_NONE);
     uint8_t chipolo[] = { 0x03, 0x16, 0x33, 0xFE };
-    uint8_t id1 = tracker_identify(dult, sizeof(dult));
-    CHECK((id1 & TRK_KIND_MASK) == DC_TRK_GOOGLE_FMDN);
-    CHECK(id1 & TRK_F_SEPARATED);
-    CHECK(tracker_classify(chipolo, sizeof(chipolo)) == DC_TRK_TILE);
+    CHECK(tracker_identify(chipolo, sizeof(chipolo)) == DC_TRK_CHIPOLO);
+    uint8_t tile2[]   = { 0x03, 0x16, 0xEC, 0xFE };
+    CHECK(tracker_identify(tile2, sizeof(tile2)) == DC_TRK_TILE);
+    // The service named in a list, without data.
+    uint8_t tile3[]   = { 0x02, 0x01, 0x06, 0x05, 0x03, 0x0F, 0x18, 0xED, 0xFE };
+    CHECK(tracker_identify(tile3, sizeof(tile3)) == DC_TRK_TILE);
 }
 
 int main(void)

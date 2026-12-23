@@ -618,7 +618,9 @@ int dc_kind_alerts(const dc_state_t *s, dc_kind_alert_t *out, int max)
         out[n].kind     = (uint8_t)k;
         out[n].present  = s->kind_curr_close[k];
         out[n].baseline = s->kind_baseline[k];
-        out[n].scenes   = s->kind_scenes_survived[k];
+        out[n].away     = s->kind_sep_survived[k] >= s->persist_scenes;
+        out[n].scenes   = s->kind_scenes_survived[k] > s->kind_sep_survived[k] ? s->kind_scenes_survived[k]
+                                                                               : s->kind_sep_survived[k];
         n++;
     }
     return n;

@@ -109,11 +109,43 @@ int main(void)
     tech_classify_wifi_beacon_ex(&s, bssid_w3, -50, 6, true, "OfficeW3", 8, rsn_wpa3, sizeof(rsn_wpa3), 210000, &evil);
     tech_classify_wifi_beacon_ex(&s, bssid_w2, -45, 6, true, "OfficeW3", 8, rsn_wpa2, sizeof(rsn_wpa2), 211000, &evil);
     tech_note_targeted_deauth(&s, 212000);
-    tech_note_matter(&s, 212000);
+    // One Matter device that repeats itself is one device.
+    uint8_t ble_matter[] = { 11, 0x16, 0xF6, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0 }, m5[6] = {5};
+    assert(tech_classify_ble(&s, m5, -50, ble_matter, sizeof(ble_matter), 211500) == TECH_CAT_SMARTHOME);
+    assert(tech_classify_ble(&s, m5, -50, ble_matter, sizeof(ble_matter), 212000) == TECH_CAT_SMARTHOME);
     tech_get_summary(&s, &sum, 213000);
     assert(sum.downgrade_count >= 1);
     assert(sum.deauth_targeted_count == 1);
     assert(sum.matter_count == 1);
+    tech_get_summary(&s, &sum, 212000 + 181000);
+    assert(sum.matter_count == 0);
+
+    // 11. A name counts only as a word: ordinary networks are no cameras, lamps or drones
+    static const struct { const char *ssid; tech_cat_t cat; } NAMES[] = {
+        { "Campus-WiFi", TECH_CAT_INFRA }, { "Camille", TECH_CAT_INFRA }, { "Hikers Lodge", TECH_CAT_INFRA },
+        { "Spring-Guest", TECH_CAT_INFRA }, { "Nestor", TECH_CAT_INFRA }, { "Wizard", TECH_CAT_INFRA },
+        { "Hueber", TECH_CAT_INFRA }, { "UniFi", TECH_CAT_INFRA }, { "Threadneedle", TECH_CAT_INFRA },
+        { "Taxis Central", TECH_CAT_INFRA }, { "Parrot Cafe", TECH_CAT_INFRA }, { "eSpresso_bar", TECH_CAT_INFRA },
+        { "IP-CAM-3", TECH_CAT_CAMERA }, { "cam12", TECH_CAT_CAMERA }, { "HIK-1234", TECH_CAT_CAMERA },
+        { "Hikvision_9", TECH_CAT_CAMERA }, { "Wyze_AB12", TECH_CAT_CAMERA }, { "My GoPro", TECH_CAT_CAMERA },
+        { "Philips Hue", TECH_CAT_SMARTHOME }, { "WiZ_2A", TECH_CAT_SMARTHOME }, { "ESP_0A1B2C", TECH_CAT_SMARTHOME },
+        { "DJI-MINI3-77", TECH_CAT_DRONE }, { "Mavic Air", TECH_CAT_DRONE }, { "Bebop2-1234", TECH_CAT_DRONE },
+    };
+    for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
+        uint8_t b[6] = { 0x02, 0x77, 0, 0, 0, (uint8_t)i };
+        tech_cat_t got = tech_classify_wifi_beacon(&s, b, -60, 6, true, NAMES[i].ssid, strlen(NAMES[i].ssid),
+                                                   400000 + (uint32_t)i, &evil);
+        if (got != NAMES[i].cat) printf("%s: %d\n", NAMES[i].ssid, got);
+        assert(got == NAMES[i].cat);
+    }
+
+    // 12. A plain Eddystone beacon is a fixture of the place, not a tracker; Google's tracker frame is one.
+    // A Flipper Zero names its service in a list.
+    uint8_t eddy[] = { 5, 0x16, 0xAA, 0xFE, 0x10, 0xEE }, fmdn[] = { 4, 0x16, 0xAA, 0xFE, 0x40 };
+    uint8_t flip2[] = { 2, 1, 6, 5, 0x03, 0x0F, 0x18, 0x81, 0x30 }, m6[6] = {6}, m7[6] = {7}, m8[6] = {8};
+    assert(tech_classify_ble(&s, m6, -60, eddy, sizeof(eddy), 410000) == TECH_CAT_INFRA);
+    assert(tech_classify_ble(&s, m7, -60, fmdn, sizeof(fmdn), 410000) == TECH_CAT_TRACKER);
+    assert(tech_classify_ble(&s, m8, -60, flip2, sizeof(flip2), 410000) == TECH_CAT_PERSONAL);
 
     printf("OK\n");
     return 0;

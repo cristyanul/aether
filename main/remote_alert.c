@@ -4,7 +4,8 @@
 #include "alert_core.h"
 #include "ble_companion.h"
 #include "config.h"
-#include "detect_core.h"   // dc_tracker_t / dc_radio_t
+#include "detect_core.h"   // dc_radio_t
+#include "event_log.h"     // evlog_tracker_name
 #include "wifi_uplink.h"
 #include "world_sensor.h"
 #include "freertos/FreeRTOS.h"
@@ -178,22 +179,11 @@ static void raise_alert(uint8_t kind, const char *msg)
     if (send && ble_companion_wanted()) ble_companion_notify(kind, msg);
 }
 
-static const char *trk_name(uint8_t k)
-{
-    switch (k) {
-        case DC_TRK_APPLE_FINDMY: return "Apple Find My";
-        case DC_TRK_SAMSUNG:      return "Samsung SmartTag";
-        case DC_TRK_TILE:         return "Tile";
-        case DC_TRK_GOOGLE_FMDN:  return "Google Find My";
-        default:                  return "device";
-    }
-}
-
 void remote_alert_follower(uint8_t radio, uint8_t tracker_kind, int8_t rssi, uint16_t minutes)
 {
     if (!any_path()) return;
     char msg[160];
-    alert_format_follower(msg, sizeof(msg), trk_name(tracker_kind),
+    alert_format_follower(msg, sizeof(msg), evlog_tracker_name(tracker_kind),
                           radio == DC_RADIO_WIFI, rssi, minutes);
     raise_alert(ALERT_FOLLOWER, msg);
 }

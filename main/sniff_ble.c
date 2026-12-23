@@ -4,6 +4,7 @@
 #include "config.h"
 #include "fingerprint.h"
 #include "sdr_tx_core.h"
+#include "sentinel_proto.h"
 #include "sentinel_uart.h"
 #include "world_sensor.h"
 #include "esp_log.h"
@@ -50,6 +51,9 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     // which would otherwise be the most persistent follower of all.
     if (addr->type == BLE_ADDR_PUBLIC_ID || addr->type == BLE_ADDR_RANDOM_ID) return 0;
 
+    uint8_t mac[6];   // in frame order, as for Wi-Fi: the maker's bytes first
+    sentinel_mac_swap(addr->val, mac);
+
     // Intercept S3↔C6 symbiosis frames before polluting follower/world/drone tables.
     if (len > 0 && data) {
         uint16_t b_seq = 0;
@@ -61,14 +65,14 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         if (sdr_tx_is_selftest_rid(data, len)) {
             if (sentinel_on_selftest_rid(rssi)) return 0;
         }
-        world_sensor_on_ble(addr->val, rssi, data, len);
+        world_sensor_on_ble(mac, rssi, data, len);
     }
 
     if (!config_get()->detect_enabled) return 0;  // detection toggled off — drop
 
     dc_sighting_t s = {0};
     s.radio = DC_RADIO_BLE;
-    memcpy(s.id, addr->val, 6);
+    memcpy(s.id, mac, 6);
     s.rssi = rssi;
     s.channel = 37;
     // Private (resolvable or not) addresses change; static random ones have both top bits set.

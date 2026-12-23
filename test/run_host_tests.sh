@@ -16,21 +16,24 @@ OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 
 fail=0
-run() {
+one() {
     name="$1"; shift
     if ! $CC $CFLAGS "$@" -lm -o "$OUT/$name" 2>"$OUT/$name.log"; then
         echo "BUILD FAIL: $name"
         cat "$OUT/$name.log"
-        fail=1
-        return
-    fi
-    if "$OUT/$name" >"$OUT/$name.out" 2>&1; then
+        : >"$OUT/failed"
+    elif "$OUT/$name" >"$OUT/$name.out" 2>&1; then
         echo "PASS: $name  ($(tail -1 "$OUT/$name.out"))"
     else
         echo "FAIL: $name"
         cat "$OUT/$name.out"
-        fail=1
+        : >"$OUT/failed"
     fi
+}
+# Six suites at a time; each prints its result in one piece.
+run() {
+    while [ "$(jobs -rp | wc -l)" -ge 6 ]; do sleep 0.05; done
+    { r="$(one "$@")"; printf '%s\n' "$r"; } &
 }
 
 run awdl    test/awdl_build_test.c   main/decoys_awdl.c
@@ -53,7 +56,7 @@ run walk    -O2 test/walk_rec_test.c main/walk_rec.c main/detect_core.c main/jam
 run webcore test/web_core_test.c     main/web_core.c main/locate.c main/event_log.c main/drone_detect.c main/sentinel_proto.c
 run airarb  test/airtime_arb_test.c  main/airtime_arb.c
 run drone   test/drone_detect_test.c main/drone_detect.c main/sentinel_proto.c
-run tech    test/tech_sensor_test.c  main/tech_sensor.c main/tracker_id.c
+run tech    test/tech_sensor_test.c  main/tech_sensor.c main/tracker_id.c main/drone_detect.c main/sentinel_proto.c
 run cfocore -O2 test/cfo_core_test.c     main/cfo_core.c
 run pcaprng test/pcap_ring_test.c    main/pcap_ring.c
 run spec    -O2 -Wframe-larger-than=2048 test/spec_core_test.c main/spec_core.c
@@ -68,6 +71,9 @@ run decwifi -I"$OUT/idf" test/decoys_wifi_test.c main/decoys_awdl.c main/persona
 run ltesch  test/lte_sched_test.c    sentinel_s3/main/lte_sched.c
 run vtx     -O2 test/vtx_core_test.c sentinel_s3/main/vtx_core.c main/spec_core.c main/drone_detect.c
 run ltescg  -O2 -flto test/lte_scan_guard_test.c sentinel_s3/main/lte_sched.c main/lte_guard.c main/sentinel_proto.c   # weeks of simulated scans
+
+wait
+[ -e "$OUT/failed" ] && fail=1
 
 if ! command -v node >/dev/null 2>&1; then
     echo "SKIP: webui (node not found)"

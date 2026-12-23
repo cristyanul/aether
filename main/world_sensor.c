@@ -80,6 +80,17 @@ void world_sensor_start(void)
     ESP_LOGI(TAG, "world sensor started (drones/VTX + ecosystem census + evil-twin)");
 }
 
+// A drone just appeared. The label can come from the air: no control characters into a log or an alert.
+static void report_drone(drone_rec_t *r)
+{
+    alert_clean_text(r->label);
+    events_record_drone(r->src, r->rssi, r->freq_mhz);
+    remote_alert_drone(drone_src_name(r->src), r->label, r->freq_mhz, r->rssi);
+    swarm_intel_t si = { .kind = SWARM_INTEL_DRONE, .rssi = r->rssi, .freq_or_band = r->freq_mhz, .aux = r->src };
+    strncpy(si.label, r->label, sizeof(si.label) - 1);
+    swarm_broadcast_intel(&si);
+}
+
 void world_sensor_on_ble(const uint8_t mac[6], int8_t rssi,
                          const uint8_t *adv, uint8_t len)
 {
@@ -90,25 +101,10 @@ void world_sensor_on_ble(const uint8_t mac[6], int8_t rssi,
         uint32_t t = now_ms();
         tech_classify_ble(&s_tech, mac, rssi, adv, len, t);
         new_drone = drone_ingest_ble(&s_drones, mac, rssi, adv, len, t);
-        if (new_drone && s_drones.ntracks > 0) {
-            drone_rec_t tmp[1];
-            if (drone_get_active(&s_drones, tmp, 1, t) > 0) rec = tmp[0];
-        }
+        if (new_drone) rec = *drone_newest(&s_drones);
         xSemaphoreGive(s_lock);
     }
-    if (new_drone) {
-        events_record_drone(DRONE_SRC_BLE_RID, rssi, rec.freq_mhz ? rec.freq_mhz : 2402);
-        remote_alert_drone(drone_src_name(DRONE_SRC_BLE_RID),
-                           rec.label[0] ? rec.label : "RemoteID",
-                           rec.freq_mhz ? rec.freq_mhz : 2402, rssi);
-        swarm_intel_t si = {0};
-        si.kind = SWARM_INTEL_DRONE;
-        si.rssi = rssi;
-        si.freq_or_band = rec.freq_mhz ? rec.freq_mhz : 2402;
-        si.aux = DRONE_SRC_BLE_RID;
-        strncpy(si.label, rec.label[0] ? rec.label : "BLE-RID", sizeof(si.label) - 1);
-        swarm_broadcast_intel(&si);
-    }
+    if (new_drone) report_drone(&rec);
 }
 
 void world_sensor_on_wifi_beacon(const uint8_t bssid[6], int8_t rssi,
@@ -119,9 +115,7 @@ void world_sensor_on_wifi_beacon(const uint8_t bssid[6], int8_t rssi,
     if (!s_lock || !bssid) return;
     bool evil_raised = false;
     bool new_drone = false;
-    uint16_t drone_freq = 0;
-    uint8_t drone_src = DRONE_SRC_WIFI_OUI;
-    char label[24] = "WiFi-Drone";
+    drone_rec_t rec = {0};
     char evil_ssid[33] = {0};
 
     note_alert_net(bssid, channel, encrypted, ssid, ssid_len, ies, ies_len);
@@ -136,40 +130,19 @@ void world_sensor_on_wifi_beacon(const uint8_t bssid[6], int8_t rssi,
             evil_ssid[cp] = '\0';
         }
         new_drone = drone_ingest_wifi(&s_drones, bssid, rssi, channel, ies, ies_len, t);
-        if (new_drone) {
-            drone_rec_t tmp[1];
-            if (drone_get_active(&s_drones, tmp, 1, t) > 0) {
-                drone_freq = tmp[0].freq_mhz;
-                drone_src = tmp[0].src;
-                if (tmp[0].label[0]) {
-                    strncpy(label, tmp[0].label, sizeof(label) - 1);
-                    label[sizeof(label) - 1] = '\0';
-                }
-            }
-        }
+        if (new_drone) rec = *drone_newest(&s_drones);
         xSemaphoreGive(s_lock);
     }
 
-    // SSIDs from the air: no control characters into the serial log, the event log or an alert.
+    // From the air: no control characters into the serial log, the event log or an alert.
     alert_clean_text(evil_ssid);
-    alert_clean_text(label);
 
     if (evil_raised) {
         ESP_LOGW(TAG, "Evil-Twin AP detected: '%s' ch=%u rssi=%d", evil_ssid, channel, rssi);
         events_record_rogue_ap(channel, rssi, evil_ssid);
         remote_alert_rogue_ap(evil_ssid, channel, rssi);
     }
-    if (new_drone) {
-        events_record_drone(drone_src, rssi, drone_freq);
-        remote_alert_drone(drone_src_name(drone_src), label, drone_freq, rssi);
-        swarm_intel_t si = {0};
-        si.kind = SWARM_INTEL_DRONE;
-        si.rssi = rssi;
-        si.freq_or_band = drone_freq;
-        si.aux = drone_src;
-        strncpy(si.label, label, sizeof(si.label) - 1);
-        swarm_broadcast_intel(&si);
-    }
+    if (new_drone) report_drone(&rec);
 }
 
 void world_sensor_on_wifi_action(const uint8_t src[6], int8_t rssi,
@@ -178,31 +151,16 @@ void world_sensor_on_wifi_action(const uint8_t src[6], int8_t rssi,
 {
     if (!s_lock || !src || !body || body_len == 0) return;
     bool new_drone = false;
-    uint16_t drone_freq = 0;
-    char label[24] = "WiFi-NAN";
+    drone_rec_t rec = {0};
 
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
         uint32_t t = now_ms();
         new_drone = drone_ingest_wifi_nan(&s_drones, src, rssi, channel, body, body_len, t);
-        if (new_drone) {
-            drone_rec_t tmp[1];
-            if (drone_get_active(&s_drones, tmp, 1, t) > 0) {
-                drone_freq = tmp[0].freq_mhz;
-                if (tmp[0].label[0]) {
-                    strncpy(label, tmp[0].label, sizeof(label) - 1);
-                    label[sizeof(label) - 1] = '\0';
-                }
-            }
-        }
+        if (new_drone) rec = *drone_newest(&s_drones);
         xSemaphoreGive(s_lock);
     }
 
-    alert_clean_text(label);
-
-    if (new_drone) {
-        events_record_drone(DRONE_SRC_WIFI_NAN, rssi, drone_freq);
-        remote_alert_drone(drone_src_name(DRONE_SRC_WIFI_NAN), label, drone_freq, rssi);
-    }
+    if (new_drone) report_drone(&rec);
 }
 
 void world_sensor_on_vtx(uint16_t freq_mhz, uint8_t bw_mhz,
@@ -210,28 +168,26 @@ void world_sensor_on_vtx(uint16_t freq_mhz, uint8_t bw_mhz,
 {
     if (!s_lock) return;
     bool is_new = false;
+    drone_rec_t rec = {0};
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
         is_new = drone_ingest_vtx(&s_drones, freq_mhz, bw_mhz, peak_dbm, kind, now_ms());
+        if (is_new) rec = *drone_newest(&s_drones);
         xSemaphoreGive(s_lock);
     }
-    if (is_new) {
-        events_record_drone(DRONE_SRC_SDR_VTX, peak_dbm, freq_mhz);
-        remote_alert_drone(drone_src_name(DRONE_SRC_SDR_VTX), "VTX", freq_mhz, peak_dbm);
-    }
+    if (is_new) report_drone(&rec);
 }
 
 void world_sensor_on_spec(const sentinel_spec_t *sp)
 {
     if (!s_lock || !sp) return;
     bool is_new = false;
+    drone_rec_t rec = {0};
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
         is_new = drone_ingest_spec(&s_drones, sp, now_ms());
+        if (is_new) rec = *drone_newest(&s_drones);
         xSemaphoreGive(s_lock);
     }
-    if (is_new) {
-        events_record_drone(DRONE_SRC_SDR_VTX, sp->peak_dbm, sp->center_mhz);
-        remote_alert_drone(drone_src_name(DRONE_SRC_SDR_VTX), "WidebandVTX", sp->center_mhz, sp->peak_dbm);
-    }
+    if (is_new) report_drone(&rec);
 }
 
 void world_sensor_on_154_pan(uint16_t pan_id)
@@ -248,15 +204,6 @@ void world_sensor_on_targeted_deauth(void)
     if (!s_lock) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
         tech_note_targeted_deauth(&s_tech, now_ms());
-        xSemaphoreGive(s_lock);
-    }
-}
-
-void world_sensor_on_matter(void)
-{
-    if (!s_lock) return;
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
-        tech_note_matter(&s_tech, now_ms());
         xSemaphoreGive(s_lock);
     }
 }

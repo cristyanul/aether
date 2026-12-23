@@ -507,7 +507,7 @@ int main(int argc, char **argv)
     size_t n = fread(buf, 1, sizeof(buf), f);
     fclose(f);
 
-    if (n >= 4 && !memcmp(buf, "AEW1", 4)) {
+    if (n >= 4 && (!memcmp(buf, "AEW1", 4) || !memcmp(buf, "AEW2", 4))) {
         fprintf(stderr, "%s: recorded by an older firmware, in a format this tool no longer reads. "
                 "Replay it with the source tree of that version.\n", path);
         return 1;

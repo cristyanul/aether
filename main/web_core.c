@@ -69,9 +69,9 @@ int web_radar_json(char *buf, size_t n, const dc_radar_t *dev, int ndev, uint32_
     size_t o = 0;
     put(buf, n, &o, 0, "{\"flagged\":%lu,\"kinds\":[", (unsigned long)flagged);
     for (int i = 0; i < nkinds; i++) {
-        if (!put(buf, n, &o, CLOSE_ROOM, "%s{\"kind\":\"%s\",\"present\":%u,\"baseline\":%u,\"scenes\":%u}",
+        if (!put(buf, n, &o, CLOSE_ROOM, "%s{\"kind\":\"%s\",\"present\":%u,\"baseline\":%u,\"scenes\":%u,\"away\":%u}",
                  i ? "," : "", evlog_tracker_name(kinds[i].kind), kinds[i].present, kinds[i].baseline,
-                 kinds[i].scenes)) {
+                 kinds[i].scenes, kinds[i].away)) {
             ndev = ntrust = 0;   // no short row may slip into the room an alert did not get
             break;
         }

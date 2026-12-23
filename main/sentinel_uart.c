@@ -352,7 +352,7 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
     if (m->kind == SENT_MSG_TX && m->d.tx.has_mac &&
         (m->d.tx.kind == SDR_TX_KIND_CFO_DECOY || m->d.tx.kind == SENT_TX_KIND_DECOY_ID)) {
         uint8_t addr[6];
-        sentinel_mac_to_addr(m->d.tx.mac, addr);
+        sentinel_mac_swap(m->d.tx.mac, addr);
         portENTER_CRITICAL(&s_decoy_mux);
         own_decoys_note(&s_decoys, addr, t);
         portEXIT_CRITICAL(&s_decoy_mux);
@@ -476,9 +476,7 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
     } else if (m->kind == SENT_MSG_VTX) {
         world_sensor_on_vtx(m->d.vtx.mhz, m->d.vtx.bw_mhz, m->d.vtx.peak_dbm, m->d.vtx.kind);
     } else if (m->kind == SENT_MSG_CFO) {
-        uint8_t id[6];
-        sentinel_cfo_id(&m->d.cfo, id);
-        detector_report_cfo((dc_radio_t)m->d.cfo.radio, id, m->d.cfo.cfo_hz, m->d.cfo.sigma_hz);
+        detector_report_cfo((dc_radio_t)m->d.cfo.radio, m->d.cfo.mac, m->d.cfo.cfo_hz, m->d.cfo.sigma_hz);
     }
 }
 

@@ -104,6 +104,51 @@ static void test_long_frames(void)
     assert(drone_wifi_body_len(16383, 36) == WIFI_FRAME_MAX - 40);
 }
 
+// Remote ID says 0/0 for a position it does not have, and 0 for such a height.
+static void test_unknown_position(void)
+{
+    drone_state_t s;
+    drone_init(&s);
+    uint8_t mac[6] = { 2, 0, 0, 0, 0, 1 }, adv[31] = { 30, 0x16, 0xFA, 0xFF, 0x0D, 1, 0x10 };
+    drone_ingest_ble(&s, mac, -50, adv, sizeof(adv), 1000);
+    assert(!s.tracks[0].has_loc && s.tracks[0].alt_m == 0);
+    // The operator's position stands in for it, until the drone knows its own.
+    adv[6] = 0x40;
+    drone_ingest_ble(&s, mac, -50, adv, sizeof(adv), 1100);
+    assert(!s.tracks[0].has_loc);
+    put_le_i32(&adv[8], 451000000);
+    put_le_i32(&adv[12], 251000000);
+    drone_ingest_ble(&s, mac, -50, adv, sizeof(adv), 1200);
+    assert(s.tracks[0].has_loc && s.tracks[0].lat_e7 == 451000000 && s.tracks[0].alt_m == 0);
+    uint8_t loc[31] = { 30, 0x16, 0xFA, 0xFF, 0x0D, 1, 0x10 };
+    drone_ingest_ble(&s, mac, -50, loc, sizeof(loc), 1300);
+    assert(s.tracks[0].has_loc && s.tracks[0].lat_e7 == 451000000);
+    put_le_i32(&loc[11], 452000000);
+    put_le_i32(&loc[15], 252000000);
+    drone_ingest_ble(&s, mac, -50, loc, sizeof(loc), 1400);
+    assert(s.tracks[0].lat_e7 == 452000000 && s.tracks[0].alt_m == 0);   // height still unknown
+    put_le_i32(&loc[11], 1000000000);                                   // 100 degrees north
+    drone_ingest_ble(&s, mac, -50, loc, sizeof(loc), 1500);
+    assert(s.tracks[0].lat_e7 == 452000000);
+}
+
+static void test_newest_and_makers(void)
+{
+    drone_state_t s;
+    drone_init(&s);
+    uint8_t near[6] = { 0x60, 0x60, 0x1F, 0, 0, 1 }, far[6] = { 0x38, 0x1D, 0x14, 0, 0, 2 };
+    assert(drone_ingest_wifi(&s, near, -40, 6, NULL, 0, 1000));
+    assert(drone_ingest_wifi(&s, far, -90, 11, NULL, 0, 1100));
+    assert(!memcmp(drone_newest(&s)->id, far, 6) && drone_newest(&s)->freq_mhz == 2462);   // not the strongest
+    static const uint8_t NOT[][3] = { { 0xEC, 0x5B, 0x73 }, { 0xE0, 0xB6, 0xF5 }, { 0x18, 0x73, 0x0F } };
+    for (int i = 0; i < 3; i++) {
+        uint8_t m[6] = { NOT[i][0], NOT[i][1], NOT[i][2], 0x12, 3, 4 };
+        assert(!drone_ingest_wifi(&s, m, -50, 6, NULL, 0, 1200));
+    }
+    uint8_t yuneec[6] = { 0xE0, 0xB6, 0xF5, 0x83, 3, 4 };    // Yuneec has one sixteenth of this block
+    assert(drone_ingest_wifi(&s, yuneec, -50, 6, NULL, 0, 1300));
+}
+
 int main(void)
 {
     test_long_frames();
@@ -212,6 +257,9 @@ int main(void)
         }
     }
     assert(found_nan);
+
+    test_unknown_position();
+    test_newest_and_makers();
 
     // 8. Staleness expiry (> 120s)
     assert(!drone_any_active(&s, 10500 + 130000));
