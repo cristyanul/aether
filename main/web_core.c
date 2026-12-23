@@ -96,3 +96,67 @@ int web_radar_json(char *buf, size_t n, const dc_radar_t *dev, int ndev, uint8_t
     put(buf, n, &o, 0, "]}");
     return (int)o;
 }
+
+void web_test_ask(web_test_t *t)
+{
+    *t = (web_test_t){ .state = WEB_TEST_ASKED };
+}
+
+web_test_t *web_test_next(web_test_t *selftest, web_test_t *ping)
+{
+    if (selftest->state == WEB_TEST_ASKED || selftest->state == WEB_TEST_RUNNING) return selftest;
+    if (ping->state == WEB_TEST_ASKED || ping->state == WEB_TEST_RUNNING) return ping;
+    return NULL;
+}
+
+static void test_done(web_test_t *t, uint32_t now_ms)
+{
+    t->state = WEB_TEST_DONE;
+    t->done_ms = now_ms;
+}
+
+bool web_test_step(web_test_t *t, uint32_t now_ms, uint8_t need, bool allowed)
+{
+    if (t->state == WEB_TEST_ASKED) {
+        if (!allowed) {
+            t->blocked = true;
+            test_done(t, now_ms);
+            return false;
+        }
+        t->state = WEB_TEST_RUNNING;
+        t->start_ms = t->cmd_ms = now_ms;
+        return true;
+    }
+    if (t->state != WEB_TEST_RUNNING) return false;
+    if ((t->heard & need) == need || now_ms - t->start_ms >= WEB_TEST_TIMEOUT_MS) {
+        test_done(t, now_ms);
+        return false;
+    }
+    if (!allowed || now_ms - t->cmd_ms < WEB_TEST_AGAIN_MS) return false;
+    t->cmd_ms = now_ms;
+    return true;
+}
+
+void web_test_heard(web_test_t *t, uint8_t what, int8_t rssi)
+{
+    if (t->state != WEB_TEST_RUNNING) return;
+    if (!t->heard || rssi > t->rssi) t->rssi = rssi;
+    t->heard |= what;
+}
+
+void web_test_cut(web_test_t *t, uint32_t now_ms)
+{
+    if (t->state != WEB_TEST_RUNNING) return;
+    t->cut = true;
+    test_done(t, now_ms);
+}
+
+int web_test_json(char *buf, size_t n, const web_test_t *t, uint32_t now_ms)
+{
+    static const char *const states[] = { "none", "asked", "running", "done" };
+    return snprintf(buf, n, "{\"state\":\"%s\",\"heard\":%u,\"sent\":%s,\"cut\":%s,\"blocked\":%s,"
+                    "\"rssi\":%d,\"age_s\":%lu}",
+                    states[t->state & 3], t->heard, t->sent ? "true" : "false", t->cut ? "true" : "false",
+                    t->blocked ? "true" : "false", t->rssi,
+                    (unsigned long)(t->state == WEB_TEST_DONE ? (now_ms - t->done_ms) / 1000u : 0));
+}

@@ -9,6 +9,7 @@
 #include "detector.h"
 #include "sentinel_uart.h"
 #include "world_sensor.h"
+#include "walk_store.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -63,6 +64,17 @@ static void journal_append(const jam_status_t *st, uint32_t uptime_ms)
     }
 }
 
+// A new walk recording starts from what the analyzer holds. Called under s_lock, before anything is fed.
+static void walk_begin(uint32_t t)
+{
+    static uint32_t seen;
+    uint32_t walk = walk_store_session();
+    if (walk && walk != seen) {
+        walk_snapshot_jam(&s_state, t, walk_store_put);
+        seen = walk;
+    }
+}
+
 bool jam_detect_wifi_trip(void) { return s_wifi_trip; }
 void jam_detect_set_paused(bool paused) { s_paused = paused; }
 
@@ -79,7 +91,10 @@ void jam_detect_feed_sdr(const jam_sdr_sample_t *sample)
 {
     if (!s_lock || !sample || !sample->valid) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        jam_feed_sdr(&s_state, sample, now_ms());
+        walk_rec_t r = { .type = WALK_JAM, .t_ms = now_ms(), .d.jam = { .kind = WALK_JAM_SWEEP, .sdr = *sample } };
+        walk_begin(r.t_ms);
+        jam_feed_sdr(&s_state, sample, r.t_ms);
+        walk_store_put(&r);
         xSemaphoreGive(s_lock);
     }
 }
@@ -186,14 +201,19 @@ static void jam_task(void *arg)
         // Switched on with no quiet level learned since the start: learn one now, or there is never one.
         if (was_off && s_state.learning) jam_begin_safe(&s_state, t, SAFE_WINDOW_MS);
         was_off = false;
+        walk_begin(t);
         jam_feed_wifi(&s_state, &w, t);
         jam_feed_ed(&s_state, &e, t);
-        if (resume_secs && jam_active(&s_state)) {
+        bool held = resume_secs && jam_active(&s_state);
+        if (held) {
             resume_secs--;
         } else {
             resume_secs = 0;
             jam_tick(&s_state, t);
         }
+        walk_rec_t r = { .type = WALK_JAM, .t_ms = t,
+                         .d.jam = { .kind = WALK_JAM_C6, .tick = !held, .wifi = w, .ed = e } };
+        walk_store_put(&r);
         s_wifi_trip = jam_wifi_trip(&s_state);
         bool now_jammed = jam_active(&s_state);
         jam_status_t st; jam_get_status(&s_state, &st);

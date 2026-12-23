@@ -148,7 +148,54 @@ static void test_radar_json(void) {
     CHECK(strcmp(buf, "{\"kinds\":[],\"devices\":[],\"trusted\":[]}") == 0);
 }
 
+static void test_radio_tests(void)
+{
+    web_test_t self = {0}, ping = {0};
+    CHECK(web_test_next(&self, &ping) == NULL);
+    web_test_ask(&ping);
+    web_test_ask(&self);
+    CHECK(web_test_next(&self, &ping) == &self);                   // the self-test first
+
+    CHECK(web_test_step(&self, 5000, 3, true));                    // send
+    CHECK(self.state == WEB_TEST_RUNNING);
+    CHECK(!web_test_step(&self, 5999, 3, true) && web_test_step(&self, 6000, 3, true));
+    web_test_heard(&self, WEB_HEARD_PILOT, -60);
+    CHECK(web_test_step(&self, 7000, 3, true));                    // one kind is not an answer
+    web_test_heard(&self, WEB_HEARD_RID, -55);
+    web_test_heard(&self, WEB_HEARD_PILOT, -70);
+    CHECK(!web_test_step(&self, 7100, 3, true));
+    CHECK(self.state == WEB_TEST_DONE && self.heard == 3 && self.rssi == -55 && self.done_ms == 7100);
+    web_test_heard(&self, WEB_HEARD_PILOT, -10);
+    CHECK(self.rssi == -55);                                       // a late frame changes nothing
+
+    CHECK(web_test_next(&self, &ping) == &ping);
+    CHECK(web_test_step(&ping, 7200, 1, true));
+    CHECK(web_test_step(&ping, 7200 + 14999, 1, true) && ping.state == WEB_TEST_RUNNING);
+    CHECK(!web_test_step(&ping, 7200 + 15000, 1, true));
+    CHECK(ping.state == WEB_TEST_DONE && ping.heard == 0 && !ping.sent && !ping.cut);
+    CHECK(web_test_next(&self, &ping) == NULL);
+
+    web_test_ask(&ping);                                           // transmitting was switched off meanwhile
+    CHECK(!web_test_step(&ping, 9000, 1, false));
+    CHECK(ping.state == WEB_TEST_DONE && ping.blocked);
+
+    web_test_ask(&ping);
+    web_test_cut(&ping, 100);
+    CHECK(ping.state == WEB_TEST_ASKED);                           // still waits for the next close
+    web_test_step(&ping, 200, 1, true);
+    ping.sent = true;
+    web_test_cut(&ping, 1200);
+    CHECK(ping.state == WEB_TEST_DONE && ping.cut);
+
+    char buf[160];
+    int n = web_test_json(buf, sizeof(buf), &ping, 63200);
+    CHECK(n == (int)strlen(buf));
+    CHECK(strcmp(buf, "{\"state\":\"done\",\"heard\":0,\"sent\":true,\"cut\":true,\"blocked\":false,"
+                      "\"rssi\":0,\"age_s\":62}") == 0);
+}
+
 int main(void) {
+    test_radio_tests();
     test_request_allowed();
     test_passwords();
     test_alert_network();

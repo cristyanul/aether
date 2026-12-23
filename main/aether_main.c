@@ -41,12 +41,16 @@
 #include "maintenance.h"
 #include "remote_alert.h"
 #include "wifi_uplink.h"
+#include "walk_store.h"
 static const char *TAG = "aether";
 
 // BOOT button GPIO comes from menuconfig (per-board default in Kconfig.projbuild).
 // Active-low; on many boards it is also a strapping pin, so we only read it after
 // boot (never held during reset).
 #define BTN_GPIO CONFIG_AETHER_BOOT_BUTTON_GPIO
+
+// What was asked for on the page runs this long after sensing has resumed.
+#define AFTER_PAGE_MS 5000u
 
 static void button_init(void)
 {
@@ -153,6 +157,7 @@ void app_main(void)
     uint32_t last_maint_log = 0;
     bool ui_failed = false;      // the LED shows for a moment that the web UI did not start
     uint32_t ui_failed_at = 0;
+    uint32_t resumed_ms = 0;     // when the page was last left
     for (;;) {
         // The page's close button does exactly what the BOOT button does.
         if ((ui_active && webui_close_requested()) || button_pressed()) {
@@ -162,12 +167,18 @@ void app_main(void)
                 ui_active = webui_start();
                 status_led_set(ui_active ? LED_STATE_MAINTENANCE : LED_STATE_RUNNING);
                 ui_failed = !ui_active;
-                ui_failed_at = esp_log_timestamp();
+                ui_failed_at = resumed_ms = esp_log_timestamp();
                 last_maint_log = 0;
             } else {
                 webui_stop();
                 status_led_set(LED_STATE_RUNNING);
+                resumed_ms = esp_log_timestamp();
             }
+        }
+        // Asked for on the page: the self-test, the ping, then the recording, so that the tests are not part
+        // of the walk. Requests are in RAM: a restart forgets them.
+        if (!ui_active && esp_log_timestamp() - resumed_ms >= AFTER_PAGE_MS && !sentinel_tests_step()) {
+            walk_store_ui(false);
         }
         uint32_t delay_ms = 50;
         aether_cfg_t c;

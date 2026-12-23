@@ -12,6 +12,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "airtime_arb.h"   // POSTURE_SILENT_SENSOR
 #include "config.h"
 #include "detector.h"
 #include "events.h"
@@ -19,6 +20,7 @@
 #include "own_decoys.h"
 #include "remote_alert.h"
 #include "swarm.h"
+#include "walk_store.h"
 #include "world_sensor.h"
 
 static const char *TAG = "aether-sent";
@@ -50,8 +52,7 @@ static uint32_t          s_crc_errors;
 static uint32_t          s_tx_cfo_cnt;
 static uint32_t          s_tx_bistatic_cnt;
 static bistatic_state_t  s_bistatic;
-static sentinel_selftest_t s_selftest;
-static uint32_t          s_selftest_start_ms;
+static web_test_t        s_selftest, s_ping;
 static bool              s_posture_synced;
 static uint8_t           s_last_posture;
 static bool              s_last_allow_tx;
@@ -61,7 +62,8 @@ static bool              s_last_s3_tx_en;
 static portMUX_TYPE      s_decoy_mux = portMUX_INITIALIZER_UNLOCKED;
 static own_decoys_t      s_decoys;
 
-#define SELFTEST_TIMEOUT_MS 5000u
+// Self-test frames can still arrive this long after the test began, and must not pass for a drone.
+#define SELFTEST_ECHO_MS    (WEB_TEST_TIMEOUT_MS + 5000u)
 // Older firmware stored up to 24 records; a smaller buffer would not load them at all.
 #define LTE_STORED_MAX      24
 
@@ -149,11 +151,8 @@ void sentinel_get_status(sentinel_status_t *out)
         out->tx_cfo_cnt  = s_tx_cfo_cnt;
         out->tx_bistatic_cnt = s_tx_bistatic_cnt;
         bistatic_get_snapshot(&s_bistatic, &out->bistatic);
-        if (s_selftest.running && (uint32_t)(t - s_selftest_start_ms) > SELFTEST_TIMEOUT_MS) {
-            s_selftest.running = false;
-            s_selftest.passed  = s_selftest.rf_ok && s_selftest.rid_ok;
-        }
         out->selftest    = s_selftest;
+        out->ping        = s_ping;
         xSemaphoreGive(s_lock);
     }
 }
@@ -219,42 +218,54 @@ void sentinel_sync_posture(uint8_t posture, bool allow_tx, bool s3_tx_en)
     }
 }
 
-bool sentinel_trigger_bistatic(uint8_t ch, uint8_t gain)
+const char *sentinel_test_blocked(void)
 {
-    if (ch != 37 && ch != 38 && ch != 39) ch = 37;
-    if (gain > 10) gain = 10;
-    char arg[16];
-    snprintf(arg, sizeof(arg), "%u,%u", (unsigned)ch, (unsigned)gain);
-    return sentinel_send_cmd("BISTATIC", arg);
+    const aether_cfg_t *cfg = config_get();
+    if (!cfg->sentinel_enabled) return "the S3 sentinel is switched off";
+    if (cfg->posture == POSTURE_SILENT_SENSOR) return "Silent posture does not transmit";
+    if (!cfg->s3_ism_tx_enabled) return "S3 transmit is switched off";
+    return NULL;
 }
 
-bool sentinel_trigger_selftest(void)
+void sentinel_test_ask(bool selftest)
+{
+    if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return;
+    web_test_ask(selftest ? &s_selftest : &s_ping);
+    xSemaphoreGive(s_lock);
+}
+
+bool sentinel_tests_step(void)
 {
     if (!s_lock) return false;
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        memset(&s_selftest, 0, sizeof(s_selftest));
-        s_selftest.running  = true;
-        s_selftest_start_ms = now_ms();
-        xSemaphoreGive(s_lock);
-    }
-    return sentinel_send_cmd("SELFTEST", NULL);
+    bool allowed = !sentinel_test_blocked();
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(20)) != pdTRUE) return true;   // the next turn
+    web_test_t *t = web_test_next(&s_selftest, &s_ping);
+    bool self = t == &s_selftest;
+    bool send = t && web_test_step(t, now_ms(), self ? WEB_HEARD_PILOT | WEB_HEARD_RID : WEB_HEARD_PILOT, allowed);
+    xSemaphoreGive(s_lock);
+    // The ping goes on advertising channel 37 at gain 3; the self-test's pilots have gain 0.
+    if (send) sentinel_send_cmd(self ? "SELFTEST" : "BISTATIC", self ? NULL : "37,3");
+    return t != NULL;
+}
+
+void sentinel_tests_cut(void)
+{
+    if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return;
+    web_test_cut(&s_selftest, now_ms());
+    web_test_cut(&s_ping, now_ms());
+    xSemaphoreGive(s_lock);
 }
 
 void sentinel_on_bistatic_pilot(uint16_t seq, uint8_t gain, int8_t rssi)
 {
-    (void)gain;
     if (!s_lock) return;
     uint32_t t = now_ms();
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
-        bistatic_on_rx(&s_bistatic, seq, rssi, t);
-        if (s_selftest.running) {
-            s_selftest.rf_ok = true;
-            s_selftest.rssi  = rssi;
-            s_selftest.latency_ms = (uint32_t)(t - s_selftest_start_ms);
-            if (s_selftest.rf_ok && s_selftest.rid_ok) {
-                s_selftest.running = false;
-                s_selftest.passed  = true;
-            }
+        if (gain) {
+            bistatic_on_rx(&s_bistatic, seq, rssi, t);
+            web_test_heard(&s_ping, WEB_HEARD_PILOT, rssi);
+        } else {   // a self-test pilot: weaker on purpose, so it would read as motion
+            web_test_heard(&s_selftest, WEB_HEARD_PILOT, rssi);
         }
         xSemaphoreGive(s_lock);
     }
@@ -266,14 +277,8 @@ bool sentinel_on_selftest_rid(int8_t rssi)
     bool consumed = false;
     uint32_t t = now_ms();
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
-        if (s_selftest.running || (uint32_t)(t - s_selftest_start_ms) <= SELFTEST_TIMEOUT_MS) {
-            s_selftest.rid_ok = true;
-            if (!s_selftest.rf_ok || rssi > s_selftest.rssi) s_selftest.rssi = rssi;
-            s_selftest.latency_ms = (uint32_t)(t - s_selftest_start_ms);
-            if (s_selftest.rf_ok && s_selftest.rid_ok) {
-                s_selftest.running = false;
-                s_selftest.passed  = true;
-            }
+        if (s_selftest.start_ms && t - s_selftest.start_ms <= SELFTEST_ECHO_MS) {
+            web_test_heard(&s_selftest, WEB_HEARD_RID, rssi);
             consumed = true;
         }
         xSemaphoreGive(s_lock);
@@ -327,6 +332,13 @@ bool sentinel_is_own_decoy(const uint8_t addr[6])
     return own;
 }
 
+// What was done to the LTE state besides cells and scan ends, for the walk recording.
+static void walk_lte(walk_lte_op_t op, uint32_t t, uint32_t left_ms)
+{
+    walk_rec_t r = { .type = WALK_LTE, .t_ms = t, .d.lte = { .op = (uint8_t)op, .left_ms = left_ms } };
+    walk_store_put(&r);
+}
+
 static void handle_msg(const sentinel_msg_t *m, uint32_t t)
 {
     bool macro_move = false;
@@ -347,11 +359,21 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
     }
 
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        static uint32_t walk_seen;
+        uint32_t walk = walk_store_session();
+        if (walk && walk != walk_seen) {   // a new recording starts from what the guard holds
+            walk_snapshot_lte(&s_lte, t, walk_store_put);
+            walk_seen = walk;
+        }
         // The link was lost: what comes now may be from another place, so no window stays open. Except
         // the first one: with nothing stored yet there is nothing to protect, so it starts again.
         if (s_ever_rx && !is_connected_unlocked(t)) {
             s_lte.learning = s_lte.scan_learning = false;
-            if (!s_base_stored) lte_begin_safe(&s_lte, t, SENT_SAFE_MS);
+            walk_lte(WALK_LTE_LINK_LOST, t, 0);
+            if (!s_base_stored) {
+                lte_begin_safe(&s_lte, t, SENT_SAFE_MS);
+                walk_lte(WALK_LTE_LEARN, t, SENT_SAFE_MS);
+            }
         }
         s_last_rx_ms = t;
         s_ever_rx = true;
@@ -359,6 +381,7 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
         if (s_region_changed) {   // before anything of the new bands is taken in
             s_region_changed = false;
             lte_new_region(&s_lte);
+            walk_lte(WALK_LTE_REGION, t, 0);
         }
         switch (m->kind) {
             case SENT_MSG_HB:
@@ -369,6 +392,7 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
                     s_region_synced = true;
                     send_region = true;
                     s_lte.has_progress = false;   // its count started over
+                    walk_lte(WALK_LTE_REBOOT, t, 0);
                 }
                 s_hb = m->d.hb;
                 // Resend POSTURE after every HB: the S3 lets it expire (S3_TX_PERM_TTL_MS).
@@ -376,6 +400,7 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
                 break;
             case SENT_MSG_CELL:
                 lte_ingest_cell(&s_lte, &m->d.cell, t);
+                walk_store_put(&(walk_rec_t){ .type = WALK_CELL, .t_ms = t, .d.cell = m->d.cell });
                 break;
             case SENT_MSG_SCAN_END:
                 // This scan added to the baseline. SCAN,0 does not: a window waiting for cells would
@@ -383,6 +408,8 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
                 save_base = s_lte.scan_learning && s_lte.frames;
                 if (m->d.scan_end.has_progress) lte_scan_progress(&s_lte, m->d.scan_end.progress);
                 new_anom = lte_on_scan_end(&s_lte, m->d.scan_end.ncells, t);
+                // Before the move it may cause, which the detector records.
+                walk_store_put(&(walk_rec_t){ .type = WALK_SCAN_END, .t_ms = t, .d.scan = m->d.scan_end });
                 macro_move = lte_take_macro_move(&s_lte);
                 if (new_anom) top = s_lte.top_anom;
                 break;
@@ -396,11 +423,15 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
                 break;
             case SENT_MSG_TX:
                 if (m->d.tx.kind == SDR_TX_KIND_CFO_DECOY) s_tx_cfo_cnt++;
+                else if (m->d.tx.kind == SDR_TX_KIND_SELFTEST) {
+                    if (s_selftest.state == WEB_TEST_RUNNING) s_selftest.sent = true;
+                }
                 else if (m->d.tx.kind == SDR_TX_KIND_BISTATIC) {
                     s_tx_bistatic_cnt++;
                     bistatic_on_tx(&s_bistatic, t);
                     bistatic_on_tx(&s_bistatic, t);
                     bistatic_on_tx(&s_bistatic, t);
+                    if (s_ping.state == WEB_TEST_RUNNING) s_ping.sent = true;
                 }
                 break;
             default:
@@ -543,7 +574,7 @@ void sentinel_uart_start(void)
                  CONFIG_AETHER_SENTINEL_UART_RX_GPIO,
                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
 
-    xTaskCreate(sentinel_rx_task, "aether_sent", 4096, NULL, 4, NULL);
+    xTaskCreate(sentinel_rx_task, "aether_sent", 5120, NULL, 4, NULL);
     ESP_LOGI(TAG, "S3 Sentinel UART%d ready (TX=%d RX=%d @ %d)",
              (int)SENT_UART_NUM,
              CONFIG_AETHER_SENTINEL_UART_TX_GPIO,

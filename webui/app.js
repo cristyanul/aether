@@ -109,6 +109,64 @@ async function sendTestAlert() {
     }
 }
 
+function ago(s) {
+    return s < 60 ? 'just now' : Math.floor(s / 60) + ' min ago';
+}
+
+// A self-test or ping: asked for here, run after the page is closed (web_core.h).
+function testText(t, ping) {
+    if (!t || t.state === 'none') return '—';
+    if (t.state === 'asked') return 'Runs when you close this page';
+    if (t.state === 'running') return 'Running…';
+    const at = ' at ' + t.rssi + ' dBm';
+    let s;
+    if (t.blocked) s = 'Not run: transmitting was switched off when its turn came.';
+    else if (ping && t.heard) s = 'Good: the C6 heard the ping of the S3' + at + '.';
+    else if (t.heard === 3) s = 'Passed: both radios work. The C6 heard both kinds of test frame' + at + '.';
+    else if (t.heard) {
+        s = 'Partly: the C6 heard only the ' + (t.heard === 1 ? 'pilot' : 'drone ID') +
+            ' frames' + at + '. Try again, with nothing between the two antennas.';
+    } else if (t.cut) s = 'Stopped: the page was opened before the test had finished.';
+    else if (t.sent) s = 'Failed: the S3 says it sent, the C6 heard nothing. Check both antennas and try again.';
+    else s = 'Failed: no answer from the S3. Check the cable and the power of the S3.';
+    return s + ' (' + ago(t.age_s) + ')';
+}
+
+// The walk recording, from /api/status.
+let walkArmed = false;
+function showWalk(st) {
+    walkArmed = !!st.walk_armed;
+    const bytes = st.walk_bytes || 0;
+    document.getElementById('btn-walk').textContent = walkArmed ? 'Cancel recording' : 'Record next walk';
+    document.getElementById('walk-download').style.display = bytes ? '' : 'none';
+    document.getElementById('btn-walk-delete').style.display = bytes ? '' : 'none';
+    document.getElementById('walk-state').textContent = [
+        walkArmed ? 'Recording starts when you close this page, after any radio test.' : '',
+        bytes ? 'Stored: ' + Math.ceil(bytes / 1024) + ' KB of 384 KB.' : 'No recording stored.',
+        st.walk_end === 'full' ? 'It ended early: the space was full.' : '',
+        st.walk_end === 'error' ? 'It ended early: the flash could not be written.' : '',
+        st.walk_dropped ? st.walk_dropped + ' records were lost while the flash was busy.' : ''
+    ].filter(Boolean).join(' ');
+}
+
+async function walkPost(body) {
+    try {
+        const res = await fetch('/api/walk', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        if (!res.ok) throw new Error((await res.json().catch(() => null))?.status || 'Error ' + res.status);
+        await fetchStatus();
+    } catch (e) {
+        document.getElementById('walk-state').textContent = e.message;
+    }
+}
+
+function deleteWalk() {
+    if (confirm('Delete the recording? This cannot be undone.')) walkPost({ delete: true });
+}
+
 function syncDeviceClock() {
     fetch('/api/time', {
         method: 'POST',
@@ -171,6 +229,10 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn-sent-scan')?.addEventListener('click', () => sendSentinelCmd('SCAN_LTE'));
     document.getElementById('btn-sent-spec')?.addEventListener('click', () => sendSentinelCmd('SCAN_SPEC'));
     document.getElementById('btn-sent-safe')?.addEventListener('click', () => sendSentinelCmd('SAFE'));
+    document.getElementById('btn-sent-bistatic').addEventListener('click', () => sendSentinelCmd('BISTATIC'));
+    document.getElementById('btn-sent-selftest').addEventListener('click', () => sendSentinelCmd('SELFTEST'));
+    document.getElementById('btn-walk').addEventListener('click', () => walkPost({ on: !walkArmed }));
+    document.getElementById('btn-walk-delete').addEventListener('click', deleteWalk);
     document.getElementById('btn-log-csv')?.addEventListener('click', downloadLogCsv);
     document.getElementById('btn-events-csv')?.addEventListener('click', downloadEventsCsv);
     document.getElementById('btn-export-geojson')?.addEventListener('click', exportGeoJson);
@@ -451,6 +513,7 @@ async function fetchStatus() {
             : st.jam_on ? 'Paused' : 'Off';
         jamEl.className = st.jam_at_open ? 'jam-status-alert' : '';
         showLearning(st);
+        showWalk(st);
         document.getElementById('alert-state').textContent = ALERT_STATES[st.alert_state] || 'None';
         document.getElementById('companion-state').textContent = COMPANION_STATES[st.companion_state] || 'Off';
         document.getElementById('companion-phones').textContent = st.companion_phones || 0;
@@ -872,8 +935,13 @@ async function sendSentinelCmd(cmd) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ cmd })
         });
-        const err = res.ok ? null : await res.json().catch(() => null);
-        if (st) st.textContent = res.ok ? ('Sent ' + cmd + ' to S3') : (err?.status || 'Error ' + res.status);
+        const r = await res.json().catch(() => null);
+        if (st) {
+            st.textContent = !res.ok ? (r?.status || 'Error ' + res.status)
+                : r?.status === 'asked'
+                    ? 'Runs when you close this page. Open it again after about 30 seconds to see the result.'
+                    : 'Sent ' + cmd + ' to S3';
+        }
     } catch (e) {
         if (st) st.textContent = 'Offline — could not send ' + cmd;
     }
@@ -958,14 +1026,13 @@ async function fetchSentinel() {
                 bi.textContent = b.tx > 0 ? ('waiting (' + b.tx + ' sent)') : 'idle';
             }
         }
-        const stEl = document.getElementById('sent-selftest');
-        if (stEl && d.selftest) {
-            const s = d.selftest;
-            if (s.running) stEl.textContent = 'running…';
-            else if (s.passed) stEl.textContent = 'PASS (' + s.rssi + ' dBm, ' + s.latency_ms + ' ms)';
-            else if (s.rf_ok || s.rid_ok) stEl.textContent = 'PARTIAL (RF:' + (s.rf_ok?'ok':'no') + ' RID:' + (s.rid_ok?'ok':'no') + ')';
-            else stEl.textContent = '—';
-        }
+        document.getElementById('sent-selftest').textContent = testText(d.selftest, false);
+        document.getElementById('sent-ping').textContent = testText(d.ping, true);
+        document.getElementById('btn-sent-bistatic').disabled = !d.connected;
+        document.getElementById('btn-sent-selftest').disabled = !d.connected;
+        document.getElementById('sent-test-note').textContent = d.connected
+            ? 'Bistatic Ping and RF Self-Test run after this page is closed: their reply is heard by the Bluetooth scan, which is off here.'
+            : 'Bistatic Ping and RF Self-Test need the S3, which is not connected.';
         const txEl = document.getElementById('sent-tx-counts');
         if (txEl) txEl.textContent = (d.tx_cfo || 0) + ' / ' + (d.tx_bistatic || 0);
         showCfoListening(d);

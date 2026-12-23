@@ -363,3 +363,6 @@ input:checked + .slider:before { transform: translateX(20px); }
 }
 .paused-notice .btn { width: auto; margin: 0; }
 #companion-box .btn { width: auto; margin-top: 0; }
+#btn-walk, #walk-download, #btn-walk-delete { width: auto; margin-top: 0; font-size: 0.85rem; }
+.btn:disabled { opacity: 0.5; cursor: default; }
+#walk-download { background: #efefef; color: #000; }

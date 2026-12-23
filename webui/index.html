@@ -266,6 +266,17 @@
                 <div class="stat-row"><span>RF Mode</span><span class="stat-value" id="stat-airtime">normal</span></div>
                 <div class="stat-row"><span>Swarm Intel RX</span><span class="stat-value" id="stat-swarm-intel">0</span></div>
 
+                <h3 style="margin-top: 2rem; margin-bottom: 0.5rem; color: #a1a1aa; font-size: 0.9rem;">Walk recording</h3>
+                <p id="walk-hint" style="margin-bottom:0.5rem;color:#a1a1aa;font-size:0.78rem;">Records what detection sees, to replay it on a computer. It starts a few seconds after you close this page and ends when you open it again. Aether holds one recording: a new one replaces it.</p>
+                <p style="margin-bottom:0.5rem;color:#a1a1aa;font-size:0.78rem;">Addresses are scrambled. The recording contains cell tower ids, which show where you were.</p>
+                <p style="margin-bottom:0.75rem;color:#a1a1aa;font-size:0.78rem;">Room for about 2 to 100 minutes: about 100 in a quiet place, 15 in a town, 2 in a crowded station. Estimates, not measured.</p>
+                <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+                    <button type="button" class="btn" id="btn-walk" aria-describedby="walk-hint">Record next walk</button>
+                    <a class="btn" id="walk-download" href="/api/walk.bin" download="aether-walk.bin" style="display:none;text-decoration:none;text-align:center;">Download recording</a>
+                    <button type="button" class="btn danger" id="btn-walk-delete" style="display:none;">Delete recording</button>
+                </div>
+                <p id="walk-state" role="status" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;min-height:1em;"></p>
+
                 <h3 style="margin-top: 2rem; margin-bottom: 0.75rem; color: #a1a1aa; font-size: 0.9rem;">Firmware Update (OTA)</h3>
                 <div class="input-group">
                     <input type="file" id="fw-file" accept=".bin">
@@ -323,7 +334,8 @@
                 <div class="stat-row"><span>LTE Ready (RX-only)</span><span class="stat-value" id="sent-lte">no</span></div>
                 <div class="stat-row"><span>Rx / CRC Err</span><span class="stat-value" id="sent-frames">0 / 0</span></div>
                 <div class="stat-row"><span>Bistatic RF Sense</span><span class="stat-value" id="sent-bistatic">—</span></div>
-                <div class="stat-row"><span>Closed-Loop Self-Test</span><span class="stat-value" id="sent-selftest">—</span></div>
+                <div class="stat-row" style="flex-direction:column;align-items:flex-start;"><span>Bistatic Ping</span><span id="sent-ping">—</span></div>
+                <div class="stat-row" style="flex-direction:column;align-items:flex-start;"><span>Closed-Loop Self-Test</span><span id="sent-selftest">—</span></div>
                 <div class="stat-row"><span>S3 ISM TX (CFO / Bi)</span><span class="stat-value" id="sent-tx-counts">0 / 0</span></div>
                 <div class="stat-row"><span>CFO listening</span><span class="stat-value" id="sent-cfo">—</span></div>
                 <div style="margin-top:0.75rem;">
@@ -339,7 +351,7 @@
                     <button id="btn-sent-bistatic" class="btn" type="button" disabled aria-describedby="sent-test-note">Bistatic Ping</button>
                     <button id="btn-sent-selftest" class="btn" type="button" disabled aria-describedby="sent-test-note">RF Self-Test</button>
                 </div>
-                <p id="sent-test-note" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;">Bistatic Ping and RF Self-Test: Not possible while this page is open. Their reply is heard by the Bluetooth scan, which is off here.</p>
+                <p id="sent-test-note" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;">Bistatic Ping and RF Self-Test need the S3, which is not connected.</p>
                 <p id="sent-cmd-status" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;min-height:1em;"></p>
                 <details class="trusted-box" open style="margin-top:0.5rem;">
                     <summary>LTE Cells / Stingray Guard (<span id="sent-cell-count">0</span>)</summary>

@@ -20,3 +20,7 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# A walk recording writes flash while the S3 is talking: with the UART interrupt in flash, bytes beyond its
+# 128-byte FIFO are lost for as long as a write or erase lasts.
+CONFIG_UART_ISR_IN_IRAM=y

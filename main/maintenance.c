@@ -45,6 +45,7 @@
 #include "remote_alert.h"
 #include "ble_companion.h"
 #include "wifi_uplink.h"
+#include "walk_store.h"
 
 static const char *TAG = "aether-maint";
 
@@ -402,7 +403,7 @@ static esp_err_t api_config_post(httpd_req_t *req) {
 }
 
 static esp_err_t api_status_get(httpd_req_t *req) {
-    char buf[1088];
+    char *buf = s_resp;
     uint32_t pair_end_s;
     const char *pair_end = ble_companion_pair_end(&pair_end_s);
     uint32_t uptime = esp_log_timestamp() / 1000;
@@ -421,7 +422,10 @@ static esp_err_t api_status_get(httpd_req_t *req) {
                                                   ss.lte_anomaly, drone_act);
     bool learn_keep;
     uint32_t learn_s = detector_learn_left_s(&learn_keep);
-    snprintf(buf, sizeof(buf),
+    uint32_t walk_bytes, walk_dropped;
+    bool walk_armed, walk_running;
+    walk_store_status(&walk_bytes, &walk_dropped, &walk_armed, &walk_running);
+    snprintf(buf, sizeof(s_resp),
         "{\"uptime\":%lu,\"epoch_s\":%lld,\"free_heap\":%lu,"
         "\"ble_rate\":%lu,\"ieee154_rate\":%lu,\"wifi_rate\":%lu,"
         "\"thread_rate\":%lu,\"awdl_rate\":%lu,"
@@ -431,7 +435,8 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         "\"posture\":%u,\"drones\":%u,\"swarm_intel\":%lu,\"ap_open\":%u,\"version\":\"%s\","
         "\"jam_at_open\":%u,\"jam_on\":%u,\"learn_jam\":%u,\"learn_s\":%lu,\"learn_keep\":%u,\"learn_towers\":%u,"
         "\"alert_state\":\"%s\",\"companion_state\":\"%s\",\"companion_phones\":%u,"
-        "\"pair_end\":\"%s\",\"pair_end_s\":%lu}",
+        "\"pair_end\":\"%s\",\"pair_end_s\":%lu,"
+        "\"walk_armed\":%u,\"walk_running\":%u,\"walk_bytes\":%lu,\"walk_dropped\":%lu,\"walk_end\":\"%s\"}",
         (unsigned long)uptime, (long long)epoch_s, (unsigned long)heap,
         (unsigned long)decoys_ble_rate(),
         (unsigned long)decoys_154_rate(),
@@ -450,7 +455,9 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         (unsigned)(cfg.jam_detect_enabled && jam_detect_learning()),
         (unsigned long)learn_s, (unsigned)learn_keep, (unsigned)sentinel_lte_learning(),
         remote_alert_state(), ble_companion_state(), ble_companion_phones(), pair_end,
-        (unsigned long)pair_end_s);
+        (unsigned long)pair_end_s,
+        (unsigned)walk_armed, (unsigned)walk_running, (unsigned long)walk_bytes, (unsigned long)walk_dropped,
+        walk_store_end());
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
 }
@@ -872,6 +879,9 @@ static esp_err_t api_sentinel_get(httpd_req_t *req) {
     bool has_spec = sentinel_get_spec(&sp);
     static lte_cell_rec_t cells[12];   // server task only, like s_resp
     int nc = sentinel_get_cells(cells, 12);
+    char selftest[128], ping[128];
+    web_test_json(selftest, sizeof(selftest), &ss.selftest, esp_log_timestamp());
+    web_test_json(ping, sizeof(ping), &ss.ping, esp_log_timestamp());
 
     char *buf = s_resp;
     int o = snprintf(buf, sizeof(s_resp),
@@ -881,7 +891,7 @@ static esp_err_t api_sentinel_get(httpd_req_t *req) {
         "\"tx_caps\":%u,\"tx_pkts\":%lu,\"tx_cfo\":%lu,\"tx_bistatic\":%lu,"
         "\"cfo_window_ms\":%lu,\"cfo_hits\":%lu,"
         "\"bistatic\":{\"tx\":%lu,\"rx\":%lu,\"rssi\":%d,\"base_x10\":%d,\"delta_x10\":%d,\"prr\":%u,\"motion\":%s},"
-        "\"selftest\":{\"running\":%s,\"passed\":%s,\"rf_ok\":%s,\"rid_ok\":%s,\"rssi\":%d,\"latency_ms\":%lu},\"spec\":",
+        "\"selftest\":%s,\"ping\":%s,\"spec\":",
         ss.connected?"true":"false", ss.lte_ready?"true":"false", ss.lte_anomaly?"true":"false",
         (unsigned)ss.mode, (long)ss.xtal_ppb, (int)ss.temp_c, (unsigned long)ss.uptime_s,
         (unsigned long)ss.rx_frames, (unsigned long)ss.crc_errors,
@@ -892,9 +902,7 @@ static esp_err_t api_sentinel_get(httpd_req_t *req) {
         (int)ss.bistatic.last_rssi, (int)ss.bistatic.baseline_rssi_x10,
         (int)ss.bistatic.delta_db_x10, (unsigned)ss.bistatic.prr_pct,
         ss.bistatic.motion_detected?"true":"false",
-        ss.selftest.running?"true":"false", ss.selftest.passed?"true":"false",
-        ss.selftest.rf_ok?"true":"false", ss.selftest.rid_ok?"true":"false",
-        (int)ss.selftest.rssi, (unsigned long)ss.selftest.latency_ms);
+        selftest, ping);
     if (has_spec) {
         o += snprintf(buf + o, sizeof(s_resp) - o,
             "{\"center_mhz\":%u,\"bw_mhz\":%u,\"peak_dbm\":%d,\"floor_dbm\":%d,\"bins\":[",
@@ -941,29 +949,24 @@ static esp_err_t api_sentinel_cmd_post(httpd_req_t *req) {
         httpd_resp_set_status(req, "400 Bad Request");
         return httpd_resp_sendstr(req, "{\"status\":\"unsupported cmd\"}");
     }
-    if (strcmp(cmd, "BISTATIC") == 0 || strcmp(cmd, "SELFTEST") == 0) {
-        const aether_cfg_t *cfg = config_get();
-        const char *blocked = NULL;
-        if (!cfg->sentinel_enabled)
-            blocked = "{\"status\":\"Blocked: the S3 sentinel is switched off\"}";
-        else if (cfg->posture == POSTURE_SILENT_SENSOR)
-            blocked = "{\"status\":\"Blocked: Silent posture does not transmit\"}";
-        else if (!cfg->s3_ism_tx_enabled)
-            blocked = "{\"status\":\"Blocked: S3 transmit is switched off\"}";
-        if (blocked) {
-            cJSON_Delete(root);
-            httpd_resp_set_status(req, "409 Conflict");
-            httpd_resp_set_type(req, "application/json");
-            return httpd_resp_sendstr(req, blocked);
-        }
+    // The C6 hears the answer to these two with its Bluetooth scan, which is off while the page is served:
+    // they are only noted here and run after it is closed.
+    bool test = strcmp(cmd, "BISTATIC") == 0 || strcmp(cmd, "SELFTEST") == 0;
+    const char *blocked = test ? sentinel_test_blocked() : NULL;
+    if (blocked) {
+        cJSON_Delete(root);
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, "application/json");
+        char reply[80];
+        snprintf(reply, sizeof(reply), "{\"status\":\"Blocked: %s\"}", blocked);
+        return httpd_resp_sendstr(req, reply);
     }
-    if (strcmp(cmd, "SAFE") == 0)          sentinel_begin_safe();
-    else if (strcmp(cmd, "BISTATIC") == 0) sentinel_trigger_bistatic(37, 3);
-    else if (strcmp(cmd, "SELFTEST") == 0) sentinel_trigger_selftest();
-    else                                   sentinel_send_cmd(cmd, NULL);
+    if (test)                          sentinel_test_ask(strcmp(cmd, "SELFTEST") == 0);
+    else if (strcmp(cmd, "SAFE") == 0) sentinel_begin_safe();
+    else                               sentinel_send_cmd(cmd, NULL);
     cJSON_Delete(root);
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"status\":\"sent\"}");
+    return httpd_resp_sendstr(req, test ? "{\"status\":\"asked\"}" : "{\"status\":\"sent\"}");
 }
 
 static esp_err_t api_world_get(httpd_req_t *req) {
@@ -1075,6 +1078,48 @@ static esp_err_t api_events_jsonl_get(httpd_req_t *req) {
         }
         fclose(f);
     }
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+// {"on":true|false} asks for a recording of the next walk; {"delete":true} removes the one stored.
+static esp_err_t api_walk_post(httpd_req_t *req) {
+    char body[64];
+    if (recv_body(req, body, sizeof(body)) < 0) return httpd_resp_send_500(req);
+    cJSON *root = cJSON_Parse(body);
+    const cJSON *on = cJSON_IsObject(root) ? cJSON_GetObjectItemCaseSensitive(root, "on") : NULL;
+    bool del = cJSON_IsObject(root) && cjson_get_bool(root, "delete", false);
+    bool ok = del || cJSON_IsBool(on);
+    bool arm = cJSON_IsTrue(on);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    if (!ok) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"status\":\"bad request\"}");
+    }
+    if (!del) {
+        walk_store_arm(arm);
+    } else if (!walk_store_delete()) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "{\"status\":\"The recording was not deleted. Try again.\"}");
+    }
+    return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
+}
+
+// Recording is stopped while the page is served, so the file is whole.
+static esp_err_t api_walk_get(httpd_req_t *req) {
+    FILE *f = fopen(WALK_PATH, "rb");
+    if (!f) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "No recording");
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"aether-walk.bin\"");
+    char chunk[1024];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        if (httpd_resp_send_chunk(req, chunk, n) != ESP_OK) {
+            fclose(f);
+            return ESP_FAIL;
+        }
+    }
+    fclose(f);
     return httpd_resp_send_chunk(req, NULL, 0);
 }
 
@@ -1207,7 +1252,7 @@ static void http_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.lru_purge_enable = true;
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 30; // default is 8; we register 27 and want headroom
+    cfg.max_uri_handlers = 32; // default is 8; we register 29 and want headroom
     cfg.send_wait_timeout = 10;
     cfg.recv_wait_timeout = 10;
     if (httpd_start(&srv, &cfg) != ESP_OK) {
@@ -1241,6 +1286,8 @@ static void http_start(void)
         { .uri = "/api/time",         .method = HTTP_POST, .handler = api_time_post },
         { .uri = "/api/pcap",         .method = HTTP_GET,  .handler = api_pcap_get },
         { .uri = "/api/events.jsonl", .method = HTTP_GET,  .handler = api_events_jsonl_get },
+        { .uri = "/api/walk",         .method = HTTP_POST, .handler = api_walk_post },
+        { .uri = "/api/walk.bin",     .method = HTTP_GET,  .handler = api_walk_get },
         { .uri = "/api/ws",           .method = HTTP_GET,  .handler = api_ws_get, .is_websocket = true },
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
@@ -1279,6 +1326,8 @@ bool webui_start(void)
 {
     if (srv != NULL) return true;
     ESP_LOGW(TAG, "Starting Web UI...");
+    walk_store_ui(true);     // the recording ends here, with the walk's last records
+    sentinel_tests_cut();    // their answer cannot be heard any more
     // First: ends an alert session, if one runs, and keeps the radio until sensing is back.
     wifi_uplink_hold(true);
     ble_companion_set_page_open(true);   // paired phones stay; pairing mode ends

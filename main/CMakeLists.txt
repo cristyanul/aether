@@ -42,6 +42,8 @@ idf_component_register(
         "world_sensor.c"
         "pcap_ring.c"
         "pcap_capture.c"
+        "walk_rec.c"
+        "walk_store.c"
         "ble_companion.c"
         "companion_core.c"
     INCLUDE_DIRS "."

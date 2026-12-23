@@ -34,6 +34,35 @@ web_ap_next_t web_ap_after_error(bool password_refused, bool is_open, bool retri
 int web_radar_json(char *buf, size_t n, const dc_radar_t *dev, int ndev, uint8_t (*trust)[6], int ntrust,
                    const dc_kind_alert_t *kinds, int nkinds);
 
+// A radio test asked for on the page. It runs once the page is closed, because the C6 hears the answer with
+// its Bluetooth scan. The result stays in RAM.
+#define WEB_TEST_TIMEOUT_MS 15000u
+// The scan listens part of the time and on one channel of three: one burst is easily missed.
+#define WEB_TEST_AGAIN_MS    1000u
+#define WEB_HEARD_PILOT 1u
+#define WEB_HEARD_RID   2u
+
+typedef enum { WEB_TEST_NONE, WEB_TEST_ASKED, WEB_TEST_RUNNING, WEB_TEST_DONE } web_test_state_t;
+
+typedef struct {
+    uint8_t  state;     // web_test_state_t
+    uint8_t  heard;     // WEB_HEARD_*
+    bool     sent;      // the S3 said that it transmitted
+    bool     cut;       // the page was opened before the end
+    bool     blocked;   // transmitting was not allowed when its turn came
+    int8_t   rssi;      // strongest heard
+    uint32_t start_ms, cmd_ms, done_ms;
+} web_test_t;
+
+void web_test_ask(web_test_t *t);
+// The one whose turn it is, the self-test first; NULL when nothing waits or runs.
+web_test_t *web_test_next(web_test_t *selftest, web_test_t *ping);
+// Starts it or carries it on; `need`: the WEB_HEARD_* that make it done. True: send the command to the S3 now.
+bool web_test_step(web_test_t *t, uint32_t now_ms, uint8_t need, bool allowed);
+void web_test_heard(web_test_t *t, uint8_t what, int8_t rssi);
+void web_test_cut(web_test_t *t, uint32_t now_ms);   // the page was opened
+int  web_test_json(char *buf, size_t n, const web_test_t *t, uint32_t now_ms);
+
 #ifdef __cplusplus
 }
 #endif

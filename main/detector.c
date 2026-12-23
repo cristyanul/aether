@@ -4,6 +4,7 @@
 #include "swarm.h"
 #include "events.h"
 #include "remote_alert.h"
+#include "walk_store.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -121,6 +122,13 @@ static void journal_append(const dc_threat_t *t, uint32_t uptime_ms)
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
+// The walk recording gets what the core got, with the core's time. Called under s_lock, right after.
+static void walk_mark(walk_type_t type, uint32_t t)
+{
+    walk_rec_t r = { .type = (uint8_t)type, .t_ms = t };
+    walk_store_put(&r);
+}
+
 void detector_report_sighting(const dc_sighting_t *s)
 {
     if (s_queue) xQueueSend(s_queue, s, 0);
@@ -131,6 +139,7 @@ void detector_hint_macro_move(void)
     if (!s_lock) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
         dc_hint_macro_move(&s_state);
+        walk_mark(WALK_MOVE, now_ms());
         xSemaphoreGive(s_lock);
     }
 }
@@ -139,7 +148,11 @@ void detector_report_cfo(dc_radio_t radio, const uint8_t id[6], int32_t cfo_hz, 
 {
     if (!s_lock || !id) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        dc_ingest_cfo(&s_state, radio, id, cfo_hz, sigma_hz, now_ms());
+        walk_rec_t r = { .type = WALK_CFO, .t_ms = now_ms(),
+                         .d.cfo = { .radio = (uint8_t)radio, .cfo_hz = cfo_hz, .sigma_hz = sigma_hz } };
+        memcpy(r.d.cfo.id, id, 6);
+        dc_ingest_cfo(&s_state, radio, id, cfo_hz, sigma_hz, r.t_ms);
+        walk_store_put(&r);
         xSemaphoreGive(s_lock);
     }
 }
@@ -149,6 +162,8 @@ void detector_shift_cfo(int32_t delta_ppb)
     // Waits as long as it takes: a lost shift would leave every stored offset wrong.
     if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return;
     dc_shift_cfo(&s_state, delta_ppb);
+    walk_rec_t r = { .type = WALK_SHIFT, .t_ms = now_ms(), .d.shift_ppb = delta_ppb };
+    walk_store_put(&r);
     xSemaphoreGive(s_lock);
 }
 
@@ -274,6 +289,7 @@ static void detector_task(void *arg)
     static int nrep = 0;
     static uint8_t kind_reported[DC_TRK_COUNT] = {0};   // kind-alert rising-edge guard
     uint32_t last_ms = now_ms();
+    uint32_t walk_seen = 0;
     for (;;) {
         // Wait up to 1s for a sighting; either way fall through to scene/score.
         bool got = (xQueueReceive(s_queue, &sg, pdMS_TO_TICKS(1000)) == pdTRUE);
@@ -281,7 +297,16 @@ static void detector_task(void *arg)
         uint32_t t = now_ms();
         if (s_paused) s_state.safe_until_ms = window_held(s_state.safe_until_ms, last_ms, t);
         last_ms = t;
-        if (got) dc_ingest(&s_state, &sg, t);
+        uint32_t walk = walk_store_session();
+        if (walk && walk != walk_seen) {   // a new recording starts from what the core holds
+            walk_snapshot_det(&s_state, t, walk_store_put);
+            walk_seen = walk;
+        }
+        if (got) {
+            dc_ingest(&s_state, &sg, t);
+            walk_rec_t r = { .type = WALK_SIGHTING, .t_ms = t, .d.sight = sg };
+            walk_store_put(&r);
+        }
 
         // Swarm: ingest peer threat reports so they corroborate local sightings.
         uint8_t peer_ids[10][6];
@@ -289,11 +314,18 @@ static void detector_task(void *arg)
         swarm_threat_t pt;
         while (swarm_receive_threat(&pt)) {
             dc_ingest_peer(&s_state, pt.id, pt.tracker_kind, pt.fp, pt.rssi, t);
+            walk_rec_t r = { .type = WALK_PEER, .t_ms = t,
+                             .d.sight = { .tracker_kind = pt.tracker_kind, .fp = pt.fp, .rssi = pt.rssi } };
+            memcpy(r.d.sight.id, pt.id, 6);
+            walk_store_put(&r);
             if (npid < 10) memcpy(peer_ids[npid++], pt.id, 6);
         }
 
         bool scene_due = dc_due_scene(&s_state, t);
-        if (scene_due) dc_scene_tick(&s_state, t);
+        if (scene_due) {
+            dc_scene_tick(&s_state, t);
+            walk_mark(WALK_SCENE, t);
+        }
         dc_score(&s_state, t);
 
         // Swarm: broadcast newly-confirmed LOCAL threats once. Loop guard — never

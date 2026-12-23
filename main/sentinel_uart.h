@@ -13,19 +13,11 @@
 #include "lte_guard.h"
 #include "sdr_tx_core.h"
 #include "sentinel_proto.h"
+#include "web_core.h"   // web_test_t
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-typedef struct {
-    bool     running;
-    bool     passed;
-    bool     rf_ok;
-    bool     rid_ok;
-    int8_t   rssi;
-    uint32_t latency_ms;
-} sentinel_selftest_t;
 
 typedef struct {
     bool     connected;
@@ -44,7 +36,7 @@ typedef struct {
     uint32_t cfo_window_ms;
     uint32_t cfo_hits;
     bistatic_snap_t     bistatic;
-    sentinel_selftest_t selftest;
+    web_test_t          selftest, ping;
 } sentinel_status_t;
 
 void sentinel_uart_start(void);
@@ -57,8 +49,12 @@ bool sentinel_lte_learning(void);     // the tower learning window is open
 void sentinel_region_changed(void);   // the S3 will scan other LTE bands
 bool sentinel_send_cmd(const char *cmd, const char *arg);
 void sentinel_sync_posture(uint8_t posture, bool allow_tx, bool s3_tx_en);
-bool sentinel_trigger_bistatic(uint8_t ch, uint8_t gain);
-bool sentinel_trigger_selftest(void);
+// The radio tests are asked for on the web page and run after it is closed (web_core.h).
+const char *sentinel_test_blocked(void);   // why the S3 may not transmit for a test, or NULL
+void sentinel_test_ask(bool selftest);     // else the bistatic ping
+// Call while the page is closed: runs what was asked, one after the other. True while one waits or runs.
+bool sentinel_tests_step(void);
+void sentinel_tests_cut(void);             // the page is being opened
 void sentinel_on_bistatic_pilot(uint16_t seq, uint8_t gain, int8_t rssi);
 bool sentinel_on_selftest_rid(int8_t rssi);
 bool sentinel_is_own_decoy(const uint8_t addr[6]);   // NimBLE byte order; callable from the NimBLE host task

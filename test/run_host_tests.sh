@@ -48,6 +48,8 @@ run alert   test/alert_core_test.c   main/alert_core.c main/jam_core.c
 run compan  test/companion_core_test.c main/companion_core.c main/alert_core.c
 run sentpr  test/sentinel_proto_test.c main/sentinel_proto.c
 run ltegrd  test/lte_guard_test.c    main/lte_guard.c main/sentinel_proto.c
+run walk    -O2 test/walk_rec_test.c main/walk_rec.c main/detect_core.c main/jam_core.c main/lte_guard.c \
+    main/sentinel_proto.c main/event_log.c main/drone_detect.c
 run webcore test/web_core_test.c     main/web_core.c main/locate.c main/event_log.c main/drone_detect.c main/sentinel_proto.c
 run airarb  test/airtime_arb_test.c  main/airtime_arb.c
 run drone   test/drone_detect_test.c main/drone_detect.c main/sentinel_proto.c
