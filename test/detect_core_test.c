@@ -1070,6 +1070,57 @@ static void test_undo_keeps_duration_and_suspicion(void) {
     CHECK(memcmp(th[0].id, b.id, 6) == 0 && th[0].scenes == 3 && th[0].minutes == 5);
 }
 
+// What count_scene does to a device that stays `n` scenes under its own address.
+static void stays(dc_state_t *s, uint8_t n_id, int n) {
+    dev(s, n_id)->scenes_survived += (uint8_t)n;
+    dev(s, n_id)->own_scenes      += (uint8_t)n;
+}
+
+// o was wrongly linked to d, d then really changed to e (and e to f): hearing o again
+// must leave the last address the count of d's device alone, however little of it is its own.
+static void test_undo_keeps_flag_down_a_chain(void) {
+    static dc_state_t s;
+    dc_sighting_t o = mk(1, -55, DC_RADIO_BLE); o.rotating = 1;
+    for (int len = 3; len <= 4; len++)
+    for (int was = 0; was <= 5; was++)                    // o's own count
+    for (int kd = 0; kd <= 5; kd++)                       // scenes on d, then e, then f
+    for (int ke = 0; ke <= 5; ke++)
+    for (int kf = 0; kf <= (len == 4 ? 5 : 0); kf++) {
+        int truth = kd + ke + kf;
+        if (truth < 3 || truth > 5) continue;
+        dc_init(&s);
+        heard(&s, 1, -1000, 1000);
+        stays(&s, 1, was);
+        CHECK(heard(&s, 2, -1000, 20000));
+        stays(&s, 2, kd);
+        CHECK(heard(&s, 3, -1000, 40000));
+        stays(&s, 3, ke);
+        uint8_t last = 3;
+        if (len == 4) {
+            CHECK(heard(&s, 4, -1000, 60000));
+            stays(&s, 4, kf);
+            last = 4;
+        }
+        dc_ingest(&s, &o, 70000);
+        dc_score(&s, 70000);
+        CHECK(dev(&s, last)->scenes_survived == truth && (dev(&s, last)->flags & DC_F_THREAT));
+    }
+
+    // e had counted more than d handed over, so it holds nothing of o's: f loses nothing.
+    dc_sighting_t e = mk(3, -55, DC_RADIO_BLE); e.rotating = 1;
+    dc_init(&s);
+    heard(&s, 1, -1000, 1000);
+    stays(&s, 1, 3);
+    CHECK(heard(&s, 2, -1000, 20000));
+    dc_ingest(&s, &e, 30000);
+    stays(&s, 3, 4);
+    CHECK(dc_ingest_cfo(&s, DC_RADIO_BLE, e.id, -1000, 40, 40000));
+    CHECK(heard(&s, 4, -1000, 60000));
+    dc_ingest(&s, &o, 70000);
+    dc_score(&s, 70000);
+    CHECK(dev(&s, 4)->scenes_survived == 4 && (dev(&s, 4)->flags & DC_F_THREAT));
+}
+
 // Removed trust on an address that has moved on reaches the successors. Trust never does.
 static void test_decision_follows_the_successor(void) {
     static dc_state_t s; dc_init(&s);
@@ -1272,6 +1323,7 @@ static void test_link_monte_carlo(void) {
 }
 
 int main(void) {
+    test_undo_keeps_flag_down_a_chain();
     test_ingest_adds_and_updates();
     test_scene_survival();
     test_scoring();

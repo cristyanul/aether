@@ -60,6 +60,7 @@ typedef struct {
     // What scenes_survived and first_seen_ms would be had this record not taken
     // over another: a wrong link is undone by going back to them.
     uint8_t  own_scenes;
+    uint8_t  excess;          // of the count this record took over, what was not the old one's own
     uint32_t own_first_ms;
 } dc_dev_t;
 

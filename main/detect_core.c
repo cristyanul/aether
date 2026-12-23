@@ -156,16 +156,16 @@ static void unlink_heirs(dc_state_t *s, dc_dev_t *o)
         w->in_prev_scene   = (w->in_prev_scene & IN_OWN) ? IN_SCENE | IN_OWN : 0;
         w->in_curr_scene   = (w->in_curr_scene & IN_OWN) ? IN_SCENE | IN_OWN : 0;
         // Addresses further down a chain keep their link to w, less what came from o.
+        uint8_t excess = 0;
         for (const dc_dev_t *p = w; p->heir; p = &s->dev[p->heir - 1]) {
             dc_dev_t *n = &s->dev[p->heir - 1];
             // Trust stops coming from o at the first record the user decided about.
             inherited = inherited && (n->flags & DC_F_INHERITED);
             if (inherited) drop_inherited_trust(s, n);
-            // shortcut: without the link n would have got w's count as it grew beside n,
-            // and w's own count can be lower. One count per ancestor if chains matter.
-            if (n->scenes_survived > w->scenes_survived) {
-                n->scenes_survived = n->own_scenes > w->scenes_survived ? n->own_scenes : w->scenes_survived;
-            }
+            // What w held on top of its own came from o: the chain got it through w's successor.
+            if (p == w) excess = n->excess;
+            uint8_t less = n->scenes_survived > excess ? (uint8_t)(n->scenes_survived - excess) : 0;
+            n->scenes_survived = less > n->own_scenes ? less : n->own_scenes;
             n->first_seen_ms = w->first_seen_ms;
         }
     }
@@ -546,9 +546,14 @@ static void take_over(dc_state_t *s, dc_dev_t *d, dc_dev_t *o)
     d->flags |= DC_F_LINKED;
     d->own_scenes   = d->scenes_survived;
     d->own_first_ms = d->first_seen_ms;
+    d->excess = 0;
     // Without trust to go with it, a trusted device's history would only accuse its owner.
     if ((quick || !(o->flags & DC_F_ALLOW)) && o->scenes_survived > d->scenes_survived) {
         d->scenes_survived = o->scenes_survived;
+        // What o held on top of its own, for an undo further up. Only what d really took.
+        if ((o->flags & DC_F_LINKED) && o->scenes_survived > o->own_scenes) {
+            d->excess = (uint8_t)(o->scenes_survived - o->own_scenes);
+        }
     }
     d->first_seen_ms = o->first_seen_ms;
     d->in_prev_scene |= o->in_prev_scene & IN_SCENE;   // one device: it stayed
