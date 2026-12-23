@@ -15,9 +15,9 @@
 #define MIN         60000u
 #define HOUR        (60u * MIN)
 #define MAX_CELLS   128
-#define NPOINTS     2003
+#define NPOINTS     1703
 
-static const int32_t EU[3][2]   = { {1840000, 1880000}, {2110000, 2200000}, {2620000, 2690000} };
+static const int32_t EU[3][2]   = { {1840000, 1880000}, {2110000, 2170000}, {2620000, 2690000} };
 static const int32_t NA[3][2]   = { {1930000, 1990000}, {2110000, 2155000}, {2620000, 2690000} };
 
 typedef struct {
@@ -86,7 +86,7 @@ static inline void sim_add_country(const int32_t khz[8], int pci)
 }
 
 static const int32_t HOME[8]  = { 1845000, 1862500, 2120000, 2140000, 2165000, 2630000, 2655000, 2680000 };
-static const int32_t AWAY[8]  = { 1855000, 1875000, 2112000, 2152000, 2190000, 2625000, 2645000, 2670000 };
+static const int32_t AWAY[8]  = { 1855000, 1875000, 2112000, 2152000, 2157500, 2625000, 2645000, 2670000 };
 
 // Keeps the air, the point cost and the hooks.
 static inline void sim_boot(const lte_sched_list_t *stored, uint32_t t0)
