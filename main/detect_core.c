@@ -13,6 +13,10 @@
 #define LINK_TRUST_GAP_MS 30000    // trust follows only an address that changed this quickly
 #define TRUST_FLAGS      (DC_F_ALLOW | DC_F_KEEP | DC_F_DENY)
 
+// Bits of in_prev_scene / in_curr_scene.
+#define IN_SCENE 1u                // counts as present, perhaps only through a link
+#define IN_OWN   2u                // was heard under this very address
+
 void dc_init(dc_state_t *s)
 {
     memset(s, 0, sizeof(*s));
@@ -68,24 +72,22 @@ dc_dev_t *dc_find(dc_state_t *s, const uint8_t id[6])
     return NULL;
 }
 
-static int evict_rank(const dc_state_t *s, const dc_dev_t *d)
+// A record that alone holds the user's session trust. A spent one ages like any
+// other, so that a wrong link stays undoable as long as possible.
+static bool evict_last(const dc_dev_t *d)
 {
-    // A spent record whose session trust moved on is only the way back: it goes first.
-    const uint8_t moved = DC_F_INHERITED | DC_F_KEEP;
-    bool handed = d->heir && (s->dev[d->heir - 1].flags & moved) == moved;
-    if ((d->flags & DC_F_KEEP) && !handed) return 2;
-    return d->superseded ? 0 : 1;
+    return (d->flags & DC_F_KEEP) && !d->superseded;
 }
 
-// Evict the stalest record (oldest last_seen) to make room. A spent record goes
-// first, one that alone holds the user's session trust only when nothing else is left.
+// Evict the stalest record (oldest last_seen) to make room. A DC_F_KEEP record
+// goes only when nothing else is left.
 static dc_dev_t *evict_one(dc_state_t *s)
 {
     int oldest = 0;
     for (int i = 1; i < s->ndev; i++) {
-        int rank = evict_rank(s, &s->dev[i]), orank = evict_rank(s, &s->dev[oldest]);
-        if (rank < orank ||
-            (rank == orank && s->dev[i].last_seen_ms < s->dev[oldest].last_seen_ms)) oldest = i;
+        bool keep = evict_last(&s->dev[i]), okeep = evict_last(&s->dev[oldest]);
+        if (keep < okeep ||
+            (keep == okeep && s->dev[i].last_seen_ms < s->dev[oldest].last_seen_ms)) oldest = i;
     }
     for (int i = 0; i < s->ndev; i++) {                 // the slot gets another device
         if (s->dev[i].heir == oldest + 1) s->dev[i].heir = 0;
@@ -132,22 +134,40 @@ static void learn_store(dc_state_t *s, const uint8_t id[6])
     s->allow_learned = true;
 }
 
-// o's address is heard again, so it did not change: o is itself again, and the
-// records that followed it lose what came to them through the link.
-static void unlink_heirs(dc_state_t *s, dc_dev_t *o, uint32_t now_ms)
+// Take back the trust that reached w through a link and give it its own again.
+static void drop_inherited_trust(const dc_state_t *s, dc_dev_t *w)
 {
-    bool inherited = true;
-    for (int h = o->heir; h; h = s->dev[h - 1].heir) {
-        dc_dev_t *w = &s->dev[h - 1];
-        // Trust stops coming from o at the first record the user decided about.
-        inherited = inherited && (w->flags & DC_F_INHERITED);
-        if (inherited) {
-            w->flags &= (uint8_t)~(TRUST_FLAGS | DC_F_INHERITED);
-            if (allow_index(s, w->id) >= 0) w->flags |= DC_F_ALLOW;
+    bool own = (w->flags & DC_F_OWN_ALLOW) || allow_index(s, w->id) >= 0;
+    w->flags &= (uint8_t)~(TRUST_FLAGS | DC_F_INHERITED);
+    if (own) w->flags |= DC_F_ALLOW;
+}
+
+// o's address is heard again, so it did not change: o is itself again, and the
+// record that took it over goes back to its own history.
+static void unlink_heirs(dc_state_t *s, dc_dev_t *o)
+{
+    if (o->heir) {
+        dc_dev_t *w = &s->dev[o->heir - 1];
+        bool inherited = w->flags & DC_F_INHERITED;
+        if (inherited) drop_inherited_trust(s, w);
+        w->flags &= (uint8_t)~DC_F_LINKED;
+        w->scenes_survived = w->own_scenes;
+        w->first_seen_ms   = w->own_first_ms;
+        w->in_prev_scene   = (w->in_prev_scene & IN_OWN) ? IN_SCENE | IN_OWN : 0;
+        w->in_curr_scene   = (w->in_curr_scene & IN_OWN) ? IN_SCENE | IN_OWN : 0;
+        // Addresses further down a chain keep their link to w, less what came from o.
+        for (const dc_dev_t *p = w; p->heir; p = &s->dev[p->heir - 1]) {
+            dc_dev_t *n = &s->dev[p->heir - 1];
+            // Trust stops coming from o at the first record the user decided about.
+            inherited = inherited && (n->flags & DC_F_INHERITED);
+            if (inherited) drop_inherited_trust(s, n);
+            // shortcut: without the link n would have got w's count as it grew beside n,
+            // and w's own count can be lower. One count per ancestor if chains matter.
+            if (n->scenes_survived > w->scenes_survived) {
+                n->scenes_survived = n->own_scenes > w->scenes_survived ? n->own_scenes : w->scenes_survived;
+            }
+            n->first_seen_ms = w->first_seen_ms;
         }
-        w->scenes_survived = w->scenes_survived > o->scenes_survived
-                           ? (uint8_t)(w->scenes_survived - o->scenes_survived) : 0;
-        w->first_seen_ms = now_ms;
     }
     o->heir       = 0;
     o->superseded = false;
@@ -173,7 +193,7 @@ void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
         d->first_seen_ms = now_ms;
         if (allow_index(s, sg->id) >= 0) d->flags |= DC_F_ALLOW;
     } else if (d->superseded) {
-        unlink_heirs(s, d, now_ms);
+        unlink_heirs(s, d);
     }
     // EWMA proximity: ewma += (rssi - ewma)/4
     d->rssi_ewma = (int8_t)(d->rssi_ewma + (sg->rssi - d->rssi_ewma) / 4);
@@ -181,12 +201,13 @@ void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
     if (d->sightings < 0xFFFF) d->sightings++;
     if (sg->tracker_kind != DC_TRK_NONE) d->tracker_kind = sg->tracker_kind;
     if (sg->separated) d->separated = 1;   // sticky: once seen separated, stays separated
-    d->in_curr_scene |= (sg->rssi >= s->rssi_close) ? 1 : 0;
+    d->in_curr_scene |= (sg->rssi >= s->rssi_close) ? IN_SCENE | IN_OWN : 0;
     // Auto-learn: trust devices seen close during a safe window. Wraparound-safe
     // (see dc_due_scene / peer_prune): the raw uint32 ms counter wraps every
     // ~49.7 days, so compare via signed subtraction, not an absolute `now < until`.
-    if ((int32_t)(now_ms - s->safe_until_ms) < 0 && sg->rssi >= s->rssi_close &&
-        !(d->flags & DC_F_DENY)) {
+    if ((int32_t)(now_ms - s->safe_until_ms) < 0 && sg->rssi >= s->rssi_close) {
+        d->flags |= DC_F_OWN_ALLOW;     // even under an inherited DENY, which may be undone
+        if (d->flags & DC_F_DENY) return;
         d->flags |= DC_F_ALLOW;
         if (s->safe_keep && !d->rotating && allow_index(s, d->id) < 0) learn_store(s, d->id);
     }
@@ -195,6 +216,15 @@ void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
 bool dc_due_scene(const dc_state_t *s, uint32_t now_ms)
 {
     return (now_ms - s->scene_started_ms) >= s->scene_ms;
+}
+
+static void count_scene(uint8_t *survived, bool prev, bool curr)
+{
+    if (prev && curr) {
+        if (*survived < 0xFF) (*survived)++;
+    } else if (!curr && *survived > 0) {
+        (*survived)--; // decay devices that dropped out
+    }
 }
 
 // Close a scene window: compare the "close" set now vs the previous scene. If
@@ -207,9 +237,11 @@ void dc_scene_tick(dc_state_t *s, uint32_t now_ms)
 
     int prev = 0, curr = 0, both = 0;
     for (int i = 0; i < s->ndev; i++) {
-        if (s->dev[i].in_prev_scene) prev++;
-        if (s->dev[i].in_curr_scene) curr++;
-        if (s->dev[i].in_prev_scene && s->dev[i].in_curr_scene) both++;
+        if (s->dev[i].superseded) continue;      // its successor stands for the device
+        bool p = s->dev[i].in_prev_scene & IN_SCENE, c = s->dev[i].in_curr_scene & IN_SCENE;
+        prev += p;
+        curr += c;
+        both += p && c;
     }
     int uni = prev + curr - both;
     // jaccard% = both/union*100; guard the first tick (prev==0 -> baseline only)
@@ -220,13 +252,11 @@ void dc_scene_tick(dc_state_t *s, uint32_t now_ms)
         s->macro_move_hint = false;
     }
     if (scene_change) {
+        // Spent records too: they age as if never linked, in case the link is wrong.
         for (int i = 0; i < s->ndev; i++) {
             dc_dev_t *d = &s->dev[i];
-            if (d->in_prev_scene && d->in_curr_scene) {
-                if (d->scenes_survived < 0xFF) d->scenes_survived++;
-            } else if (!d->in_curr_scene && !d->superseded && d->scenes_survived > 0) {
-                d->scenes_survived--; // decay devices that dropped out
-            }
+            count_scene(&d->scenes_survived, d->in_prev_scene & IN_SCENE, d->in_curr_scene & IN_SCENE);
+            count_scene(&d->own_scenes, d->in_prev_scene & IN_OWN, d->in_curr_scene & IN_OWN);
         }
     }
 
@@ -239,7 +269,7 @@ void dc_scene_tick(dc_state_t *s, uint32_t now_ms)
     for (int i = 0; i < s->ndev; i++) {
         dc_dev_t *d = &s->dev[i];
         uint8_t k = d->tracker_kind;
-        if (k != DC_TRK_NONE && k < DC_TRK_COUNT && d->in_curr_scene) {
+        if (k != DC_TRK_NONE && k < DC_TRK_COUNT && (d->in_curr_scene & IN_SCENE) && !d->superseded) {
             if (kc[k] < 0xFF) kc[k]++;
             if (d->separated && sc[k] < 0xFF) sc[k]++;
         }
@@ -279,17 +309,40 @@ void dc_scene_tick(dc_state_t *s, uint32_t now_ms)
     s->scene_started_ms = now_ms;
 }
 
+// The user's decision on one record; any inherited one is gone.
+static void set_trust(dc_dev_t *d, bool on)
+{
+    uint8_t want = !on ? DC_F_DENY : d->rotating ? DC_F_ALLOW | DC_F_KEEP : DC_F_ALLOW;
+    d->flags = (uint8_t)((d->flags & ~(TRUST_FLAGS | DC_F_INHERITED)) | want);
+}
+
+// A superseded address lives on in the records that took it over, so a decision
+// about it reaches them too, marked as come through the link.
+static void follow_heirs(dc_state_t *s, const dc_dev_t *d, bool on)
+{
+    for (; d && d->heir; d = &s->dev[d->heir - 1]) {
+        dc_dev_t *n = &s->dev[d->heir - 1];
+        if (!(n->flags & DC_F_INHERITED)) {
+            n->flags = (uint8_t)((n->flags & ~DC_F_OWN_ALLOW) | (n->flags & DC_F_ALLOW ? DC_F_OWN_ALLOW : 0));
+        }
+        set_trust(n, on);
+        n->flags |= DC_F_INHERITED;
+    }
+}
+
 dc_allow_result_t dc_allow(dc_state_t *s, const uint8_t id[6], bool on)
 {
     dc_dev_t *d = dc_find(s, id);
     int i = allow_index(s, id);
     if (!on) {
-        if (d) d->flags = (uint8_t)((d->flags & ~(DC_F_ALLOW | DC_F_KEEP | DC_F_INHERITED)) | DC_F_DENY);
+        if (d) set_trust(d, false);
+        follow_heirs(s, d, false);
         if (i >= 0) allow_remove(s, i);
         return DC_ALLOW_OK;
     }
     if (d && d->rotating) {
-        d->flags = (uint8_t)((d->flags & ~(DC_F_DENY | DC_F_INHERITED)) | DC_F_ALLOW | DC_F_KEEP);
+        set_trust(d, true);
+        follow_heirs(s, d, true);
         return DC_ALLOW_SESSION;
     }
     if (i >= 0) {
@@ -302,7 +355,8 @@ dc_allow_result_t dc_allow(dc_state_t *s, const uint8_t id[6], bool on)
         }
         allow_append(s, id, 1);
     }
-    if (d) d->flags = (uint8_t)((d->flags & ~(DC_F_DENY | DC_F_INHERITED)) | DC_F_ALLOW);
+    if (d) set_trust(d, true);
+    follow_heirs(s, d, true);
     return DC_ALLOW_OK;
 }
 
@@ -487,17 +541,22 @@ static void take_over(dc_state_t *s, dc_dev_t *d, dc_dev_t *o)
     int i = allow_index(s, d->id);
     bool decided = (d->flags & (DC_F_KEEP | DC_F_DENY)) || (i >= 0 && s->allow[i].user);
     if (!decided && handed) {
-        d->flags = (uint8_t)((d->flags & ~TRUST_FLAGS) | handed | DC_F_INHERITED);
+        uint8_t own = (d->flags & DC_F_ALLOW) ? DC_F_OWN_ALLOW : 0;
+        d->flags = (uint8_t)((d->flags & ~(TRUST_FLAGS | DC_F_OWN_ALLOW)) | own | handed | DC_F_INHERITED);
     }
     d->flags |= DC_F_LINKED;
-    if (o->scenes_survived > d->scenes_survived) d->scenes_survived = o->scenes_survived;
+    d->own_scenes   = d->scenes_survived;
+    d->own_first_ms = d->first_seen_ms;
+    // Without trust to go with it, a trusted device's history would only accuse its owner.
+    if ((quick || !(o->flags & DC_F_ALLOW)) && o->scenes_survived > d->scenes_survived) {
+        d->scenes_survived = o->scenes_survived;
+    }
     d->first_seen_ms = o->first_seen_ms;
-    d->in_prev_scene |= o->in_prev_scene;   // one device: counted once, and as having stayed
-    d->in_curr_scene |= o->in_curr_scene;
+    d->in_prev_scene |= o->in_prev_scene & IN_SCENE;   // one device: it stayed
+    d->in_curr_scene |= o->in_curr_scene & IN_SCENE;
 
-    // o keeps its scenes and trust, out of sight: its own again if it is heard after all.
+    // o keeps all it had, out of sight: its own again if it is heard after all.
     o->flags &= (uint8_t)~DC_F_THREAT;
-    o->in_prev_scene = o->in_curr_scene = 0;
     o->superseded = true;
     o->heir = (uint8_t)(d - s->dev + 1);
 }
@@ -534,7 +593,12 @@ bool dc_ingest_cfo(dc_state_t *s, dc_radio_t radio, const uint8_t id[6],
 {
     if (!s || !id) return false;
     dc_dev_t *d = dc_find(s, id);
-    if (!d) return false;
+    if (!d || d->radio != (uint8_t)radio) return false;
+
+    // The S3 reports an address only when it has just received it (the offset is an
+    // average over up to 5 s), so this is hearing it, whether or not the C6 did.
+    if (d->superseded) unlink_heirs(s, d);
+    d->last_seen_ms = now_ms;
 
     // Inverse-variance average. The floor keeps a long average from claiming more
     // than a crystal holds still, and lets a new reading still move it.
@@ -549,7 +613,7 @@ bool dc_ingest_cfo(dc_state_t *s, dc_radio_t radio, const uint8_t id[6],
     d->cfo_sigma_hz = sigma > CFO_SIGMA_MIN_HZ ? (uint16_t)lroundf(sigma) : CFO_SIGMA_MIN_HZ;
     d->has_cfo      = true;
 
-    if (d->radio != (uint8_t)radio || !unlinked_new(d, now_ms)) return false;
+    if (!unlinked_new(d, now_ms)) return false;
 
     dc_dev_t *o = NULL;
     for (int i = 0; i < s->ndev; i++) {

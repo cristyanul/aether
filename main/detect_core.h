@@ -21,6 +21,7 @@ typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE
 #define DC_F_DENY    0x08u   // user removed trust: learning skips this record
 #define DC_F_LINKED  0x10u   // has taken over an earlier address: it takes over only one
 #define DC_F_INHERITED 0x20u // ALLOW, KEEP or DENY came through that link, not from the user
+#define DC_F_OWN_ALLOW 0x40u // learned trust of its own, read only while DC_F_INHERITED covers it
 
 // One stored trust-list entry. Also the NVS layout.
 typedef struct { uint8_t id[6]; uint8_t user; } dc_allow_ent_t;   // user 1 = the user tapped Trust
@@ -44,18 +45,22 @@ typedef struct {
     uint8_t  tracker_kind;
     int8_t   rssi_ewma;
     uint32_t first_seen_ms;
-    uint32_t last_seen_ms;
+    uint32_t last_seen_ms;    // heard by the C6 or the S3
     uint16_t sightings;
     uint8_t  scenes_survived;
     uint8_t  flags;
     uint8_t  separated;       // 1 = seen advertising in DULT separated mode (sticky)
     uint8_t  rotating;        // see dc_sighting_t
-    uint8_t  in_prev_scene;   // scene-model scratch
+    uint8_t  in_prev_scene;   // scene-model scratch: bit 0 present, bit 1 under its own address
     uint8_t  in_curr_scene;
     int32_t  cfo_hz;          // PHY carrier frequency offset from S3 Sentinel (optional)
     uint16_t cfo_sigma_hz;    // one sigma of cfo_hz, at least 40
     bool     has_cfo;
     bool     superseded;      // the device moved to a new address: this record is spent
+    // What scenes_survived and first_seen_ms would be had this record not taken
+    // over another: a wrong link is undone by going back to them.
+    uint8_t  own_scenes;
+    uint32_t own_first_ms;
 } dc_dev_t;
 
 typedef struct {
@@ -198,6 +203,7 @@ void dc_hint_macro_move(dc_state_t *s);
 // under a changed address when neither has another possible partner. The new one
 // takes over the history and removed trust; trust itself only after a quick
 // change between rotating addresses. True when this report made such a link.
+// A report also counts as hearing the device, and so can prove a link wrong.
 bool dc_ingest_cfo(dc_state_t *s, dc_radio_t radio, const uint8_t id[6],
                    int32_t cfo_hz, uint16_t sigma_hz, uint32_t now_ms);
 

@@ -304,12 +304,13 @@ static void emit_vtx(const sentinel_vtx_t *v)
     emit_frame(payload);
 }
 
+static cfo_agg_t s_cfo_agg;          // zeroed is empty; used by the SDR task only
+
 static void on_cfo(const cfo_hit_t *hit)
 {
-    static cfo_agg_t agg;            // zeroed is empty
     cfo_hit_t r;
     uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
-    if (!cfo_agg_add(&agg, hit, now, &r)) return;
+    if (!cfo_agg_add(&s_cfo_agg, hit, now, &r)) return;
 
     // The link runs at 115200 baud, and with more than CFO_AGG_SLOTS devices around the aggregator no
     // longer limits the reports: at most CFO_FRAMES_PER_S in any second, the rest are dropped.
@@ -382,6 +383,7 @@ static void run_lte_scan(void)
                 }
                 s_xtal_ppb = ppb;
                 (void)esp_sdr_set_freq_corr_ppb(ppb);
+                cfo_agg_init(&s_cfo_agg);       // no average may mix the two corrections
                 // Before any CFO measured with it: the C6 would shift such a value a second time.
                 send_hb();
                 ESP_LOGI(TAG, "Crystal calibrated: %ld ppb", (long)ppb);
