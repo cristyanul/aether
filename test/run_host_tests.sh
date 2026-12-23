@@ -38,7 +38,7 @@ run thread  test/thread_build_test.c main/decoys_thread.c
 run tracker test/tracker_id_test.c   main/tracker_id.c
 run detect  test/detect_core_test.c  main/detect_core.c main/sentinel_proto.c
 run jam     -O2 test/jam_core_test.c main/jam_core.c   # hours of simulated air
-run evlog   test/event_log_test.c    main/event_log.c
+run evlog   test/event_log_test.c    main/event_log.c main/drone_detect.c main/sentinel_proto.c
 run fprint  test/fingerprint_test.c  main/fingerprint.c
 run persona test/persona_test.c      main/persona.c
 run swplan  test/swarm_plan_test.c   main/swarm_plan.c
@@ -57,6 +57,16 @@ run sdrtx   test/sdr_tx_core_test.c  main/sdr_tx_core.c main/cfo_core.c
 run owndec  test/own_decoys_test.c   main/own_decoys.c
 run ltesch  test/lte_sched_test.c    sentinel_s3/main/lte_sched.c
 run ltescg  -O2 test/lte_scan_guard_test.c sentinel_s3/main/lte_sched.c main/lte_guard.c main/sentinel_proto.c   # weeks of simulated scans
+
+if ! command -v node >/dev/null 2>&1; then
+    echo "SKIP: webui (node not found)"
+elif node test/webui_escape_test.js >"$OUT/webui.out" 2>&1; then
+    echo "PASS: webui  ($(tail -1 "$OUT/webui.out"))"
+else
+    echo "FAIL: webui"
+    cat "$OUT/webui.out"
+    fail=1
+fi
 
 echo
 if [ "$fail" -ne 0 ]; then

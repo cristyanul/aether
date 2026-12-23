@@ -4,6 +4,25 @@ let lastCells = [];
 let specHistory = [];
 let userPos = null;
 
+// Text from radio, UART or another node: safe in HTML and XML text and attributes.
+function esc(s) {
+    return String(s ?? '')
+        .replace(/[\u0000-\u001f\u007f-\u009f\ufffe\uffff]/g, '')
+        .replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+// Text is quoted, and a spreadsheet must not read it as a formula. Numbers pass unchanged.
+function csvCell(v) {
+    if (typeof v !== 'string') return v;
+    const t = v.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+    return '"' + (/^[=+\-@]/.test(t) ? "'" : '') + t.replace(/"/g, '""') + '"';
+}
+
+// Jam band mask: 1 Wi-Fi, 2 802.15.4, 4 SDR (jam_core.h).
+function jamBand(mask) {
+    return ['Wi-Fi flood or deauth', '802.15.4', 'SDR'].filter((_, i) => mask & (1 << i)).join(' + ') || 'unknown';
+}
+
 function syncDeviceClock() {
     fetch('/api/time', {
         method: 'POST',
@@ -114,6 +133,8 @@ document.addEventListener('DOMContentLoaded', () => {
         };
         const btn = document.querySelector('.btn.primary');
         const origText = btn.innerText;
+        const note = document.getElementById('config-status');
+        note.textContent = '';
         btn.innerText = 'Saving...';
         
         try {
@@ -125,6 +146,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if (res.ok) {
                 btn.innerText = 'Saved!';
                 setTimeout(() => btn.innerText = origText, 2000);
+            } else {
+                const err = await res.json().catch(() => null);
+                note.textContent = err?.status || 'Error ' + res.status;
+                btn.innerText = origText;
             }
         } catch (err) {
             alert('Failed to save config');
@@ -271,15 +296,11 @@ async function fetchStatus() {
         const jamEl = document.getElementById('jam-status');
         if (jamEl) {
             if (st.jam_active) {
-                // band 1 = Wi-Fi MGMT flood (protocol-specific); band 2 = the ED energy
-                // meter, which sees ANY 2.4 GHz carrier (BT / Wi-Fi / Zigbee) — so it's
-                // labelled generically rather than "802.15.4".
-                const bandName = st.jam_band === 3 ? 'Wi-Fi + 2.4 GHz RF' : st.jam_band === 2 ? '2.4 GHz RF' : 'Wi-Fi';
-                // the 2.4 GHz RF (ED energy) band reports dBm; a Wi-Fi attack reports a frame-flood rate.
+                // 802.15.4 and SDR report dBm; a Wi-Fi attack reports a frame-flood rate.
                 const intensity = [];
-                if (st.jam_band & 2) intensity.push((st.jam_peak ?? '?') + ' dBm');
+                if (st.jam_band & 6) intensity.push((st.jam_peak ?? '?') + ' dBm');
                 if (st.jam_band & 1) intensity.push((st.jam_rate ?? 0) + '/s');
-                jamEl.textContent = 'JAMMED · ' + bandName + ' · ' + intensity.join(' · ') + ' · ' + (st.jam_dur ?? 0) + 's';
+                jamEl.textContent = 'JAMMED · ' + jamBand(st.jam_band) + ' · ' + intensity.join(' · ') + ' · ' + (st.jam_dur ?? 0) + 's';
                 jamEl.className = 'jam-status-alert';
             } else {
                 jamEl.textContent = 'Clear';
@@ -288,6 +309,8 @@ async function fetchStatus() {
         }
         const warn = document.getElementById('swarm-key-warning');
         if (warn) warn.style.display = st.swarm_default_key ? '' : 'none';
+        const apWarn = document.getElementById('ap-open-warning');
+        if (apWarn) apWarn.style.display = st.ap_open ? '' : 'none';
         document.getElementById('conn-status').className = 'status-badge';
         document.getElementById('conn-status').innerText = 'Connected';
     } catch (e) {
@@ -368,7 +391,7 @@ function showBlip(d) {
     // Coarse RSSI range estimate (no bearing — distance = signal strength only).
     const dist = (d.dist_dm != null) ? ' · ~' + (d.dist_dm / 10).toFixed(1) + ' m' : '';
     el.innerHTML = '<div class="bd-mac">' + fmtMac(d.id) + '</div>' +
-        '<div class="bd-meta">' + d.rssi + ' dBm' + dist + ' · ' + d.kind + ' · ' + d.radio.toUpperCase() +
+        '<div class="bd-meta">' + d.rssi + ' dBm' + dist + ' · ' + esc(d.kind) + ' · ' + esc(d.radio.toUpperCase()) +
         (isPeer ? ' · reported by another node' :
          d.cat === 'threat' ? ' · ' + d.minutes + ' min · ' + d.scenes + ' scenes' : '') + '</div>';
     const btn = document.createElement('button');
@@ -437,7 +460,7 @@ async function fetchThreatLog() {
         if (!tbl) return;
         let html = '<tr><th>when</th><th>kind</th><th>MAC</th><th>dBm</th><th>min</th><th>sc</th></tr>';
         lastLog.forEach(e => {
-            html += '<tr><td>b' + e.boot + '+' + e.uptime_min + 'm</td><td>' + e.kind +
+            html += '<tr><td>b' + e.boot + '+' + e.uptime_min + 'm</td><td>' + esc(e.kind) +
                 '</td><td><code>' + fmtMac(e.id) + '</code></td><td>' + e.rssi +
                 '</td><td>' + e.minutes + '</td><td>' + e.scenes + '</td></tr>';
         });
@@ -459,11 +482,10 @@ async function fetchJamLog() {
             html += '<tr><td colspan="4" style="color:#a1a1aa;">No jamming episodes recorded.</td></tr>';
         }
         log.forEach(e => {
-            const band = e.band === 3 ? 'Wi-Fi + 2.4 GHz RF' : e.band === 2 ? '2.4 GHz RF' : 'Wi-Fi';
             const intensity = [];
-            if (e.band & 2) intensity.push(e.peak + ' dBm');
+            if (e.band & 6) intensity.push(e.peak + ' dBm');
             if (e.band & 1) intensity.push((e.rate ?? 0) + '/s');
-            html += '<tr><td>b' + e.boot + '+' + e.uptime_min + 'm</td><td>' + band +
+            html += '<tr><td>b' + e.boot + '+' + e.uptime_min + 'm</td><td>' + jamBand(e.band) +
                 '</td><td>' + intensity.join(' · ') + '</td><td>' + e.dur + 's</td></tr>';
         });
         tbl.innerHTML = html;
@@ -488,12 +510,11 @@ async function fetchEvents() {
         log.forEach(e => {
             let label = e.kind, detail = '';
             if (e.kind === 'jam') {
-                label = 'RF jam';
-                const band = (e.band & 4) ? 'SDR Wideband' : e.band === 3 ? 'Wi-Fi + 2.4 GHz RF' : e.band === 2 ? '2.4 GHz RF' : 'Wi-Fi';
+                label = e.dur ? 'Jamming ended after ' + e.dur + 's' : 'Jamming started';
                 const intensity = [];
                 if (e.band & 6) intensity.push(e.peak + ' dBm');
                 if (e.band & 1) intensity.push((e.rate ?? 0) + '/s');
-                detail = band + (intensity.length ? ' · ' + intensity.join(' · ') : '') + ' · ' + (e.dur ? e.dur + 's' : 'started');
+                detail = [jamBand(e.band), ...intensity].join(' · ');
             } else if (e.kind === 'follower') {
                 label = 'Follower';
                 detail = (e.radio === 1 ? 'Wi-Fi' : 'BLE') + ' · ' + e.tracker +
@@ -516,8 +537,8 @@ async function fetchEvents() {
             }
             const whenStr = e.epoch_s ? new Date(e.epoch_s * 1000).toTimeString().slice(0, 8)
                                       : ('b' + e.boot + '+' + e.uptime_min + 'm');
-            html += '<tr><td>' + whenStr + '</td><td>' + label +
-                '</td><td>' + detail + '</td></tr>';
+            html += '<tr><td>' + whenStr + '</td><td>' + esc(label) +
+                '</td><td>' + esc(detail) + '</td></tr>';
         });
         tbl.innerHTML = html;
     } catch (e) { /* offline */ }
@@ -526,7 +547,7 @@ async function fetchEvents() {
 function downloadLogCsv() {
     const rows = [['boot', 'uptime_min', 'kind', 'mac', 'rssi', 'minutes', 'scenes']];
     lastLog.forEach(e => rows.push([e.boot, e.uptime_min, e.kind, fmtMac(e.id), e.rssi, e.minutes, e.scenes]));
-    const csv = rows.map(r => r.join(',')).join('\n');
+    const csv = rows.map(r => r.map(csvCell).join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -548,10 +569,9 @@ function downloadEventsCsv() {
     const rows = [['when', 'boot', 'uptime_min', 'kind', 'detail']];
     lastEvents.forEach(e => {
         const when = e.epoch_s ? new Date(e.epoch_s * 1000).toISOString() : ('b' + e.boot + '+' + e.uptime_min + 'm');
-        const detail = JSON.stringify(e).replace(/"/g, '""');
-        rows.push([when, e.boot, e.uptime_min, e.kind, '"' + detail + '"']);
+        rows.push([when, e.boot, e.uptime_min, e.kind, JSON.stringify(e)]);
     });
-    downloadText('aether-events.csv', rows.map(r => r.join(',')).join('\n'), 'text/csv');
+    downloadText('aether-events.csv', rows.map(r => r.map(csvCell).join(',')).join('\n'), 'text/csv');
 }
 
 function exportGeoJson() {
@@ -576,8 +596,8 @@ function exportGeoJson() {
 function exportKml() {
     let body = '';
     lastDrones.filter(d => d.has_loc).forEach(d => {
-        body += '<Placemark><name>' + (d.label || 'drone') + '</name>' +
-            '<description>' + d.src + ' ' + d.freq + ' MHz ' + d.rssi + ' dBm</description>' +
+        body += '<Placemark><name>' + esc(d.label || 'drone') + '</name>' +
+            '<description>' + esc(d.src) + ' ' + d.freq + ' MHz ' + d.rssi + ' dBm</description>' +
             '<Point><coordinates>' + d.lon + ',' + d.lat + ',' + (d.alt || 0) + '</coordinates></Point></Placemark>';
     });
     const kml = '<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Aether Airspace</name>' + body + '</Document></kml>';
@@ -595,7 +615,7 @@ function exportWigleCsv() {
     lastDrones.forEach(d => {
         const dlat = d.has_loc ? d.lat.toFixed(6) : lat;
         const dlon = d.has_loc ? d.lon.toFixed(6) : lon;
-        rows.push([d.src, '"' + (d.label || 'drone') + '"', '[RID]', nowIso, d.freq, d.rssi, dlat, dlon, d.alt || 0, 10, 'BLE/WIFI'].join(','));
+        rows.push([csvCell(d.src), csvCell(d.label || 'drone'), '[RID]', nowIso, d.freq, d.rssi, dlat, dlon, d.alt || 0, 10, 'BLE/WIFI'].join(','));
     });
     downloadText('aether-wigle.csv', rows.join('\n'), 'text/csv');
 }
@@ -604,10 +624,10 @@ function exportTakCot() {
     const now = new Date();
     const stale = new Date(now.getTime() + 120000);
     const items = lastDrones.filter(d => d.has_loc).map(d =>
-        '<event version="2.0" uid="aether-' + (d.label || 'drone') + '" type="a-u-A-M-H-Q" how="m-g" time="' +
+        '<event version="2.0" uid="aether-' + esc(d.label || 'drone') + '" type="a-u-A-M-H-Q" how="m-g" time="' +
         now.toISOString() + '" start="' + now.toISOString() + '" stale="' + stale.toISOString() + '">' +
         '<point lat="' + d.lat + '" lon="' + d.lon + '" hae="' + (d.alt || 0) + '" ce="25" le="25"/>' +
-        '<detail><contact callsign="' + (d.label || 'DRONE') + '"/><remarks>' + d.src + ' ' + d.freq + 'MHz ' + d.rssi + 'dBm</remarks></detail></event>'
+        '<detail><contact callsign="' + esc(d.label || 'DRONE') + '"/><remarks>' + esc(d.src) + ' ' + d.freq + 'MHz ' + d.rssi + 'dBm</remarks></detail></event>'
     );
     const xml = '<?xml version="1.0" encoding="UTF-8"?><events>' + items.join('\n') + '</events>';
     downloadText('aether-airspace-cot.xml', xml, 'application/xml');
@@ -683,7 +703,7 @@ function renderKindAlerts(kinds) {
     box.style.display = '';
     box.innerHTML = kinds.map(k => {
         const extra = Math.max(0, (k.present || 0) - (k.baseline || 0));
-        return '⚠ <strong>' + k.kind + '</strong> tracker following you — ' +
+        return '⚠ <strong>' + esc(k.kind) + '</strong> tracker following you — ' +
             k.present + ' present, ' + k.baseline + ' expected' +
             ' (' + extra + ' unexplained, survived ' + k.scenes + ' moves)';
     }).join('<br>');
@@ -885,7 +905,7 @@ async function fetchWorld() {
             }
             drones.forEach(dr => {
                 const loc = dr.has_loc ? (dr.lat.toFixed(4) + ',' + dr.lon.toFixed(4) + ' ' + dr.alt + 'm') : '—';
-                html += '<tr><td>' + dr.src + '</td><td>' + dr.label + '</td><td>' + dr.freq + '</td><td>' + dr.rssi + '</td><td>' + loc + '</td></tr>';
+                html += '<tr><td>' + esc(dr.src) + '</td><td>' + esc(dr.label) + '</td><td>' + dr.freq + '</td><td>' + dr.rssi + '</td><td>' + loc + '</td></tr>';
             });
             tbl.innerHTML = html;
         }

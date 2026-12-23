@@ -27,6 +27,12 @@
             source), so anyone can impersonate your fleet. Set a unique <strong>Swarm Fleet Key</strong> below.
         </div>
 
+        <div id="ap-open-warning" role="alert" style="display:none; margin-bottom:1rem; padding:.75rem 1rem;
+            border:1px solid #f59e0b; border-radius:8px; background:rgba(245,158,11,0.12); color:#fbbf24; font-size:.9rem;">
+            ⚠ The access point is <strong>open</strong>: anyone nearby can use this page. Set a SoftAP password of 8 to 63
+            characters, then switch the web UI off and on with the BOOT button. Firmware upload is refused until then.
+        </div>
+
         <div class="dashboard-grid">
             <div class="card controls">
                 <h2>Configuration</h2>
@@ -179,7 +185,7 @@
                         </div>
                         <div class="input-group">
                             <label>SoftAP Password</label>
-                            <input type="password" id="softap_pass" maxlength="64" placeholder="leave blank to keep current">
+                            <input type="password" id="softap_pass" minlength="8" maxlength="63" placeholder="leave blank to keep current">
                         </div>
                         <div class="input-group">
                             <label>Swarm Fleet Key (32 hex chars)</label>
@@ -207,6 +213,7 @@
                     </div>
 
                     <button type="submit" class="btn primary" style="margin-top: 1.5rem;">Save Configuration</button>
+                    <p id="config-status" role="alert" style="margin-top:.5rem;color:#f87171;font-size:.85rem;min-height:1em;"></p>
                 </form>
             </div>
 

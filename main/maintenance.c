@@ -56,6 +56,9 @@ static int64_t s_epoch_offset_s = 0;
 // single httpd worker task — and thus every endpoint — until a power cycle.
 #define RECV_MAX_TIMEOUTS 6   // ~30s of no data before we abandon the request
 
+// For the large replies, too big for the stack. Only the server task runs handlers, so one is enough.
+static char s_resp[3072];
+
 // ---------------------------------------------------------------- Wi-Fi SoftAP
 static void wifi_softap_start(void)
 {
@@ -82,6 +85,13 @@ static void wifi_softap_start(void)
     ESP_LOGW(TAG, "SoftAP up: SSID='%s' auth=%s  ->  http://192.168.4.1/",
              cfg.softap_ssid,
              wc.ap.authmode == WIFI_AUTH_OPEN ? "open" : "wpa2");
+}
+
+// The running access point, not the stored password: a new password applies only at the next webui_start.
+static bool ap_is_open(void)
+{
+    wifi_config_t wc = { 0 };
+    return esp_wifi_get_config(WIFI_IF_AP, &wc) != ESP_OK || wc.ap.authmode == WIFI_AUTH_OPEN;
 }
 
 // --------------------------------------------------------------- HTTP helpers
@@ -126,7 +136,7 @@ static esp_err_t serve_file(httpd_req_t *req, const char *filepath, const char *
         }
         fseek(f, 0, SEEK_SET);
     }
-    char chunk[2048];
+    char chunk[1024];
     size_t chunksize;
     do {
         chunksize = fread(chunk, 1, sizeof(chunk), f);
@@ -239,6 +249,19 @@ static esp_err_t api_config_post(httpd_req_t *req) {
         return httpd_resp_sendstr(req, "{\"status\":\"bad request\"}");
     }
 
+    // The page never gets the stored password and sends "" to keep it, so only a newly typed one is
+    // checked: a stored short password does not block the other settings.
+    const cJSON *pw = cJSON_GetObjectItemCaseSensitive(root, "softap_pass");
+    if (cJSON_IsString(pw) && pw->valuestring && pw->valuestring[0] != '\0') {
+        size_t len = strlen(pw->valuestring);
+        if (len < 8 || len > 63) {
+            cJSON_Delete(root);
+            httpd_resp_set_status(req, "400 Bad Request");
+            httpd_resp_set_type(req, "application/json");
+            return httpd_resp_sendstr(req, "{\"status\":\"Access point password must be 8 to 63 characters\"}");
+        }
+    }
+
     aether_cfg_t c;
     config_snapshot(&c);
     uint8_t prev_region = c.lte_region;
@@ -320,7 +343,7 @@ static esp_err_t api_config_post(httpd_req_t *req) {
 }
 
 static esp_err_t api_status_get(httpd_req_t *req) {
-    char buf[560];
+    char buf[600];
     uint32_t uptime = esp_log_timestamp() / 1000;
     int64_t epoch_s = s_epoch_offset_s > 0 ? (s_epoch_offset_s + (int64_t)uptime) : 0;
     uint32_t heap = esp_get_free_heap_size();
@@ -342,7 +365,7 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         "\"threats\":%lu,\"swarm_default_key\":%u,"
         "\"jam_active\":%u,\"jam_band\":%u,\"jam_peak\":%d,\"jam_rate\":%u,\"jam_dur\":%u,"
         "\"sentinel_connected\":%u,\"lte_anomaly\":%u,\"airtime_mode\":\"%s\","
-        "\"posture\":%u,\"drones\":%u,\"swarm_intel\":%lu}",
+        "\"posture\":%u,\"drones\":%u,\"swarm_intel\":%lu,\"ap_open\":%u}",
         (unsigned long)uptime, (long long)epoch_s, (unsigned long)heap,
         (unsigned long)decoys_ble_rate(),
         (unsigned long)decoys_154_rate(),
@@ -355,7 +378,7 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         (unsigned)js.peak_rate, (unsigned)js.duration_s,
         (unsigned)ss.connected, (unsigned)ss.lte_anomaly, airtime_mode_name(ab.mode),
         (unsigned)cfg.posture, (unsigned)drone_act,
-        (unsigned long)swarm_peer_intel_count());
+        (unsigned long)swarm_peer_intel_count(), (unsigned)ap_is_open());
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
 }
@@ -380,17 +403,14 @@ static esp_err_t api_reboot_post(httpd_req_t *req) {
 // declared length to arrive, and lets esp_ota_end() verify the image checksum.
 static esp_err_t api_ota_post(httpd_req_t *req)
 {
-    // Refuse OTA while the SoftAP is open (password < 8 chars => WIFI_AUTH_OPEN in
-    // wifi_softap_start). On an open AP anyone in range could reflash the device,
+    // Refuse OTA while the SoftAP is open: anyone in range could reflash the device,
     // so require a WPA2 key first. Config writes stay allowed — that's how the
     // user sets a password to close the AP.
-    aether_cfg_t cfg;
-    config_snapshot(&cfg);
-    if (strnlen(cfg.softap_pass, sizeof(cfg.softap_pass)) < 8) {
+    if (ap_is_open()) {
         ESP_LOGW(TAG, "OTA rejected: SoftAP is open (set a WPA2 password first)");
         httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
-            "OTA is disabled on an open access point. Set a SoftAP password "
-            "(>= 8 chars) in the config, then retry.");
+            "OTA is disabled on an open access point. Set a SoftAP password of 8 to 63 "
+            "characters, switch the web UI off and on with the BOOT button, then retry.");
         return ESP_FAIL;
     }
 
@@ -508,16 +528,6 @@ static esp_err_t api_ota_post(httpd_req_t *req)
     return ESP_OK;
 }
 
-static const char *trk_name(uint8_t k) {
-    switch (k) {
-        case DC_TRK_APPLE_FINDMY: return "Apple Find My";
-        case DC_TRK_SAMSUNG:      return "Samsung tag";
-        case DC_TRK_TILE:         return "Tile";
-        case DC_TRK_GOOGLE_FMDN:  return "Google Find My";
-        default:                  return "device";
-    }
-}
-
 static esp_err_t api_threats_get(httpd_req_t *req) {
     dc_threat_t t[16];
     int n = detector_threats(t, 16);
@@ -531,7 +541,7 @@ static esp_err_t api_threats_get(httpd_req_t *req) {
             i ? "," : "",
             t[i].id[0], t[i].id[1], t[i].id[2], t[i].id[3], t[i].id[4], t[i].id[5],
             t[i].radio == DC_RADIO_BLE ? "ble" : "wifi",
-            trk_name(t[i].tracker_kind), t[i].rssi, t[i].minutes, t[i].scenes);
+            evlog_tracker_name(t[i].tracker_kind), t[i].rssi, t[i].minutes, t[i].scenes);
     }
     if (o > (int)sizeof(buf) - 3) o = (int)sizeof(buf) - 3;
     o += snprintf(buf + o, sizeof(buf) - o, "]}");
@@ -592,25 +602,25 @@ static esp_err_t api_radar_get(httpd_req_t *req) {
     uint8_t trust[32][6];
     int nt = detector_allowlist(trust, 32);
 
-    char buf[3072];
-    int o = snprintf(buf, sizeof(buf), "{\"devices\":[");
+    char *buf = s_resp;
+    int o = snprintf(buf, sizeof(s_resp), "{\"devices\":[");
     for (int i = 0; i < nd; i++) {
-        if (o > (int)sizeof(buf) - 160) break;
-        o += snprintf(buf + o, sizeof(buf) - o,
+        if (o > (int)sizeof(s_resp) - 160) break;
+        o += snprintf(buf + o, sizeof(s_resp) - o,
             "%s{\"id\":\"%02x%02x%02x%02x%02x%02x\",\"radio\":\"%s\",\"kind\":\"%s\","
             "\"rssi\":%d,\"dist_dm\":%d,\"minutes\":%u,\"scenes\":%u,\"cat\":\"%s\"}",
             i ? "," : "",
             dev[i].id[0], dev[i].id[1], dev[i].id[2], dev[i].id[3], dev[i].id[4], dev[i].id[5],
             dev[i].radio == DC_RADIO_BLE ? "ble" : "wifi",
-            trk_name(dev[i].tracker_kind), dev[i].rssi,
+            evlog_tracker_name(dev[i].tracker_kind), dev[i].rssi,
             locate_distance_dm(dev[i].rssi, -50), dev[i].minutes, dev[i].scenes,
             dev[i].category == DC_CAT_THREAT ? "threat" :
             dev[i].category == DC_CAT_PEER   ? "peer" : "trusted");
     }
-    o += snprintf(buf + o, sizeof(buf) - o, "],\"trusted\":[");
+    o += snprintf(buf + o, sizeof(s_resp) - o, "],\"trusted\":[");
     for (int i = 0; i < nt; i++) {
-        if (o > (int)sizeof(buf) - 24) break;
-        o += snprintf(buf + o, sizeof(buf) - o, "%s\"%02x%02x%02x%02x%02x%02x\"",
+        if (o > (int)sizeof(s_resp) - 24) break;
+        o += snprintf(buf + o, sizeof(s_resp) - o, "%s\"%02x%02x%02x%02x%02x%02x\"",
             i ? "," : "",
             trust[i][0], trust[i][1], trust[i][2], trust[i][3], trust[i][4], trust[i][5]);
     }
@@ -618,15 +628,15 @@ static esp_err_t api_radar_get(httpd_req_t *req) {
     // stayed close across scene changes (rotation-proof).
     dc_kind_alert_t ka[DC_TRK_COUNT];
     int nk = detector_kind_alerts(ka, DC_TRK_COUNT);
-    o += snprintf(buf + o, sizeof(buf) - o, "],\"kinds\":[");
+    o += snprintf(buf + o, sizeof(s_resp) - o, "],\"kinds\":[");
     for (int i = 0; i < nk; i++) {
-        if (o > (int)sizeof(buf) - 96) break;
-        o += snprintf(buf + o, sizeof(buf) - o,
+        if (o > (int)sizeof(s_resp) - 96) break;
+        o += snprintf(buf + o, sizeof(s_resp) - o,
             "%s{\"kind\":\"%s\",\"present\":%u,\"baseline\":%u,\"scenes\":%u}",
-            i ? "," : "", trk_name(ka[i].kind), ka[i].present, ka[i].baseline, ka[i].scenes);
+            i ? "," : "", evlog_tracker_name(ka[i].kind), ka[i].present, ka[i].baseline, ka[i].scenes);
     }
-    if (o > (int)sizeof(buf) - 4) o = (int)sizeof(buf) - 4;
-    o += snprintf(buf + o, sizeof(buf) - o, "]}");
+    if (o > (int)sizeof(s_resp) - 4) o = (int)sizeof(s_resp) - 4;
+    o += snprintf(buf + o, sizeof(s_resp) - o, "]}");
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
 }
@@ -634,18 +644,18 @@ static esp_err_t api_radar_get(httpd_req_t *req) {
 static esp_err_t api_threatlog_get(httpd_req_t *req) {
     threat_log_t log[24];
     int n = detector_threatlog(log, 24);
-    char buf[2560];
-    int o = snprintf(buf, sizeof(buf), "{\"log\":[");
+    char *buf = s_resp;
+    int o = snprintf(buf, sizeof(s_resp), "{\"log\":[");
     for (int i = 0; i < n; i++) {
-        if (o > (int)sizeof(buf) - 160) break;
-        o += snprintf(buf + o, sizeof(buf) - o,
+        if (o > (int)sizeof(s_resp) - 160) break;
+        o += snprintf(buf + o, sizeof(s_resp) - o,
             "%s{\"boot\":%u,\"uptime_min\":%u,\"kind\":\"%s\","
             "\"id\":\"%02x%02x%02x%02x%02x%02x\",\"rssi\":%d,\"minutes\":%u,\"scenes\":%u}",
-            i ? "," : "", log[i].boot, log[i].uptime_min, trk_name(log[i].kind),
+            i ? "," : "", log[i].boot, log[i].uptime_min, evlog_tracker_name(log[i].kind),
             log[i].id[0], log[i].id[1], log[i].id[2], log[i].id[3], log[i].id[4], log[i].id[5],
             log[i].rssi, log[i].minutes, log[i].scenes);
     }
-    o += snprintf(buf + o, sizeof(buf) - o, "]}");
+    o += snprintf(buf + o, sizeof(s_resp) - o, "]}");
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
 }
@@ -667,19 +677,6 @@ static esp_err_t api_jamlog_get(httpd_req_t *req) {
     return httpd_resp_sendstr(req, buf);
 }
 
-static const char *evt_kind_name(uint8_t k) {
-    switch (k) {
-        case EVLOG_JAM:        return "jam";
-        case EVLOG_FOLLOWER:   return "follower";
-        case EVLOG_KIND_ALERT: return "kind_alert";
-        case EVLOG_BOOT:       return "boot";
-        case EVLOG_CELL_ANOMALY: return "cell_anomaly";
-        case EVLOG_DRONE:        return "drone";
-        case EVLOG_ROGUE_AP:     return "rogue_ap";
-        default:                 return "none";
-    }
-}
-
 // Unified forensic timeline: jam episodes, confirmed followers, kind-level tracker
 // alerts and boots, newest-first. (The jam-only /api/jamlog and follower-only
 // /api/threatlog remain as per-feature detail views.)
@@ -699,7 +696,7 @@ static esp_err_t api_events_get(httpd_req_t *req) {
         const evlog_entry_t *e = &log[i];
         cJSON *it = cJSON_CreateObject();
         if (!it) break;
-        cJSON_AddStringToObject(it, "kind", evt_kind_name(e->kind));
+        cJSON_AddStringToObject(it, "kind", evlog_kind_name(e->kind));
         cJSON_AddNumberToObject(it, "boot", e->boot);
         cJSON_AddNumberToObject(it, "uptime_min", e->uptime_min);
         if (s_epoch_offset_s > 0 && e->boot == cur_boot) {
@@ -715,12 +712,12 @@ static esp_err_t api_events_get(httpd_req_t *req) {
                 break;
             case EVLOG_FOLLOWER:
                 cJSON_AddNumberToObject(it, "radio", e->d.follower.radio);
-                cJSON_AddStringToObject(it, "tracker", trk_name(e->d.follower.tracker_kind));
+                cJSON_AddStringToObject(it, "tracker", evlog_tracker_name(e->d.follower.tracker_kind));
                 cJSON_AddNumberToObject(it, "rssi", e->d.follower.rssi);
                 cJSON_AddNumberToObject(it, "minutes", e->d.follower.minutes);
                 break;
             case EVLOG_KIND_ALERT:
-                cJSON_AddStringToObject(it, "tracker", trk_name(e->d.kind_alert.tracker_kind));
+                cJSON_AddStringToObject(it, "tracker", evlog_tracker_name(e->d.kind_alert.tracker_kind));
                 cJSON_AddNumberToObject(it, "present", e->d.kind_alert.present);
                 cJSON_AddNumberToObject(it, "baseline", e->d.kind_alert.baseline);
                 break;
@@ -752,11 +749,11 @@ static esp_err_t api_sentinel_get(httpd_req_t *req) {
     sentinel_get_status(&ss);
     sentinel_spec_t sp;
     bool has_spec = sentinel_get_spec(&sp);
-    lte_cell_rec_t cells[12];
+    static lte_cell_rec_t cells[12];   // server task only, like s_resp
     int nc = sentinel_get_cells(cells, 12);
 
-    char buf[2048];
-    int o = snprintf(buf, sizeof(buf),
+    char *buf = s_resp;
+    int o = snprintf(buf, sizeof(s_resp),
         "{\"connected\":%s,\"lte_ready\":%s,\"lte_anomaly\":%s,"
         "\"mode\":%u,\"xtal_ppb\":%ld,\"temp_c\":%d,\"uptime_s\":%lu,"
         "\"rx_frames\":%lu,\"crc_errors\":%lu,"
@@ -778,26 +775,26 @@ static esp_err_t api_sentinel_get(httpd_req_t *req) {
         ss.selftest.rf_ok?"true":"false", ss.selftest.rid_ok?"true":"false",
         (int)ss.selftest.rssi, (unsigned long)ss.selftest.latency_ms);
     if (has_spec) {
-        o += snprintf(buf + o, sizeof(buf) - o,
+        o += snprintf(buf + o, sizeof(s_resp) - o,
             "{\"center_mhz\":%u,\"bw_mhz\":%u,\"peak_dbm\":%d,\"floor_dbm\":%d,\"bins\":[",
             (unsigned)sp.center_mhz, (unsigned)sp.bw_mhz, (int)sp.peak_dbm, (int)sp.floor_dbm);
-        for (int i = 0; i < sp.nbins && o < (int)sizeof(buf) - 128; i++) {
-            o += snprintf(buf + o, sizeof(buf) - o, "%s%d", i ? "," : "", (int)sp.bins[i]);
+        for (int i = 0; i < sp.nbins && o < (int)sizeof(s_resp) - 128; i++) {
+            o += snprintf(buf + o, sizeof(s_resp) - o, "%s%d", i ? "," : "", (int)sp.bins[i]);
         }
-        o += snprintf(buf + o, sizeof(buf) - o, "]}");
+        o += snprintf(buf + o, sizeof(s_resp) - o, "]}");
     } else {
-        o += snprintf(buf + o, sizeof(buf) - o, "null");
+        o += snprintf(buf + o, sizeof(s_resp) - o, "null");
     }
-    o += snprintf(buf + o, sizeof(buf) - o, ",\"cells\":[");
-    for (int i = 0; i < nc && o < (int)sizeof(buf) - 140; i++) {
-        o += snprintf(buf + o, sizeof(buf) - o,
+    o += snprintf(buf + o, sizeof(s_resp) - o, ",\"cells\":[");
+    for (int i = 0; i < nc && o < (int)sizeof(s_resp) - 140; i++) {
+        o += snprintf(buf + o, sizeof(s_resp) - o,
             "%s{\"band\":%u,\"mhz\":%.1f,\"pci\":%u,\"plmn\":%lu,\"tac\":%u,\"sig\":%.1f,\"snr\":%.1f,\"anom\":%u}",
             i ? "," : "", (unsigned)cells[i].band, cells[i].mhz_x10 / 10.0,
             (unsigned)cells[i].pci, (unsigned long)cells[i].plmn, (unsigned)cells[i].tac,
             cells[i].sig_x10 / 10.0, cells[i].snr_x10 / 10.0, (unsigned)cells[i].anom_flags);
     }
-    if (o > (int)sizeof(buf) - 3) o = (int)sizeof(buf) - 3;
-    o += snprintf(buf + o, sizeof(buf) - o, "]}");
+    if (o > (int)sizeof(s_resp) - 3) o = (int)sizeof(s_resp) - 3;
+    o += snprintf(buf + o, sizeof(s_resp) - o, "]}");
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
 }
@@ -967,8 +964,8 @@ static esp_err_t api_ws_get(httpd_req_t *req) {
 static void ws_push_task(void *arg) {
     (void)arg;
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        if (!srv) break;
+        // webui_stop notifies: end now, while the server still exists.
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000))) break;
         if (s_ws_fds[0] < 0 && s_ws_fds[1] < 0) continue;
 
         sentinel_spec_t sp;
@@ -1007,7 +1004,9 @@ static void ws_push_task(void *arg) {
         };
         for (int i = 0; i < 2; i++) {
             if (s_ws_fds[i] >= 0) {
-                if (httpd_ws_send_frame_async(srv, s_ws_fds[i], &pkt) != ESP_OK) {
+                // A closed socket's number can come back as a plain HTTP client: never send frames into that.
+                if (httpd_ws_get_fd_info(srv, s_ws_fds[i]) != HTTPD_WS_CLIENT_WEBSOCKET ||
+                    httpd_ws_send_frame_async(srv, s_ws_fds[i], &pkt) != ESP_OK) {
                     s_ws_fds[i] = -1;
                 }
             }
@@ -1127,6 +1126,11 @@ void webui_stop(void)
     if (srv == NULL) return;
     ESP_LOGW(TAG, "Stopping Web UI...");
 
+    // The push task uses the server: wait for it to end before the server goes.
+    if (s_ws_task) {
+        xTaskNotifyGive(s_ws_task);
+        while (s_ws_task) vTaskDelay(pdMS_TO_TICKS(20));
+    }
     s_ws_fds[0] = -1;
     s_ws_fds[1] = -1;
     httpd_stop(srv);

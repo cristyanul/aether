@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +48,21 @@ void evlog_append(evlog_t *l, const evlog_entry_t *e);
 // Copy up to `max` entries, newest-first, into out. Returns the number copied.
 int  evlog_read(const evlog_t *l, evlog_entry_t *out, int max);
 int  evlog_count(const evlog_t *l);
+
+// Keeps one kind of event from flooding the log. Start from EVLOG_RATE_INIT.
+typedef struct { uint8_t tokens; uint32_t last_ms; } evlog_rate_t;
+#define EVLOG_RATE_BURST     4
+#define EVLOG_RATE_REFILL_MS 120000u
+#define EVLOG_RATE_INIT      { EVLOG_RATE_BURST, 0 }
+// Bucket of 4, one token back every 120000 ms. False means drop.
+bool evlog_rate_ok(evlog_rate_t *r, uint32_t now_ms);
+
+// Names used in /api/events and events.jsonl.
+const char *evlog_kind_name(uint8_t kind);
+const char *evlog_tracker_name(uint8_t tracker_kind);
+// One JSON object without newline, all fields of the entry's kind, same names as /api/events. SSID bytes outside
+// 0x20..0x7E, quotes and backslashes are written as \u00XX. Returns the length, or -1 when buf is too small.
+int  evlog_format_json(const evlog_entry_t *e, char *buf, size_t n);
 
 #ifdef __cplusplus
 }
