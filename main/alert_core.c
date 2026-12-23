@@ -18,8 +18,9 @@ bool alert_should_send(alert_state_t *s, uint8_t kind, uint32_t now_ms, uint32_t
         s->jam_told = false;
         return told;
     }
-    // Wraparound-safe: (now - (last + cooldown)) < 0 means still cooling down.
-    if (s->sent[kind] && (int32_t)(now_ms - (s->last_ms[kind] + cooldown_ms)) < 0)
+    // The unsigned difference holds across the counter wrap. A signed one would call an alert 25 to 49 days
+    // old one that is still to come.
+    if (s->sent[kind] && now_ms - s->last_ms[kind] < cooldown_ms)
         return false;
     s->sent[kind]    = true;
     s->last_ms[kind] = now_ms;

@@ -56,7 +56,7 @@ void dc_ingest_peer(dc_state_t *s, const uint8_t id[6], uint8_t kind,
     } else {                                        // evict the stalest
         int o = 0;
         for (int i = 1; i < s->npeer; i++)
-            if (s->peer[i].last_ms < s->peer[o].last_ms) o = i;
+            if ((int32_t)(s->peer[i].last_ms - s->peer[o].last_ms) < 0) o = i;
         p = &s->peer[o];
     }
     memset(p, 0, sizeof(*p));
@@ -87,7 +87,7 @@ static dc_dev_t *evict_one(dc_state_t *s)
     for (int i = 1; i < s->ndev; i++) {
         bool keep = evict_last(&s->dev[i]), okeep = evict_last(&s->dev[oldest]);
         if (keep < okeep ||
-            (keep == okeep && s->dev[i].last_seen_ms < s->dev[oldest].last_seen_ms)) oldest = i;
+            (keep == okeep && (int32_t)(s->dev[i].last_seen_ms - s->dev[oldest].last_seen_ms) < 0)) oldest = i;
     }
     for (int i = 0; i < s->ndev; i++) {                 // the slot gets another device
         if (s->dev[i].heir == oldest + 1) s->dev[i].heir = 0;

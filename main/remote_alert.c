@@ -160,9 +160,9 @@ void remote_alert_init(void)
 // push real alerts out.
 static void raise_alert(uint8_t kind, const char *msg)
 {
-    uint32_t now = now_ms();
     bool web = remote_alert_ready();
     lock();
+    uint32_t now = now_ms();   // under the lock: never before the last alert's time
     bool send = kind == ALERT_KIND_COUNT || alert_should_send(&s_alert, kind, now, ALERT_COOLDOWN_MS);
     if (kind == ALERT_KIND_COUNT) {
         for (int i = 0; i < s_queue.n; i++) if (s_queue.q[i].kind == kind) web = false;

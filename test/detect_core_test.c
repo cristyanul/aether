@@ -1343,6 +1343,47 @@ static void test_link_monte_carlo(void) {
     }
 }
 
+// The millisecond counter starts over after 49.7 days. A full table must still give up the record heard longest
+// ago, or every new address takes the slot of the one before it.
+static void test_full_table_across_the_wrap(void) {
+    static dc_state_t s;
+    const uint32_t start = 0u - 600000u;   // the wrap comes 10 minutes after the start
+    dc_init(&s);
+    s.scene_started_ms = start;
+    bool flagged = false;
+    for (uint32_t sec = 0; sec < 3600; sec++) {
+        uint32_t t = start + sec * 1000u;
+        if (sec % 2 == 0) {                 // people passing by, a new one every 2 s
+            dc_sighting_t p = mk(0, -65, DC_RADIO_BLE);
+            p.id[3] = (uint8_t)(sec >> 9); p.id[4] = (uint8_t)(sec >> 1);
+            dc_ingest(&s, &p, t);
+        }
+        dc_sighting_t f = mk(1, -60, DC_RADIO_BLE);
+        if (sec >= 1800 && sec % 5 == 0) dc_ingest(&s, &f, t);
+        if (dc_due_scene(&s, t)) dc_scene_tick(&s, t);
+        dc_score(&s, t);
+        dc_threat_t th[16];
+        int n = dc_threats(&s, th, 16);
+        for (int i = 0; i < n; i++) flagged = flagged || memcmp(th[i].id, f.id, 6) == 0;
+    }
+    CHECK(s.ndev == DC_MAX_DEVICES);
+    CHECK(flagged);
+
+    // The same for the reports of other Aethers.
+    dc_init(&s);
+    uint8_t id[6] = {0};
+    for (int i = 0; i <= DC_PEER_MAX; i++) {
+        id[5] = (uint8_t)i;
+        dc_ingest_peer(&s, id, 0, 0, -60, 0u - 1000u + (uint32_t)i * 2000u / DC_PEER_MAX);
+    }
+    bool first = false, last = false;
+    for (int i = 0; i < s.npeer; i++) {
+        first = first || s.peer[i].id[5] == 0;
+        last = last || s.peer[i].id[5] == DC_PEER_MAX - 1;
+    }
+    CHECK(s.npeer == DC_PEER_MAX && !first && last);
+}
+
 // The web page holds learning windows (window_hold.h).
 static void test_a_learning_window_stands_still(void) {
     CHECK(window_held(180000, 10000, 70000) == 240000);    // open: moves by the time that passed
@@ -1353,6 +1394,7 @@ static void test_a_learning_window_stands_still(void) {
 
 int main(void) {
     test_a_learning_window_stands_still();
+    test_full_table_across_the_wrap();
     test_undo_keeps_flag_down_a_chain();
     test_two_undos_do_not_subtract_twice();
     test_ingest_adds_and_updates();

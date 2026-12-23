@@ -25,6 +25,19 @@ static void test_after_cooldown_passes(void) {
     CHECK(alert_should_send(&s, ALERT_FOLLOWER, 61001, 60000));   // past cooldown
 }
 
+static void test_days_after_the_last(void) {
+    static const uint32_t days[] = { 1, 20, 25, 30, 40, 49, 50 };   // the counter wraps after 49.7
+    for (int i = 0; i < 7; i++) {
+        alert_state_t s; alert_init(&s);
+        CHECK(alert_should_send(&s, ALERT_FOLLOWER, 1000, 60000));
+        CHECK(alert_should_send(&s, ALERT_FOLLOWER, 1000u + (uint32_t)(days[i] * 86400000ull), 60000));
+    }
+    alert_state_t s; alert_init(&s);
+    CHECK(alert_should_send(&s, ALERT_FOLLOWER, 0u - 30000u, 60000));
+    CHECK(!alert_should_send(&s, ALERT_FOLLOWER, 29999, 60000));   // the wrap inside the cooldown
+    CHECK(alert_should_send(&s, ALERT_FOLLOWER, 30000, 60000));
+}
+
 static void test_kinds_independent(void) {
     alert_state_t s; alert_init(&s);
     CHECK(alert_should_send(&s, ALERT_FOLLOWER, 1000, 60000));
@@ -486,6 +499,7 @@ int main(void) {
     test_first_send_passes();
     test_cooldown_blocks();
     test_after_cooldown_passes();
+    test_days_after_the_last();
     test_kinds_independent();
     test_format_sanity();
     test_cell_kind_independent();
