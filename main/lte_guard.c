@@ -467,7 +467,7 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
     float all = 0, gone_weight = 0, gone_evidence = 0;   // over the reference cells
     float fresh_gone = 0;   // of those, gone only lately
     float mate = 0;   // weight of the heaviest non-baseline reference cell heard now
-    int16_t ref_sig = INT16_MIN;
+    int16_t ref_sig = INT16_MIN, any_sig = INT16_MIN;
     for (int i = 0; i < s->ncells; i++) {
         lte_cell_rec_t *r = &s->cells[i];
         nseen += r->seen;
@@ -495,10 +495,12 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
             if (missed <= LTE_RECENT_SCANS || !is_gone(missed - LTE_RECENT_SCANS, w)) fresh_gone += w;
         }
         // A flagged cell or a suspect is no measure for the next one, unless the baseline has it.
-        if (!r->hopped && (r->baseline || !(r->anom_flags || is_suspect(s, r))) && r->sig_x10 > ref_sig) {
+        if (!r->hopped && (r->baseline || !(r->anom_flags || is_suspect(s, r) || find_told(s, r))) && r->sig_x10 > ref_sig) {
             ref_sig = r->sig_x10;
         }
+        if (!r->hopped && r->sig_x10 > any_sig) any_sig = r->sig_x10;
     }
+    if (ref_sig == INT16_MIN) ref_sig = any_sig;   // only flagged ones left: better than no measure
     if (nseen == 0) {   // an empty scan says nothing about where we are
         recompute_summary(s);
         return 0;

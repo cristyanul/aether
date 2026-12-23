@@ -1566,19 +1566,43 @@ static void test_told_two_at_once(void)
     assert(flag_again(&s, &k, 50, -300) == LTE_ANOM_STRONG_UNKNOWN);
 }
 
-// With every reference cell flagged there is nothing left to be stronger than.
+// With every reference cell flagged those are the measure: a weaker cell is not strong, one 15 dB above is.
 static void test_no_measure(void)
 {
-    lte_state_t s;
-    int k = settle(&s);
-    for (int i = 0; i < s.ncells; i++) {
-        s.cells[i].baseline = false;
-        s.cells[i].anom_flags = LTE_ANOM_FOLLOWING_CELL;
-        s.cells[i].raised_ms[2] = scan_t(k);
+    for (int strong = 0; strong < 2; strong++) {
+        lte_state_t s;
+        int k = settle(&s);
+        for (int i = 0; i < s.ncells; i++) {
+            s.cells[i].baseline = false;
+            s.cells[i].anom_flags = LTE_ANOM_FOLLOWING_CELL;
+            s.cells[i].raised_ms[2] = scan_t(k);
+        }
+        uint8_t got = 0;
+        for (int j = 0; j < 2; j++, k++) {
+            see(&s, 50, 100, strong ? -300 : -900, scan_t(k));
+            got |= scan_place(&s, k, 1, 6, 100);
+        }
+        assert(got == (strong ? LTE_ANOM_STRONG_UNKNOWN : 0));
     }
-    for (int j = 0; j < 2; j++, k++) {
-        see(&s, 50, 100, -900, scan_t(k));
-        assert(scan_place(&s, k, 1, 6, 100) == 0);
+}
+
+// Away from home a reported fake stays on the air. Until it is forgotten, 6 hours after its alarm, it is no
+// measure for a second one that is hardly stronger.
+static void test_second_fake_away(void)
+{
+    for (int hours = 0; hours <= 7; hours++) {
+        lte_state_t s;
+        int k = settle(&s);
+        for (int i = 0; i < s.ncells; i++) s.cells[i].baseline = false;
+        for (int j = 0; j < 25; j++, k++) scan_place(&s, k, 1, 6, 100);   // a first look at every carrier is over
+        assert(flag_again(&s, &k, 50, -300) == LTE_ANOM_STRONG_UNKNOWN && s.nsuspects == 0);
+        uint8_t got = 0;
+        for (int j = 0; j < hours * 20 + 2; j++, k++) {
+            see(&s, 50, 100, -300, scan_t(k));
+            if (j >= hours * 20) see(&s, 51, 100, -250, scan_t(k));
+            got |= scan_place(&s, k, 1, 6, 100);
+        }
+        assert(got == (hours < 6 ? LTE_ANOM_STRONG_UNKNOWN : 0));
     }
 }
 
@@ -1814,6 +1838,7 @@ int main(void)
     test_told_two_at_once();
     test_told_expires();
     test_told_following();
+    test_second_fake_away();
     test_no_measure();
     test_baseline_measures();
     sim_fake_misses_scans(95);
