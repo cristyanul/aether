@@ -112,7 +112,7 @@ False alarms are possible:
 
 The S3's levels are not calibrated in dBm, and the thresholds for them are guesses until tried.
 
-With Wi-Fi decoys switched off, the Wi-Fi receiver stays on one channel. Floods and false access points on other channels are not found.
+The Wi-Fi receiver hears one channel at a time. It changes the channel all the time, also with Wi-Fi decoys switched off, and is on 1, 6 and 11 most of the time. A short flood on another channel can be missed (simulation of the channel changes, `test/decoys_wifi_test.c`).
 
 Switching jam detection off during an alarm sends no "ended" alert.
 

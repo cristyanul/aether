@@ -59,6 +59,12 @@ run pcaprng test/pcap_ring_test.c    main/pcap_ring.c
 run spec    -O2 -Wframe-larger-than=2048 test/spec_core_test.c main/spec_core.c
 run sdrtx   test/sdr_tx_core_test.c  main/sdr_tx_core.c main/cfo_core.c
 run owndec  test/own_decoys_test.c   main/own_decoys.c
+mkdir -p "$OUT/idf/freertos" "$OUT/idf/soc"
+for h in freertos/FreeRTOS freertos/task esp_log esp_random esp_wifi esp_netif esp_event esp_err sdkconfig soc/soc_caps; do
+    : >"$OUT/idf/$h.h"   # the test itself declares what the Wi-Fi task calls
+done
+run decwifi -I"$OUT/idf" test/decoys_wifi_test.c main/decoys_awdl.c main/persona.c main/swarm_plan.c \
+    main/chan_plan.c main/airtime_arb.c
 run ltesch  test/lte_sched_test.c    sentinel_s3/main/lte_sched.c
 run ltescg  -O2 test/lte_scan_guard_test.c sentinel_s3/main/lte_sched.c main/lte_guard.c main/sentinel_proto.c   # weeks of simulated scans
 

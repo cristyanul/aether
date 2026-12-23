@@ -329,21 +329,6 @@ static void task_wifi(void *arg) {
 
     for (;;) {
         const aether_cfg_t *cfg = config_get();
-        if (!cfg->wifi_enabled) {
-            s_rate = 0;
-            // Nothing else changes the channel now, and the alert network must be heard before it is joined.
-            // 300 ms in every 2 s: each second still hears `home`, where the jam detector learned its quiet
-            // level. 0: the sniffer is there; a session or the web UI may delay the way back.
-            static uint8_t home;
-            wifi_second_chan_t second;
-            if (!s_paused && !home && remote_alert_listening() && esp_wifi_get_channel(&home, &second) == ESP_OK) {
-                esp_wifi_set_channel(sweep_channel(), WIFI_SECOND_CHAN_NONE);
-                vTaskDelay(pdMS_TO_TICKS(300));
-            }
-            if (!s_paused && home && esp_wifi_set_channel(home, WIFI_SECOND_CHAN_NONE) == ESP_OK) home = 0;
-            vTaskDelay(pdMS_TO_TICKS(1700));
-            continue;
-        }
         if (s_paused) {                      // Wi-Fi mode switch in progress — keep off the radio
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
@@ -361,7 +346,8 @@ static void task_wifi(void *arg) {
                                                       detector_alert(),
                                                       sentinel_lte_anomaly(),
                                                       world_sensor_drone_active());
-        bool can_tx = ab.allow_tx && !ab.pause_nonessential_tx;
+        // Decoys switched off sends nothing, but the sniffer rides the hopping all the same.
+        bool can_tx = cfg->wifi_enabled && ab.allow_tx && !ab.pause_nonessential_tx;
 
         // ---- Swarm rendezvous ----
         // Park briefly on the shared channel to announce one of our virtual
@@ -416,7 +402,7 @@ static void task_wifi(void *arg) {
             sent = 0;
             awdl_sent = 0;
             t0 = now;
-            // Silent Sensor / pause mode: keep hopping channels gently for passive
+            // Silent Sensor / pause mode / decoys off: keep hopping channels gently for passive
             // beacon / RemoteID / Evil-Twin sniffing without emitting any TX.
             if (!ap_active) {
                 esp_wifi_set_channel(coverage_channel(cfg), WIFI_SECOND_CHAN_NONE);
