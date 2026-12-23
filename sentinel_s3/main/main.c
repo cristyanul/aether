@@ -382,6 +382,8 @@ static void run_lte_scan(void)
                 }
                 s_xtal_ppb = ppb;
                 (void)esp_sdr_set_freq_corr_ppb(ppb);
+                // Before any CFO measured with it: the C6 would shift such a value a second time.
+                send_hb();
                 ESP_LOGI(TAG, "Crystal calibrated: %ld ppb", (long)ppb);
             }
         }

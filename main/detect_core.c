@@ -9,6 +9,9 @@
 #define LINK_OVERLAP_MS  5000      // heard together this long: two devices
 #define LINK_GAP_MS      120000
 #define LINK_RSSI_DB     15
+#define LINK_SIGMA_HZ    300       // a noisier offset would let almost anything match
+#define LINK_TRUST_GAP_MS 30000    // trust follows only an address that changed this quickly
+#define TRUST_FLAGS      (DC_F_ALLOW | DC_F_KEEP | DC_F_DENY)
 
 void dc_init(dc_state_t *s)
 {
@@ -65,20 +68,27 @@ dc_dev_t *dc_find(dc_state_t *s, const uint8_t id[6])
     return NULL;
 }
 
-static int evict_rank(const dc_dev_t *d)
+static int evict_rank(const dc_state_t *s, const dc_dev_t *d)
 {
-    return d->superseded ? 0 : (d->flags & DC_F_KEEP) ? 2 : 1;
+    // A spent record whose session trust moved on is only the way back: it goes first.
+    const uint8_t moved = DC_F_INHERITED | DC_F_KEEP;
+    bool handed = d->heir && (s->dev[d->heir - 1].flags & moved) == moved;
+    if ((d->flags & DC_F_KEEP) && !handed) return 2;
+    return d->superseded ? 0 : 1;
 }
 
 // Evict the stalest record (oldest last_seen) to make room. A spent record goes
-// first, a DC_F_KEEP one only when nothing else is left.
+// first, one that alone holds the user's session trust only when nothing else is left.
 static dc_dev_t *evict_one(dc_state_t *s)
 {
     int oldest = 0;
     for (int i = 1; i < s->ndev; i++) {
-        int rank = evict_rank(&s->dev[i]), orank = evict_rank(&s->dev[oldest]);
+        int rank = evict_rank(s, &s->dev[i]), orank = evict_rank(s, &s->dev[oldest]);
         if (rank < orank ||
             (rank == orank && s->dev[i].last_seen_ms < s->dev[oldest].last_seen_ms)) oldest = i;
+    }
+    for (int i = 0; i < s->ndev; i++) {                 // the slot gets another device
+        if (s->dev[i].heir == oldest + 1) s->dev[i].heir = 0;
     }
     return &s->dev[oldest];
 }
@@ -122,6 +132,27 @@ static void learn_store(dc_state_t *s, const uint8_t id[6])
     s->allow_learned = true;
 }
 
+// o's address is heard again, so it did not change: o is itself again, and the
+// records that followed it lose what came to them through the link.
+static void unlink_heirs(dc_state_t *s, dc_dev_t *o, uint32_t now_ms)
+{
+    bool inherited = true;
+    for (int h = o->heir; h; h = s->dev[h - 1].heir) {
+        dc_dev_t *w = &s->dev[h - 1];
+        // Trust stops coming from o at the first record the user decided about.
+        inherited = inherited && (w->flags & DC_F_INHERITED);
+        if (inherited) {
+            w->flags &= (uint8_t)~(TRUST_FLAGS | DC_F_INHERITED);
+            if (allow_index(s, w->id) >= 0) w->flags |= DC_F_ALLOW;
+        }
+        w->scenes_survived = w->scenes_survived > o->scenes_survived
+                           ? (uint8_t)(w->scenes_survived - o->scenes_survived) : 0;
+        w->first_seen_ms = now_ms;
+    }
+    o->heir       = 0;
+    o->superseded = false;
+}
+
 void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
 {
     dc_dev_t *d = dc_find(s, sg->id);
@@ -142,10 +173,7 @@ void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
         d->first_seen_ms = now_ms;
         if (allow_index(s, sg->id) >= 0) d->flags |= DC_F_ALLOW;
     } else if (d->superseded) {
-        // A changed address never comes back, so this one was not replaced after
-        // all. Left spent, a wrong link would hide the device for good.
-        d->superseded = false;
-        if (allow_index(s, sg->id) >= 0) d->flags |= DC_F_ALLOW;
+        unlink_heirs(s, d, now_ms);
     }
     // EWMA proximity: ewma += (rssi - ewma)/4
     d->rssi_ewma = (int8_t)(d->rssi_ewma + (sg->rssi - d->rssi_ewma) / 4);
@@ -196,7 +224,7 @@ void dc_scene_tick(dc_state_t *s, uint32_t now_ms)
             dc_dev_t *d = &s->dev[i];
             if (d->in_prev_scene && d->in_curr_scene) {
                 if (d->scenes_survived < 0xFF) d->scenes_survived++;
-            } else if (!d->in_curr_scene && d->scenes_survived > 0) {
+            } else if (!d->in_curr_scene && !d->superseded && d->scenes_survived > 0) {
                 d->scenes_survived--; // decay devices that dropped out
             }
         }
@@ -256,12 +284,12 @@ dc_allow_result_t dc_allow(dc_state_t *s, const uint8_t id[6], bool on)
     dc_dev_t *d = dc_find(s, id);
     int i = allow_index(s, id);
     if (!on) {
-        if (d) d->flags = (uint8_t)((d->flags & ~(DC_F_ALLOW | DC_F_KEEP)) | DC_F_DENY);
+        if (d) d->flags = (uint8_t)((d->flags & ~(DC_F_ALLOW | DC_F_KEEP | DC_F_INHERITED)) | DC_F_DENY);
         if (i >= 0) allow_remove(s, i);
         return DC_ALLOW_OK;
     }
     if (d && d->rotating) {
-        d->flags = (uint8_t)((d->flags & ~DC_F_DENY) | DC_F_ALLOW | DC_F_KEEP);
+        d->flags = (uint8_t)((d->flags & ~(DC_F_DENY | DC_F_INHERITED)) | DC_F_ALLOW | DC_F_KEEP);
         return DC_ALLOW_SESSION;
     }
     if (i >= 0) {
@@ -274,7 +302,7 @@ dc_allow_result_t dc_allow(dc_state_t *s, const uint8_t id[6], bool on)
         }
         allow_append(s, id, 1);
     }
-    if (d) d->flags = (uint8_t)((d->flags & ~DC_F_DENY) | DC_F_ALLOW);
+    if (d) d->flags = (uint8_t)((d->flags & ~(DC_F_DENY | DC_F_INHERITED)) | DC_F_ALLOW);
     return DC_ALLOW_OK;
 }
 
@@ -381,6 +409,7 @@ int dc_radar(const dc_state_t *s, dc_radar_t *out, int max)
     for (int i = 0; i < s->ndev && n < max; i++) {
         const dc_dev_t *d = &s->dev[i];
         uint8_t cat;
+        if (d->superseded) continue;       // keeps its trust, but is not around
         if (d->flags & DC_F_THREAT)     cat = DC_CAT_THREAT;
         else if (d->flags & DC_F_ALLOW) cat = DC_CAT_TRUSTED;
         else continue;
@@ -449,12 +478,16 @@ void dc_shift_cfo(dc_state_t *s, int32_t delta_ppb)
 // d is o under a new address.
 static void take_over(dc_state_t *s, dc_dev_t *d, dc_dev_t *o)
 {
-    const uint8_t trust = DC_F_ALLOW | DC_F_KEEP | DC_F_DENY;
+    // A wrong suspicion link costs a false alarm, a wrong trust link hides a
+    // follower: trust needs two changing addresses and a quick change.
+    bool quick = d->rotating && o->rotating &&
+                 (int32_t)(d->first_seen_ms - o->last_seen_ms) <= LINK_TRUST_GAP_MS;
+    uint8_t handed = o->flags & (quick ? TRUST_FLAGS : DC_F_DENY);
     // What the user already decided about the new address wins. Learning is no decision.
     int i = allow_index(s, d->id);
     bool decided = (d->flags & (DC_F_KEEP | DC_F_DENY)) || (i >= 0 && s->allow[i].user);
-    if (!decided && (o->flags & trust)) {
-        d->flags = (uint8_t)((d->flags & ~trust) | (o->flags & trust));
+    if (!decided && handed) {
+        d->flags = (uint8_t)((d->flags & ~TRUST_FLAGS) | handed | DC_F_INHERITED);
     }
     d->flags |= DC_F_LINKED;
     if (o->scenes_survived > d->scenes_survived) d->scenes_survived = o->scenes_survived;
@@ -462,10 +495,38 @@ static void take_over(dc_state_t *s, dc_dev_t *d, dc_dev_t *o)
     d->in_prev_scene |= o->in_prev_scene;   // one device: counted once, and as having stayed
     d->in_curr_scene |= o->in_curr_scene;
 
-    o->flags &= (uint8_t)~(trust | DC_F_THREAT);
-    o->scenes_survived = 0;
+    // o keeps its scenes and trust, out of sight: its own again if it is heard after all.
+    o->flags &= (uint8_t)~DC_F_THREAT;
     o->in_prev_scene = o->in_curr_scene = 0;
     o->superseded = true;
+    o->heir = (uint8_t)(d - s->dev + 1);
+}
+
+// An offset good enough to link by, on a record that is not spent.
+static bool linkable(const dc_dev_t *d)
+{
+    return d->has_cfo && d->cfo_sigma_hz <= LINK_SIGMA_HZ && !d->superseded;
+}
+
+// A new address that has not taken one over yet.
+static bool unlinked_new(const dc_dev_t *d, uint32_t now_ms)
+{
+    return linkable(d) && !(d->flags & DC_F_LINKED) && now_ms - d->first_seen_ms <= LINK_NEW_MS;
+}
+
+// May d be the device of o under a later address?
+static bool may_follow(const dc_dev_t *d, const dc_dev_t *o, uint32_t now_ms)
+{
+    if (d == o || !linkable(o) || o->radio != d->radio || o->tracker_kind != d->tracker_kind) return false;
+    if (now_ms - o->last_seen_ms < LINK_SILENT_MS) return false;
+    int32_t gap = (int32_t)(d->first_seen_ms - o->last_seen_ms);
+    if (gap <= -LINK_OVERLAP_MS || gap > LINK_GAP_MS) return false;
+    if (abs(d->rssi_ewma - o->rssi_ewma) > LINK_RSSI_DB) return false;
+    // Three sigma of both readings and of the drift with temperature: 100 Hz + 2 Hz/s.
+    int64_t diff  = (int64_t)d->cfo_hz - o->cfo_hz;
+    int64_t sd    = d->cfo_sigma_hz, so = o->cfo_sigma_hz;
+    int64_t drift = 100 + (gap > 0 ? gap / 500 : 0);
+    return diff * diff <= 9 * (sd * sd + so * so + drift * drift);
 }
 
 bool dc_ingest_cfo(dc_state_t *s, dc_radio_t radio, const uint8_t id[6],
@@ -488,25 +549,20 @@ bool dc_ingest_cfo(dc_state_t *s, dc_radio_t radio, const uint8_t id[6],
     d->cfo_sigma_hz = sigma > CFO_SIGMA_MIN_HZ ? (uint16_t)lroundf(sigma) : CFO_SIGMA_MIN_HZ;
     d->has_cfo      = true;
 
-    if ((d->flags & DC_F_LINKED) || d->superseded || now_ms - d->first_seen_ms > LINK_NEW_MS) return false;
+    if (d->radio != (uint8_t)radio || !unlinked_new(d, now_ms)) return false;
 
     dc_dev_t *o = NULL;
     for (int i = 0; i < s->ndev; i++) {
-        dc_dev_t *c = &s->dev[i];
-        if (c == d || !c->has_cfo || c->superseded || c->radio != (uint8_t)radio) continue;
-        if (now_ms - c->last_seen_ms < LINK_SILENT_MS) continue;
-        int32_t gap = (int32_t)(d->first_seen_ms - c->last_seen_ms);
-        if (gap <= -LINK_OVERLAP_MS || gap > LINK_GAP_MS) continue;
-        if (abs(d->rssi_ewma - c->rssi_ewma) > LINK_RSSI_DB) continue;
-        // Three sigma of both readings and of the drift with temperature: 100 Hz + 2 Hz/s.
-        int64_t diff  = (int64_t)d->cfo_hz - c->cfo_hz;
-        int64_t sd    = d->cfo_sigma_hz, sc = c->cfo_sigma_hz;
-        int64_t drift = 100 + (gap > 0 ? gap / 500 : 0);
-        if (diff * diff > 9 * (sd * sd + sc * sc + drift * drift)) continue;
+        if (!may_follow(d, &s->dev[i], now_ms)) continue;
         if (o) return false;          // two could be it: link neither
-        o = c;
+        o = &s->dev[i];
     }
     if (!o) return false;
+    for (int i = 0; i < s->ndev; i++) {
+        const dc_dev_t *n = &s->dev[i];
+        // Another new address could be o as well: nothing links until a later report tells.
+        if (n != d && unlinked_new(n, now_ms) && may_follow(n, o, now_ms)) return false;
+    }
     take_over(s, d, o);
     return true;
 }

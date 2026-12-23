@@ -20,6 +20,7 @@ typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE
 #define DC_F_KEEP    0x04u   // user-trusted rotating address: the trust lives only in this record
 #define DC_F_DENY    0x08u   // user removed trust: learning skips this record
 #define DC_F_LINKED  0x10u   // has taken over an earlier address: it takes over only one
+#define DC_F_INHERITED 0x20u // ALLOW, KEEP or DENY came through that link, not from the user
 
 // One stored trust-list entry. Also the NVS layout.
 typedef struct { uint8_t id[6]; uint8_t user; } dc_allow_ent_t;   // user 1 = the user tapped Trust
@@ -38,6 +39,7 @@ typedef struct {
 typedef struct {
     uint8_t  id[6];
     uint8_t  radio;
+    uint8_t  heir;            // superseded only: 1 + the slot that took over, 0 if none
     uint16_t fp;
     uint8_t  tracker_kind;
     int8_t   rssi_ewma;
@@ -192,9 +194,10 @@ void dc_ingest_peer(dc_state_t *s, const uint8_t id[6], uint8_t kind,
 void dc_hint_macro_move(dc_state_t *s);
 
 // Attach a Carrier Frequency Offset measurement (from the S3 SDR Sentinel) to a
-// device. A device that is new and matches exactly one that just went silent is
-// the same one under a changed address: it takes over that record's history and
-// the user's trust decision. True when this report made such a link.
+// device. A new device and one that just went silent are linked as one device
+// under a changed address when neither has another possible partner. The new one
+// takes over the history and removed trust; trust itself only after a quick
+// change between rotating addresses. True when this report made such a link.
 bool dc_ingest_cfo(dc_state_t *s, dc_radio_t radio, const uint8_t id[6],
                    int32_t cfo_hz, uint16_t sigma_hz, uint32_t now_ms);
 

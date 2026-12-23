@@ -394,7 +394,7 @@ static void test_cfo_relinks_rotated_mac(void) {
     dc_ingest(&s, &new_dev, 16000);
     dc_ingest_cfo(&s, DC_RADIO_WIFI, new_dev.id, -1300, 40, 16000);
     CHECK(dc_find(&s, new_dev.id)->scenes_survived == 2);
-    CHECK(dc_find(&s, old_dev.id)->scenes_survived == 0);
+    CHECK(dc_find(&s, old_dev.id)->superseded);
 }
 
 // The S3 sends AA:BB:.. and the C6 sniffer stores NimBLE order: a CFO report must find that device.
@@ -656,6 +656,20 @@ static bool relink(int32_t diff, uint32_t t0, int32_t gap) {
     return dc_ingest_cfo(&s, DC_RADIO_BLE, x.id, -1000 + diff, 40, t0 + (uint32_t)(gap < 10000 ? 10000 : gap));
 }
 
+static const uint8_t *b_id(uint8_t n) {
+    static uint8_t id[6];
+    dc_sighting_t x = mk(n, 0, DC_RADIO_BLE);
+    memcpy(id, x.id, 6);
+    return id;
+}
+static bool on_radar(dc_state_t *s, const uint8_t id[6]) {
+    dc_radar_t r[DC_MAX_DEVICES];
+    int n = dc_radar(s, r, DC_MAX_DEVICES);
+    for (int i = 0; i < n; i++)
+        if (memcmp(r[i].id, id, 6) == 0) return true;
+    return false;
+}
+
 static void test_link_gate(void) {
     CHECK(relink(150, 1000, 2000));
     CHECK(relink(-150, 1000, 2000));
@@ -732,8 +746,9 @@ static void test_link_moves_user_decision(void) {
     CHECK(dc_allow(&s, a.id, true) == DC_ALLOW_SESSION);
     CHECK(heard(&s, 2, -1000, 20000));
     CHECK((dev(&s, 2)->flags & (DC_F_ALLOW | DC_F_KEEP)) == (DC_F_ALLOW | DC_F_KEEP));
-    CHECK(!(dev(&s, 1)->flags & (DC_F_ALLOW | DC_F_KEEP | DC_F_THREAT)));
-    CHECK(dev(&s, 1)->superseded && dev(&s, 1)->scenes_survived == 0);
+    CHECK(!(dev(&s, 1)->flags & DC_F_THREAT));
+    CHECK(dev(&s, 1)->superseded);
+    CHECK(on_radar(&s, b_id(2)) && !on_radar(&s, a.id));
     CHECK(s.nallow == 0);
 
     dc_init(&s);                                         // removed trust, during a learning window
@@ -770,7 +785,7 @@ static void test_link_moves_user_decision(void) {
     static dc_allow_ent_t before[DC_ALLOW_MAX];
     memcpy(before, s.allow, sizeof(before));
     CHECK(heard(&s, 2, -1000, 20000));
-    CHECK(trusted(&s, b.id));
+    CHECK(!trusted(&s, b.id));                           // a fixed address does not change
     CHECK(s.nallow == 1 && !s.allow_learned && memcmp(before, s.allow, sizeof(before)) == 0);
 }
 
@@ -798,15 +813,6 @@ static void test_superseded_record(void) {
     dc_ingest(&s, &more, 31000);
     CHECK(!dev(&s, 1));
     CHECK(dc_find(&s, first.id) != NULL);
-
-    // an address that is heard again did not change after all
-    dc_init(&s);
-    dc_ingest(&s, &a, 1000);
-    dc_ingest_cfo(&s, DC_RADIO_BLE, a.id, -1000, 40, 1000);
-    dc_allow(&s, a.id, true);
-    CHECK(heard(&s, 2, -1000, 20000));
-    dc_ingest(&s, &a, 25000);
-    CHECK(!dev(&s, 1)->superseded && trusted(&s, a.id) && dev(&s, 1)->in_curr_scene);
 }
 
 // One 30 s scene: the given address and two strangers nobody has seen before.
@@ -857,6 +863,147 @@ static void test_cfo_shift_on_recalibration(void) {
     CHECK(dev(&s, 2)->cfo_hz == 29400);
 }
 
+// A tag's history never comes from a phone's.
+static void test_link_needs_same_kind(void) {
+    static dc_state_t s; dc_init(&s);
+    heard(&s, 1, -1000, 1000);
+    dc_sighting_t x = mk(2, -55, DC_RADIO_BLE); x.tracker_kind = DC_TRK_APPLE_FINDMY;
+    dc_ingest(&s, &x, 3000);
+    CHECK(!dc_ingest_cfo(&s, DC_RADIO_BLE, x.id, -1000, 40, 20000));
+    dc_sighting_t y = mk(3, -55, DC_RADIO_BLE); y.tracker_kind = DC_TRK_APPLE_FINDMY;
+    dc_ingest(&s, &y, 40000);                             // tag 2 gone, tag 3 is new
+    CHECK(dc_ingest_cfo(&s, DC_RADIO_BLE, y.id, -1000, 40, 40000));
+    CHECK(dev(&s, 2)->superseded && !dev(&s, 1)->superseded);
+}
+
+// Old address 1 (session-trusted or denied), new address 2 heard `gap` ms later.
+static void hand_over(dc_state_t *s, bool trust, uint8_t old_rot, uint8_t new_rot, uint32_t gap) {
+    dc_init(s);
+    dc_sighting_t o = mk(1, -55, DC_RADIO_BLE); o.rotating = old_rot;
+    dc_ingest(s, &o, 1000);
+    dc_ingest_cfo(s, DC_RADIO_BLE, o.id, -1000, 40, 1000);
+    dc_allow(s, o.id, true);
+    if (!trust) dc_allow(s, o.id, false);
+    dc_find(s, o.id)->scenes_survived = 2;
+    dc_sighting_t n = mk(2, -55, DC_RADIO_BLE); n.rotating = new_rot;
+    dc_ingest(s, &n, 1000 + gap);
+    CHECK(dc_ingest_cfo(s, DC_RADIO_BLE, n.id, -1000, 40, 11000 + gap));
+    CHECK(dev(s, 2)->scenes_survived == 2 && dev(s, 2)->first_seen_ms == 1000);
+}
+
+static void test_trust_needs_a_quick_change_of_a_changing_address(void) {
+    static dc_state_t s;
+    const uint8_t both = DC_F_ALLOW | DC_F_KEEP;
+    hand_over(&s, true, 1, 1, 30000);
+    CHECK((dev(&s, 2)->flags & both) == both);
+    hand_over(&s, true, 1, 1, 30001);
+    CHECK(!(dev(&s, 2)->flags & both));
+    CHECK(dev(&s, 1)->flags & DC_F_KEEP);                 // the trust stays where it was
+    hand_over(&s, true, 0, 1, 2000);
+    CHECK(!(dev(&s, 2)->flags & both));
+    hand_over(&s, true, 1, 0, 2000);
+    CHECK(!(dev(&s, 2)->flags & both));
+    hand_over(&s, false, 0, 0, 60000);                    // removed trust is suspicion: it always moves
+    CHECK(dev(&s, 2)->flags & DC_F_DENY);
+}
+
+static void test_ambiguity_on_both_sides(void) {
+    static dc_state_t s; dc_init(&s);
+    heard(&s, 1, -1000, 1000);
+    heard(&s, 2, -1100, 2000);
+    heard(&s, 3, -900, 2000);                             // both new ones could be 1
+    CHECK(!dc_ingest_cfo(&s, DC_RADIO_BLE, b_id(2), -1100, 40, 15000));
+    CHECK(!dc_ingest_cfo(&s, DC_RADIO_BLE, b_id(3), -900, 40, 15000));
+    CHECK(!dev(&s, 1)->superseded);
+    for (uint32_t t = 16000; t < 20000; t += 1000) dc_ingest_cfo(&s, DC_RADIO_BLE, b_id(3), 3000, 40, t);
+    CHECK(dc_ingest_cfo(&s, DC_RADIO_BLE, b_id(2), -1100, 40, 21000));   // a later report decides
+    CHECK(dev(&s, 1)->superseded);
+}
+
+static void test_noisy_reading_does_not_link(void) {
+    static dc_state_t s; dc_init(&s);
+    dc_sighting_t o = mk(1, -55, DC_RADIO_BLE), n = mk(2, -55, DC_RADIO_BLE);
+    dc_ingest(&s, &o, 1000);
+    dc_ingest_cfo(&s, DC_RADIO_BLE, o.id, -1000, 301, 1000);  // too noisy to be a candidate
+    dc_ingest(&s, &n, 3000);
+    CHECK(!dc_ingest_cfo(&s, DC_RADIO_BLE, n.id, -1000, 40, 20000));
+    dc_ingest_cfo(&s, DC_RADIO_BLE, o.id, -1000, 40, 4000);   // fusion brings it under 300
+    CHECK(dc_ingest_cfo(&s, DC_RADIO_BLE, n.id, -1000, 40, 20000));
+
+    dc_init(&s);                                              // nor does a noisy new one link
+    heard(&s, 1, -1000, 1000);
+    dc_ingest(&s, &n, 3000);
+    CHECK(!dc_ingest_cfo(&s, DC_RADIO_BLE, n.id, -1000, 301, 20000));
+    CHECK(dc_ingest_cfo(&s, DC_RADIO_BLE, n.id, -1000, 300, 20000));  // fused: under 300
+}
+
+// The old address is heard again: the link was wrong and is taken back.
+static void test_revival_takes_the_link_back(void) {
+    static dc_state_t s; dc_init(&s);
+    dc_sighting_t a = mk(1, -55, DC_RADIO_BLE); a.rotating = 1;
+    const uint8_t both = DC_F_ALLOW | DC_F_KEEP;
+    heard(&s, 1, -1000, 1000);
+    dc_allow(&s, a.id, true);
+    dev(&s, 1)->scenes_survived = 2;
+    CHECK(heard(&s, 2, -1000, 20000));
+    dev(&s, 2)->scenes_survived++;                        // its own, since the link
+    dc_ingest(&s, &a, 25000);
+    CHECK(!dev(&s, 1)->superseded && (dev(&s, 1)->flags & both) == both);
+    CHECK(dev(&s, 1)->scenes_survived == 2 && dev(&s, 1)->in_curr_scene);
+    CHECK(!(dev(&s, 2)->flags & both));
+    CHECK(dev(&s, 2)->scenes_survived == 1 && dev(&s, 2)->first_seen_ms == 25000);
+    dev(&s, 2)->scenes_survived = s.persist_scenes;
+    dc_score(&s, 26000);
+    CHECK(dev(&s, 2)->flags & DC_F_THREAT);               // the successor can be flagged
+
+    dc_init(&s);                                          // its own decision stays
+    heard(&s, 1, -1000, 1000);
+    dc_allow(&s, a.id, true);
+    CHECK(heard(&s, 2, -1000, 20000));
+    dc_allow(&s, b_id(2), true);
+    dc_ingest(&s, &a, 25000);
+    CHECK((dev(&s, 2)->flags & both) == both);
+    CHECK((dev(&s, 1)->flags & both) == both);
+
+    dc_init(&s);                                          // trust is taken back down a chain
+    heard(&s, 1, -1000, 1000);
+    dc_allow(&s, a.id, true);
+    CHECK(heard(&s, 2, -1000, 20000));
+    CHECK(heard(&s, 3, -1000, 40000));
+    dc_ingest(&s, &a, 45000);
+    CHECK(trusted(&s, a.id));
+    CHECK(!trusted(&s, b_id(2)) && !trusted(&s, b_id(3)));
+    CHECK(dev(&s, 2)->superseded);                        // 2 to 3 was not disproved
+
+    // an evicted successor leaves nothing behind to undo, and its slot is not mistaken for it
+    dc_init(&s);
+    heard(&s, 1, -1000, 1000);
+    dc_allow(&s, a.id, true);
+    CHECK(heard(&s, 2, -1000, 20000));
+    for (uint8_t i = 0; s.ndev < DC_MAX_DEVICES; i++) {
+        dc_sighting_t c = mk(i, -50, DC_RADIO_WIFI); c.id[1] = 0x77; dc_ingest(&s, &c, 30000);
+    }
+    dev(&s, 2)->flags &= (uint8_t)~DC_F_KEEP;
+    dev(&s, 1)->last_seen_ms = 29000;                     // the successor is the one to go
+    dev(&s, 1)->flags &= (uint8_t)~DC_F_KEEP;
+    dc_dev_t *slot = dev(&s, 2);
+    slot->superseded = true;
+    dc_sighting_t more = mk(101, -55, DC_RADIO_WIFI);
+    dc_ingest(&s, &more, 31000);
+    CHECK(!dev(&s, 2) && dc_find(&s, more.id) == slot);
+    CHECK(dev(&s, 1)->heir == 0);
+}
+
+// Trust that did not move lives only in the superseded record: it is not the first to go.
+static void test_unmoved_trust_is_not_evicted(void) {
+    static dc_state_t s;
+    hand_over(&s, true, 1, 1, 60000);
+    for (uint8_t i = 0; i < 2 * DC_MAX_DEVICES; i++) {
+        dc_sighting_t c = mk(i, -50, DC_RADIO_WIFI); c.id[1] = 0x77; dc_ingest(&s, &c, 80000u + i);
+    }
+    CHECK(dev(&s, 1) && (dev(&s, 1)->flags & DC_F_KEEP));
+}
+
 static uint32_t rnd(uint32_t *x) { *x ^= *x << 13; *x ^= *x >> 17; *x ^= *x << 5; return *x; }
 static float uni(uint32_t *x) { return (float)(rnd(x) >> 8) / 16777216.0f; }
 static float gauss(uint32_t *x, float sigma) {
@@ -866,50 +1013,48 @@ static float gauss(uint32_t *x, float sigma) {
 // What the S3 reports for a transmitter at `hz`: one sigma of 40 Hz.
 static int32_t noisy(uint32_t *x, float hz) { return (int32_t)lroundf(hz + gauss(x, 40.0f)); }
 
-// Signal levels are alike for everyone, the worst case for the 15 dB rule unless `spread`.
-static int inherit_trials(uint32_t seed, bool spread) {
+// One trusted phone, then five strangers appearing within 60 s, all rotating, no tracker kind, all
+// at its signal level. CFOs are uniform in +/-48 kHz, or normal with a 10 kHz standard deviation:
+// phones are probably clustered, and that number is an assumption, not a measurement. With `rotates`
+// the phone is back under a new address after 0 to 3 s, its crystal drifted by sigma 80 Hz.
+static void link_trials(uint32_t seed, bool normal, bool rotates, int *right, int *wrong) {
     static dc_state_t s;
-    int inherited = 0;
+    *right = *wrong = 0;
     for (int k = 0; k < 2000; k++) {
         dc_init(&s);
-        dc_sighting_t a = mk(1, -55, DC_RADIO_BLE);
-        heard(&s, 1, noisy(&seed, uni(&seed) * 96000.0f - 48000.0f), 1000);
-        dc_allow(&s, a.id, true);
-        float cfo[5]; uint32_t at[5]; int8_t rssi[5];
-        for (int i = 0; i < 5; i++) {
-            cfo[i]  = uni(&seed) * 96000.0f - 48000.0f;
-            at[i]   = 1000u + (uint32_t)(uni(&seed) * 60000.0f);
-            rssi[i] = spread ? (int8_t)(-40 - (int)(uni(&seed) * 50.0f)) : -55;
+        float cfo[7];                                    // [1] the phone, [2..6] strangers
+        uint32_t at[7];
+        for (int n = 1; n <= 6; n++) {
+            cfo[n] = normal ? gauss(&seed, 10000.0f) : uni(&seed) * 96000.0f - 48000.0f;
+            at[n]  = 1000u + (uint32_t)(uni(&seed) * 60000.0f);
         }
-        bool linked = false;
-        for (uint32_t t = 1000; t <= 76000; t += 1000)   // strangers stay, one report per 5 s
-            for (int i = 0; i < 5; i++)
-                if (t >= at[i] && (t - at[i]) % 5000u < 1000u)
-                    linked |= heard_rssi(&s, (uint8_t)(2 + i), rssi[i], noisy(&seed, cfo[i]), t);
-        inherited += linked;
+        heard(&s, 1, noisy(&seed, cfo[1]), 1000);
+        dc_allow(&s, b_id(1), true);
+        cfo[0] = cfo[1] + gauss(&seed, 80.0f);           // [0] the phone's new address
+        at[0]  = 1000u + (uint32_t)(uni(&seed) * 3000.0f);
+        for (uint32_t t = 1000; t <= 76000; t += 100)    // present devices stay, one report per 5 s
+            for (int n = 0; n <= 6; n++)
+                if (n != 1 && (n || rotates) && t >= at[n] && (t - at[n]) % 5000u < 100u)
+                    heard(&s, (uint8_t)(n ? n : 7), noisy(&seed, cfo[n]), t);
+        bool stranger = false;
+        for (int n = 2; n <= 6; n++) stranger |= trusted(&s, b_id((uint8_t)n));
+        *wrong += stranger;
+        if (rotates) *right += trusted(&s, b_id(7));
     }
-    return inherited;
 }
 
 static void test_link_monte_carlo(void) {
-    int bad = inherit_trials(0x12345678u, true), worst = inherit_trials(0x12345678u, false);
-    uint32_t seed = 0x9e3779b9u;
-    static dc_state_t s;
-    int good = 0;
-    for (int k = 0; k < 2000; k++) {
-        dc_init(&s);
-        float hz = uni(&seed) * 96000.0f - 48000.0f;
-        heard(&s, 1, noisy(&seed, hz), 1000);
-        hz += gauss(&seed, 80.0f);                       // drift across the change
-        uint32_t at = 1000u + (uint32_t)(uni(&seed) * 5000.0f);
-        dc_sighting_t x = mk(2, -55, DC_RADIO_BLE);
-        dc_ingest(&s, &x, at);
-        good += dc_ingest_cfo(&s, DC_RADIO_BLE, x.id, noisy(&seed, hz), 40, 11000);
-    }
-    printf("link Monte Carlo: stranger inherits trust %.2f %% (%.2f %% with equal signal levels), "
-           "true rotation links %.2f %%\n", bad / 20.0, worst / 20.0, good / 20.0);
-    CHECK(bad <= 100);
-    CHECK(good >= 1900);
+    int none, left_u, left_n, right_u, wrong_u, right_n, wrong_n;
+    link_trials(0x12345678u, false, false, &none, &left_u);
+    link_trials(0x2468ace1u, true,  false, &none, &left_n);
+    link_trials(0x9e3779b9u, false, true,  &right_u, &wrong_u);
+    link_trials(0x0badcafeu, true,  true,  &right_n, &wrong_n);
+    printf("link Monte Carlo (uniform, normal): phone leaves, stranger trusted %.2f %%, %.2f %%; "
+           "phone rotates, trust on it %.2f %%, %.2f %%, on a stranger %.2f %%, %.2f %%\n",
+           left_u / 20.0, left_n / 20.0, right_u / 20.0, right_n / 20.0, wrong_u / 20.0, wrong_n / 20.0);
+    CHECK(left_u <= 60 && left_n <= 160);
+    CHECK(right_u >= 1900 && right_n >= 1800);
+    CHECK(wrong_u <= 20 && wrong_n <= 60);
 }
 
 int main(void) {
@@ -940,6 +1085,12 @@ int main(void) {
     test_cfo_fusion();
     test_link_moves_user_decision();
     test_superseded_record();
+    test_link_needs_same_kind();
+    test_trust_needs_a_quick_change_of_a_changing_address();
+    test_ambiguity_on_both_sides();
+    test_noisy_reading_does_not_link();
+    test_revival_takes_the_link_back();
+    test_unmoved_trust_is_not_evicted();
     test_follower_stays_flagged_through_rotation();
     test_trusted_phone_rotating_never_flagged();
     test_cfo_shift_on_recalibration();
