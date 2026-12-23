@@ -1119,12 +1119,19 @@ static void test_web_page_where_nothing_is_decodable_never_alarms(void) {
 // 'A': learned in an office, then a home with little traffic. 'B': nothing decodable. 'J': a jammer
 // starts where 12 frames a second were decoded. 'K': as 'J', but one sweep in eight catches the carrier
 // lopsided, so 3 runs in 10 take longer than 40 s; on average it takes 36.
+// Peaks of -20 were cut there by an older sweep; the true ones are higher, so those sweeps are less flat still.
+// The noisy converter row has true peaks: cut at -20 they were flat enough to alarm in every run.
 static const struct { char kind; const char *name; int8_t sweep[32][2]; } s_bands[] = {
     { 'A', "router 20 MHz at 1 m", {
      {-54,-20}, {-51,-20}, {-47,-20}, {-49,-20}, {-48,-20}, {-47,-20}, {-47,-20}, {-48,-20}, {-47,-20},
      {-47,-20}, {-48,-20}, {-48,-20}, {-97,-20}, {-51,-21}, {-49,-20}, {-48,-20}, {-47,-20}, {-51,-20},
      {-47,-20}, {-48,-20}, {-51,-20}, {-47,-20}, {-48,-20}, {-51,-20}, {-48,-20}, {-48,-20}, {-52,-23},
      {-48,-20}, {-50,-20}, {-50,-20}, {-53,-20}, {-51,-20} } },
+    { 'A', "router 20 MHz at 1 m, noisy converter", {
+     {-32,-15}, {-32,-18}, {-32,-15}, {-32,-18}, {-32,-15}, {-32,-18}, {-32,-14}, {-32,-18}, {-32,-18},
+     {-32,-18}, {-32,-15}, {-32,-15}, {-32,-15}, {-32,-15}, {-32,-15}, {-32,-15}, {-32,-15}, {-32,-15},
+     {-32,-15}, {-32,-17}, {-32,-14}, {-32,-14}, {-32,-15}, {-32,-15}, {-32,-18}, {-32,-15}, {-32,-16},
+     {-32,-15}, {-32,-18}, {-32,-16}, {-32,-16}, {-32,-13} } },
     { 'A', "router 20 MHz at 3 m", {
      {-65,-36}, {-65,-30}, {-70,-28}, {-65,-28}, {-65,-30}, {-97,-31}, {-64,-32}, {-66,-28}, {-63,-27},
      {-97,-29}, {-63,-28}, {-64,-29}, {-67,-29}, {-63,-28}, {-63,-29}, {-67,-32}, {-67,-27}, {-65,-29},

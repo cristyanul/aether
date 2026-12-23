@@ -59,12 +59,13 @@ static uint8_t s_lost[3];        // sweeps in a row without a capture at each ce
 
 static int8_t pwr_to_dbm(float pwr)
 {
-    // Rough calibration mapping 10-bit ADC FFT power at gain GAIN_REF to -97..-20 dBm. An estimate, not
+    // Rough calibration mapping 10-bit ADC FFT power at gain GAIN_REF to -97..+20 dBm, all the C6 accepts. An estimate, not
     // measured on hardware. -98 is left to mean "not captured": the C6 learns no floor from that.
     if (pwr < 1e-6f) pwr = 1e-6f;
     float db = 10.0f * log10f(pwr) - 96.0f;
     if (db < -97.0f) db = -97.0f;
-    if (db > -20.0f) db = -20.0f;
+    // A lower limit would stop a strong peak while the floor still rises: a router would look as flat as a jammer.
+    if (db > 20.0f) db = 20.0f;
     return (int8_t)lroundf(db);
 }
 
@@ -306,6 +307,7 @@ static int sweep(sentinel_spec_t *spec, sentinel_vtx_t *vtx_out, int vtx_max, in
     const float *psd = s_scratch->psd;
 
     float low = 0.0f;
+    int centres = 0;
     for (int c = 0; c < 3; c++) {
         if (capture_center(c, centers[c], ESP_SDR_SAMPLES_MAX, CAPTURES, &low) != 0) {
             static int64_t logged_us;
@@ -319,6 +321,7 @@ static int sweep(sentinel_spec_t *spec, sentinel_vtx_t *vtx_out, int vtx_max, in
             continue;
         }
         s_lost[c] = 0;
+        centres++;
         float f_start = (float)centers[c] - 20.0f;
         float df = 40.0f / (float)SPEC_FFT_N;
         for (int i = 0; i < SPEC_FFT_N; i++) {
@@ -410,9 +413,9 @@ static int sweep(sentinel_spec_t *spec, sentinel_vtx_t *vtx_out, int vtx_max, in
     }
 
     if (vtx_count) *vtx_count = found;
-    // Under the AGC the levels are not comparable: the bins are still shown, but floor and peak read as "no
-    // data", which the jam rule neither learns nor judges.
-    if (s_hi == ESP_SDR_RX_GAIN_AUTO) spec->floor_dbm = spec->peak_dbm = -98;
+    // Under the AGC the levels are not comparable, and one centre alone is one router's width, not a band: the
+    // bins are still shown, but floor and peak read as "no data", which the jam rule neither learns nor judges.
+    if (s_hi == ESP_SDR_RX_GAIN_AUTO || centres < 2) spec->floor_dbm = spec->peak_dbm = -98;
     return 0;
 }
 

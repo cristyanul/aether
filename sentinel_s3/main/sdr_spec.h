@@ -14,7 +14,7 @@ extern "C" {
 // plus quick out-of-band FPV spot checks at 2375 MHz and 2505 MHz.
 // Returns 0 on success (spec filled; up to vtx_max VTX hits written to vtx_out / *vtx_count), -1 when a
 // centre was lost: nothing is to be reported then. A centre lost 5 sweeps in a row is left out instead.
-// floor_dbm and peak_dbm are -98 when no fixed gain could be set.
+// floor_dbm and peak_dbm are -98 when no fixed gain could be set or only one centre is left.
 int sdr_spec_sweep(sentinel_spec_t *spec,
                    sentinel_vtx_t *vtx_out, int vtx_max, int *vtx_count);
 
