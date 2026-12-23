@@ -391,6 +391,86 @@ static void test_stored_list(void)
     assert(lte_sched_save(&s, t + 20 * MIN, &out) && out.n == 1 && out.region == 1);
 }
 
+// One full circle over the raster is 16 sixteenths, the known carriers included.
+static void test_progress(void)
+{
+    reset_world();
+    sim_add_country(HOME, 100);
+    sim_boot(NULL, 1000);
+    while (!W.s.swept) sim_loop();
+    assert(W.s.progress == 16);
+    sim_run(1 * HOUR);
+    uint16_t was = W.s.progress;
+    for (int i = 0; i < NPOINTS; i++) W.visit[i] = 0;
+    while ((uint16_t)(W.s.progress - was) < 17) sim_loop();   // 17: the first one may be nearly done
+    for (int i = 0; i < NPOINTS; i++) assert(W.visit[i]);
+    lte_sched_region(&W.s, 1, NA, 3, W.t);
+    assert(W.s.progress == (uint16_t)(was + 17));              // since boot, not since the region change
+}
+
+// A cell that is gone does not hide its PCI on a neighbour point, though its carrier still has others.
+static void test_gone_cell_copy(void)
+{
+    lte_sched_t s;
+    lte_sched_list_t l = { .region = 0, .n = 1, .khz = { 2140000 } };   // no first sweep
+    lte_sched_boot(&s, 0, EU, 3, &l, 0);
+    lte_sched_cell(&s, 2140000, 50, 100);
+    lte_sched_cell(&s, 2140000, 51, 100);
+    uint32_t t = 0;
+    for (int p = 0; p < LTE_SCHED_DROP_PASSES; p++) {
+        lte_sched_scan_now(&s);
+        t += LTE_SCHED_PASS_MS;
+        lte_sched_step_t step;
+        do {
+            step = lte_sched_next(&s, t, 0);
+            if (step.kind == LTE_SCHED_CARRIER) lte_sched_cell(&s, step.lo, 51, 100);
+            lte_sched_done(&s, step, 100, 1, t);
+        } while (step.kind != LTE_SCHED_PASS_END);
+    }
+    assert(lte_sched_cell(&s, 2140200, 50, 5000));
+}
+
+static void test_command_flood(void)
+{
+    reset_world();
+    sim_add_country(HOME, 100);
+    sim_boot(NULL, 1000);
+    sim_run(1 * HOUR);
+    uint64_t listen = W.listen_ms, t0 = W.el, next = W.el;
+    int scans = W.scans;
+    while (W.el - t0 < HOUR) {
+        if (W.el >= next) {
+            lte_sched_scan_now(&W.s);
+            next = W.el + 5000;
+        }
+        sim_loop();
+    }
+    double pct = 100.0 * (double)(W.listen_ms - listen) / (double)(W.el - t0);
+    printf("SCAN_LTE every 5 s for 1 h: %d passes, listening %.1f %%\n", W.scans - scans, pct);
+    assert(W.scans - scans <= 61 && pct >= 55.0);
+}
+
+// 24 carriers with 5 cells each: a pass takes long, so they come further apart.
+static void test_dense(void)
+{
+    reset_world();
+    lte_sched_list_t l = { .region = 0, .n = LTE_SCHED_CARRIERS };
+    for (int c = 0; c < LTE_SCHED_CARRIERS; c++) {
+        l.khz[c] = (c < 8 ? 1841000 : c < 16 ? 2111000 : 2621000) + (c % 8) * 5000;
+        for (int i = 0; i < 5; i++) sim_add(l.khz[c], 100 + c * 6 + i, 300);
+    }
+    sim_boot(&l, 1000);
+    sim_run(1 * HOUR);
+    uint64_t lte = W.lte_ms, listen = W.listen_ms, t0 = W.el;
+    W.max_gap = 0;
+    sim_run(4 * HOUR);
+    double all = (double)(W.el - t0), lte_pct = 100.0 * (double)(W.lte_ms - lte) / all;
+    double listen_pct = 100.0 * (double)(W.listen_ms - listen) / all;
+    printf("24 carriers x 5 cells: LTE %.1f %%, listening %.1f %%, spectrum gap %u ms\n", lte_pct, listen_pct,
+           (unsigned)W.max_gap);
+    assert(lte_pct <= 50.0 && listen_pct >= 45.0 && W.last_n == 120);
+}
+
 int main(void)
 {
     test_first_boot();
@@ -407,6 +487,10 @@ int main(void)
     test_piece_size();
     test_list_full();
     test_stored_list();
+    test_progress();
+    test_gone_cell_copy();
+    test_command_flood();
+    test_dense();
     printf("OK\n");
     return 0;
 }

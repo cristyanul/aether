@@ -417,14 +417,18 @@ static bool lte_step(int64_t last_spec)
     if (step.kind == LTE_SCHED_IDLE) return false;
 
     int64_t start = esp_timer_get_time() / 1000LL;
-    // Restore fixed LPF/gain expected by NoModem's scan_run() after sdr_spec_sweep().
-    (void)esp_sdr_rx_set_lpf(0);
-    (void)esp_sdr_rx_set_gain(40);
+    bool measure = step.kind == LTE_SCHED_PASS_END && s_have_best &&
+                   lte_sched_xtal_due(&s_sched, (uint32_t)start);
+    // A pass end without a measurement leaves the radio alone: with the frequency still at 2414 MHz the
+    // listening takes gain and filter to be its own.
+    bool radio = step.kind != LTE_SCHED_PASS_END || measure;
+    if (radio) {   // the fixed filter and gain that NoModem's scan_run() expects
+        (void)esp_sdr_rx_set_lpf(0);
+        (void)esp_sdr_rx_set_gain(40);
+    }
     int n = 0;
     if (step.kind == LTE_SCHED_PASS_END) {
-        if (s_have_best && lte_sched_xtal_due(&s_sched, (uint32_t)start) && measure_crystal()) {
-            lte_sched_xtal_done(&s_sched, (uint32_t)start);
-        }
+        if (measure && measure_crystal()) lte_sched_xtal_done(&s_sched, (uint32_t)start);
         s_have_best = false;
     } else {
         const int32_t range[1][2] = { { step.lo, step.hi } };
@@ -439,18 +443,20 @@ static bool lte_step(int64_t last_spec)
             }
         }
     }
-    // The correction the C6 was told (scan_run changes it for an unknown crystal), and the automatic
-    // filter and gain the other users of the radio had before them.
-    (void)esp_sdr_set_freq_corr_ppb(s_xtal_ppb);
-    (void)esp_sdr_rx_set_lpf(ESP_SDR_RX_LPF_AUTO);
-    (void)esp_sdr_rx_set_gain(ESP_SDR_RX_GAIN_AUTO);
+    if (radio) {
+        // The correction the C6 was told (scan_run changes it for an unknown crystal), and the automatic
+        // filter and gain the other users of the radio had before them.
+        (void)esp_sdr_set_freq_corr_ppb(s_xtal_ppb);
+        (void)esp_sdr_rx_set_lpf(ESP_SDR_RX_LPF_AUTO);
+        (void)esp_sdr_rx_set_gain(ESP_SDR_RX_GAIN_AUTO);
+    }
 
     int64_t end = esp_timer_get_time() / 1000LL;
     int32_t sent = lte_sched_done(&s_sched, step, (uint32_t)(end - start), n, (uint32_t)end);
     if (sent >= 0) {
         // The C6 judges the scan as a whole, so it is told where the scan ends, found or not.
-        char done[20];
-        snprintf(done, sizeof(done), "SCAN,%ld", (long)sent);
+        char done[24];
+        snprintf(done, sizeof(done), "SCAN,%ld,%u", (long)sent, (unsigned)s_sched.progress);
         emit_frame(done);
         ESP_LOGI(TAG, "LTE pass (%s): %ld cell(s), %d carrier(s)", region_name(reg), (long)sent, s_sched.n);
     }

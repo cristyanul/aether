@@ -66,12 +66,18 @@ typedef struct {
     bool     learning;
     bool     scan_learning;      // learning was on at some time since the last scan end
     uint32_t learn_until_ms;
+    uint32_t learn_max_ms;       // the window ends here even without a SCAN
+    bool     learn_scanned;      // a SCAN arrived since the window began
     float    tac_evidence;       // that a new strongest cell is really new: see the TAC rule
     uint16_t frames;             // CELL frames since the last scan end
     float    view;               // cells heard per scan, slowly averaged
     bool     many_in_view;       // set and cleared by view, with a band between: see the follow rule
     uint8_t  settling;           // scans left that only rebuild the reference: the region changed
     uint8_t  since_move;         // scans since the reference was started over, up to 255
+    bool     has_progress;       // the S3 says how far over the raster it got
+    uint16_t progress;           // as last told
+    uint8_t  circle;             // sixteenths of the raster visited since the place began, saturating
+    bool     at_home;            // the stored baseline is what is on the air here, and no move since
     bool     unconfirmed;        // the reference is as loaded: none of it has been heard yet
     uint8_t  quiet;              // scans left after a move in which no cell is called strange
     uint8_t  short_scans;        // incomplete scans in a row
@@ -82,6 +88,8 @@ typedef struct {
 } lte_state_t;
 
 void lte_init(lte_state_t *s);
+// How far over the raster the S3 got, from a SCAN frame, before lte_on_scan_end().
+void lte_scan_progress(lte_state_t *s, uint16_t progress);
 void lte_begin_safe(lte_state_t *s, uint32_t now_ms, uint32_t dur_ms);
 
 // Record one CELL report from the S3 Sentinel. Nothing is decided here.

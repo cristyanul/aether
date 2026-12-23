@@ -10,6 +10,8 @@
 #define LTE_SCHED_PCIS          6           // scan_run finds up to 6 cells per point
 #define LTE_SCHED_DROP_PASSES   20          // passes in a row without a cell end a carrier
 #define LTE_SCHED_PASS_MS       180000u     // from the start of one quick pass to the next
+#define LTE_SCHED_REST          3u          // and at least this many times what that one took
+#define LTE_SCHED_CMD_MS        60000u      // between two passes started by command
 #define LTE_SCHED_PIECE_MS      450u        // target length of one background piece
 #define LTE_SCHED_PIECE_POINTS  5           // times 6 cells: within the 32 that scan_run's caller holds
 #define LTE_SCHED_SAVE_MS       600000u     // the stored list is written at most this often
@@ -44,6 +46,7 @@ typedef struct {
     struct {
         uint16_t pci;
         uint16_t cfo_hz;                    // |offset| when last found here
+        uint8_t  missed;                    // visits of the carrier in a row without this cell
         bool     sent;                      // a CELL frame went out since the last SCAN
     } cell[LTE_SCHED_PCIS];
 } lte_sched_carrier_t;
@@ -64,7 +67,13 @@ typedef struct {
     bool     xtal_ok;                       // the crystal has been measured since boot
     uint32_t xtal_ms;                       // when
     bool     in_pass;
-    bool     scan_asked;
+    bool     scan_asked;                    // the first sweep is complete: its SCAN
+    bool     cmd_asked;
+    uint32_t cmd_ms;                        // when a command last started a pass
+    uint32_t pass_start_ms;
+    uint32_t pass_len_ms;                   // of the last finished pass
+    uint16_t progress;                      // sixteenths of the raster visited since boot, wraps
+    uint32_t progress_part;                 // the rest: points x 16
     uint32_t pass_due_ms;
     uint32_t piece_due_ms;                  // the background sweep waits until then
     uint32_t point_ms;                      // measured time per raster point
@@ -81,7 +90,8 @@ void lte_sched_boot(lte_sched_t *s, uint32_t region, const int32_t (*ranges)[2],
 // Starts over with an empty list on other bands.
 void lte_sched_region(lte_sched_t *s, uint32_t region, const int32_t (*ranges)[2], int nranges,
                       uint32_t now_ms);
-// A quick pass now. One that is already running answers the request.
+// A quick pass now, or as soon as LTE_SCHED_CMD_MS and the rest after the last one allow. One that is
+// already running answers the request.
 void lte_sched_scan_now(lte_sched_t *s);
 // The next thing to do, spec_age_ms after the last spectrum report: nothing is started that would hold
 // the next one back. Every step other than IDLE is reported back with lte_sched_done().

@@ -873,7 +873,8 @@ static void test_tac_ignores_gone_cell(void)
     assert(s.tac_evidence - before > 1.5f);   // its own rate would add 0.3
 }
 
-// The window closes between the second and third cell of a scan, or before the first one.
+// The time runs out before the first SCAN: the window waits for it, and its cells are baseline. Once a
+// scan has arrived, the window ends with its time, also between two cells of a scan.
 static void test_learning_ends_mid_scan(void)
 {
     for (int first_late = 0; first_late <= 2; first_late += 2) {
@@ -885,12 +886,32 @@ static void test_learning_ends_mid_scan(void)
         }
         assert(lte_on_scan_end(&s, 0, 12000) == 0);
         assert(!lte_take_macro_move(&s) && !lte_has_anomaly(&s));
-        for (int i = 0; i < s.ncells; i++) assert(s.cells[i].baseline == (i < first_late));
+        for (int i = 0; i < s.ncells; i++) assert(s.cells[i].baseline);
         // The same cells at the next scan raise nothing either.
         for (int i = 0; i < 6; i++) see(&s, 1 + i, (uint16_t)(100 + i), -800 + 60 * i, 190000);
         assert(lte_on_scan_end(&s, 0, 191000) == 0);
         assert(!lte_take_macro_move(&s));
+
+        lte_init(&s);
+        lte_begin_safe(&s, 0, 10000);
+        see(&s, 1, 100, -500, 1000);
+        assert(lte_on_scan_end(&s, 0, 2000) == 0);
+        for (int i = 2; i <= 6; i++) see(&s, i, 100, -800 + 60 * i, i < 4 ? 9000 : 11000);
+        assert(lte_on_scan_end(&s, 0, 12000) == 0);
+        for (int i = 2; i <= 6; i++) assert(find(&s, i)->baseline == (i < 4));
     }
+}
+
+// With no SCAN at all the window ends after an hour.
+static void test_learning_gives_up(void)
+{
+    lte_state_t s;
+    lte_init(&s);
+    lte_begin_safe(&s, 5000, SAFE_MS);
+    see(&s, 1, 100, -500, 5000 + 3600000u - 1);
+    assert(find(&s, 1)->baseline);
+    see(&s, 2, 100, -500, 5000 + 3600000u);
+    assert(!find(&s, 2)->baseline && !s.learning);
 }
 
 // A full table gives up, in this order: memories, stored cells away from the reference, absent
@@ -1248,6 +1269,77 @@ static void test_first_look(void)
     }
 }
 
+// With the S3's progress known, a first look lasts one full circle over the raster from where the place
+// began: 17 sixteenths, as only whole ones are counted. It starts near the wrap; an S3 reboot (the count goes back) adds nothing.
+static void test_first_look_circle(void)
+{
+    static const struct { int scans, per_step, reboot_at; bool flagged; } k[] = {
+        { 16, 1, 0, false },   // 16 sixteenths may be a little less than a circle
+        { 17, 1, 0, true },    // fewer than 20 scans are enough
+        { 32, 2, 0, false },   // and 32 are not, when the S3 got only 16 far
+        { 34, 2, 0, true },
+        { 17, 1, 10, false },  // 9 before the reboot, 7 after it
+    };
+    for (int i = 0; i < 5; i++) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        int n = 0;
+        uint16_t at = 65530;
+        #define PROGRESS() lte_scan_progress(&s, (uint16_t)(k[i].reboot_at && n >= k[i].reboot_at \
+                                                  ? n - k[i].reboot_at : at + n / k[i].per_step))
+        for (; n < k[i].scans; n++) { PROGRESS(); scan_place(&s, n, 1, 6, 100); }
+        sentinel_cell_t c = mk_cell(50, 999, -300);
+        c.mhz_x10 = 18100;
+        uint8_t got = 0;
+        for (int j = 0; j < 4; j++, n++) {
+            lte_ingest_cell(&s, &c, scan_t(n));
+            PROGRESS();
+            got |= scan_place(&s, n, 1, 6, 100);
+        }
+        #undef PROGRESS
+        assert(got == (k[i].flagged ? (LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH) : 0));
+    }
+}
+
+// The strongest cell seen twice on a frequency nobody used here, judged in the 2 scans from k.
+static uint8_t odd_newcomer(lte_state_t *s, int k, int first, uint16_t tac)
+{
+    sentinel_cell_t c = mk_cell(50, 999, -300);
+    c.mhz_x10 = 18100;
+    uint8_t got = 0;
+    for (int j = 0; j < 2; j++, k++) {
+        lte_ingest_cell(s, &c, scan_t(k));
+        got |= scan_place(s, k, first, 6, tac);
+    }
+    return got;
+}
+
+// Where the stored baseline says what was there, no circle is waited for. After a move it is.
+static void test_first_look_at_home(void)
+{
+    lte_state_t s;
+    settle(&s);
+    lte_baseline_rec_t saved[LTE_MAX_BASELINE];
+    int n = lte_export_baseline(&s, saved, LTE_MAX_BASELINE);
+    lte_init(&s);
+    lte_import_baseline(&s, saved, n, 0);
+    int k = 0;
+    lte_scan_progress(&s, 0);
+    for (; k < 10; k++) assert(scan_place(&s, k, 1, 6, 100) == 0);   // for the TAC rule
+    assert(odd_newcomer(&s, k, 1, 100) == (LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH));
+
+    lte_init(&s);
+    lte_import_baseline(&s, saved, n, 0);
+    k = 0;
+    lte_scan_progress(&s, 0);
+    for (; k < 3; k++) assert(scan_place(&s, k, 1, 6, 100) == 0);
+    assert(scan_place(&s, k++, 101, 6, 200) == 0);
+    assert(lte_take_macro_move(&s));
+    for (int end = k + 10; k < end; k++) assert(scan_place(&s, k, 101, 6, 200) == 0);
+    assert(odd_newcomer(&s, k, 101, 200) == 0);
+}
+
 // A baseline saved without its frequency matches on band and PCI, then takes the frequency seen.
 static void test_import_without_frequency(void)
 {
@@ -1405,6 +1497,9 @@ int main(void)
     test_tower_changes_frequency();
     test_held_flag_ends_with_tower();
     test_first_look();
+    test_first_look_circle();
+    test_first_look_at_home();
+    test_learning_gives_up();
     sim_fake_misses_scans(95);
     sim_fake_misses_scans(80);
     sim_fake_misses_scans(60);

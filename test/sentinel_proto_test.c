@@ -141,7 +141,16 @@ int main(void)
     assert(!sentinel_parse_line("SCAN,", &m));
     assert(!sentinel_parse_line("SCAN,-1", &m));
     assert(!sentinel_parse_line("SCAN,65536", &m));
-    assert(!sentinel_parse_line("SCAN,1,2", &m));
+    assert(!m.d.scan_end.has_progress);
+    // The second field, how far the S3 got over the raster, may be missing but not broken.
+    assert(sentinel_parse_line("SCAN,1,65535", &m) && m.d.scan_end.ncells == 1 &&
+           m.d.scan_end.has_progress && m.d.scan_end.progress == 65535);
+    assert(sentinel_parse_line("SCAN,0,0", &m) && m.d.scan_end.has_progress && m.d.scan_end.progress == 0);
+    assert(!sentinel_parse_line("SCAN,1,", &m));
+    assert(!sentinel_parse_line("SCAN,1,-1", &m));
+    assert(!sentinel_parse_line("SCAN,1,65536", &m));
+    assert(!sentinel_parse_line("SCAN,1,x", &m));
+    assert(!sentinel_parse_line("SCAN,1,2,3", &m));
 
     // 9. Unknown message type & empty line
     assert(!sentinel_parse_line("", &m));

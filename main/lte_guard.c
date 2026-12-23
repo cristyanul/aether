@@ -22,8 +22,11 @@ _Static_assert(sizeof(lte_baseline_rec_t) == 20, "stored in NVS: older blobs hav
 #define LTE_QUIET_SCANS         5        // after a move, before a cell can be called strange again
 #define LTE_RECENT_SCANS        20       // towers gone longer than this no longer say we are moving
 #define LTE_SHORT_SCANS         3        // incomplete in a row: a report that just never arrives
+#define LTE_LEARN_MAX_MS        3600000u // a learning window that no SCAN ended
 // A first cell on a frequency where none was heard here is a first look at a carrier, not a new
-// tower, until this many scans since the reference was started over.
+// tower, until the S3 has been once over the raster since the place began. In sixteenths: whole ones are
+// reported, so 16 more may be a little less than one circle. Without that report: after this many scans.
+#define LTE_FULL_CIRCLE         17
 #define LTE_FIRST_LOOK_SCANS    20
 #define LTE_SAME_CARRIER_X10    3        // 300 kHz: as far apart as the S3 takes two points for one
 #define LTE_CELL_STALE_MS       (10u * 60u * 1000u)
@@ -113,11 +116,24 @@ static void trim_baseline(lte_state_t *s)
     }
 }
 
+void lte_scan_progress(lte_state_t *s, uint16_t progress)
+{
+    uint16_t on = (uint16_t)(progress - s->progress);
+    // Backwards means the S3 rebooted: nothing to add.
+    if (s->has_progress && on < 0x8000) {
+        s->circle = (uint8_t)(on < LTE_FULL_CIRCLE - s->circle ? s->circle + on : LTE_FULL_CIRCLE);
+    }
+    s->progress = progress;
+    s->has_progress = true;
+}
+
 void lte_begin_safe(lte_state_t *s, uint32_t now_ms, uint32_t dur_ms)
 {
     s->learning = true;
     s->scan_learning = true;
     s->learn_until_ms = now_ms + dur_ms;
+    s->learn_max_ms = now_ms + LTE_LEARN_MAX_MS;
+    s->learn_scanned = false;
     for (int i = 0; i < s->ncells; i++) {
         if (s->cells[i].removed) continue;
         s->cells[i].baseline = true;
@@ -133,7 +149,9 @@ void lte_begin_safe(lte_state_t *s, uint32_t now_ms, uint32_t dur_ms)
 
 static void maybe_end_learning(lte_state_t *s, uint32_t now_ms)
 {
-    if (s->learning && (int32_t)(now_ms - s->learn_until_ms) >= 0) {
+    // The S3's first sweep outlasts the window, so its end is waited for.
+    if (s->learning && (int32_t)(now_ms - s->learn_until_ms) >= 0 &&
+        (s->learn_scanned || (int32_t)(now_ms - s->learn_max_ms) >= 0)) {
         s->learning = false;
     }
 }
@@ -247,6 +265,7 @@ void lte_ingest_cell(lte_state_t *s, const sentinel_cell_t *c, uint32_t now_ms)
     // Elsewhere another tower may carry a loaded cell's PCI: where it is known, ask for cell_id.
     if (s->unconfirmed && r->baseline && (!r->cell_id || r->cell_id == c->cell_id)) {
         s->unconfirmed = false;   // only a stored cell is baseline here: we are where it was stored
+        s->at_home = true;
     }
 
     if (s->learning) {
@@ -324,6 +343,8 @@ void lte_new_region(lte_state_t *s)
     // Two: the S3 may still be finishing a scan of the old bands.
     s->settling = 2;
     s->unconfirmed = false;   // stored cells on the old bands cannot confirm anything about these
+    s->at_home = false;
+    s->circle = 0;
     s->tac_evidence = 0;
     s->macro_moved_pending = false;
     recompute_summary(s);
@@ -332,6 +353,7 @@ void lte_new_region(lte_state_t *s)
 uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
 {
     if (!s) return 0;
+    s->learn_scanned = true;   // before the check: a window waiting for this scan closes with it
     maybe_end_learning(s, now_ms);
     // The scan in which the window closed is still a learning scan: no cell of it may alarm.
     bool learning = s->scan_learning;
@@ -382,7 +404,10 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
         return 0;
     }
     // Two stored cells in one scan, by frequency and PCI alone: SIB1 may never be decoded.
-    if (base_seen >= 2) s->unconfirmed = false;
+    if (base_seen >= 2 && s->unconfirmed) {
+        s->unconfirmed = false;
+        s->at_home = true;
+    }
     if (s->quiet) s->quiet--;
     if (complete) {
         s->view = s->view > 0 ? s->view + ((float)nseen - s->view) / 8 : (float)nseen;
@@ -402,6 +427,13 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
     // While towers are dropping out we may be on the way somewhere: nothing new is strange then.
     bool strange = judge && !s->unconfirmed && !s->quiet;
     bool newcomers = strange && (fresh_gone == 0 || fresh_gone < all / 4);
+
+    // Whether a tower on a frequency not heard here can be told from one that was there all along: the
+    // stored baseline says so at home, elsewhere one full circle over the raster does. What remains: at
+    // a new place, a fake already on the air at the first look, on a frequency nobody else uses there,
+    // is taken as part of the place.
+    bool looked = s->at_home ||
+                  (s->has_progress ? s->circle >= LTE_FULL_CIRCLE : s->since_move >= LTE_FIRST_LOOK_SCANS);
 
     int need = s->many_in_view ? LTE_FOLLOW_MOVES_MIN : LTE_FOLLOW_MOVES_FEW;
 
@@ -428,8 +460,7 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
             }
         } else if (newcomers) {
             // A returning cell was heard here on its own frequency.
-            if (r->is_new && !r->baseline &&
-                (r->returned || s->since_move >= LTE_FIRST_LOOK_SCANS || carrier_heard(s, r))) {
+            if (r->is_new && !r->baseline && (r->returned || looked || carrier_heard(s, r))) {
                 if (r->sig_x10 >= ref_sig + LTE_STRONG_MARGIN_X10) r->held |= LTE_ANOM_STRONG_UNKNOWN;
                 if (!r->returned && s->tac_evidence >= LTE_TAC_EVIDENCE && r->sig_x10 > ref_sig) {
                     r->tac_pending = true;
@@ -459,12 +490,13 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
     if (moved) {
         s->macro_moved_pending = true;
         s->unconfirmed = false;
+        s->at_home = false;
         s->quiet = LTE_QUIET_SCANS;
     }
 
     // Only now: the checks above compare with the reference as it was.
     bool restart = moved || s->settling;
-    if (restart) s->since_move = 0;
+    if (restart) s->since_move = s->circle = 0;
     for (int i = 0; i < s->ncells; i++) {
         lte_cell_rec_t *r = &s->cells[i];
         if (restart) {
@@ -622,5 +654,7 @@ void lte_import_baseline(lte_state_t *s, const lte_baseline_rec_t *in, int count
         if (in[i].sig_x10 > r->sig_x10) r->sig_x10 = in[i].sig_x10;
     }
     s->unconfirmed = true;
+    s->at_home = false;
+    s->circle = 0;
     trim_baseline(s);
 }

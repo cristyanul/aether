@@ -63,9 +63,11 @@ static void on_cell(int i)
 static void on_scan(uint32_t n)
 {
     char payload[24];
-    snprintf(payload, sizeof(payload), "SCAN,%u", (unsigned)n);
+    snprintf(payload, sizeof(payload), "SCAN,%u,%u", (unsigned)n, (unsigned)W.s.progress);
     sentinel_msg_t m;
     wire(payload, &m);
+    assert(m.d.scan_end.has_progress);
+    lte_scan_progress(&C, m.d.scan_end.progress);
     s_alarms |= lte_on_scan_end(&C, m.d.scan_end.ncells, (uint32_t)W.el) & ALARMS;
     s_moves += lte_take_macro_move(&C);
     for (int i = 0; i < W.nair; i++) {
@@ -294,6 +296,84 @@ static void sim_town_follower(void)
     assert(flagged >= 190);
 }
 
+// Moved within the country: the same eight carriers with other towers, and one more carrier on the air.
+// above_x10: how much stronger than the rest its tower is.
+static void sim_extra_carrier(uint32_t point_ms, int above_x10, uint16_t tac)
+{
+    static const int32_t unused[6] = { 1852000, 1870000, 2130500, 2175000, 2640000, 2670000 };
+    int alarmed = 0;
+    for (int run = 0; run < RUNS; run++) {
+        seed(7, run);
+        world();
+        W.point_cost = point_ms;
+        add_towers(HOME, 100);
+        boot_c6_at_home();
+        lte_sched_list_t l = home_list();
+        sim_boot(&l, 1000);
+        sim_run(1 * HOUR + rnd() % (40 * MIN));
+        for (int i = 0; i < W.nair; i++) W.air[i].on = false;
+        int first = W.nair, best = -10000;
+        add_towers(HOME, 200);
+        for (int i = first; i < W.nair; i++) {
+            s_tac[i] = 300;
+            if (s_sig[i] > best) best = s_sig[i];
+        }
+        int x = add_tower(unused[rnd() % 6], FAKE);
+        W.air[x].pct = 95;
+        s_sig[x] = best + above_x10;
+        s_tac[x] = tac;
+        s_alarms = 0;
+        sim_run(4 * HOUR);
+        alarmed += s_alarms != 0;
+    }
+    printf("moved, one more carrier %2d dB up, %s TAC, %3u ms per point: false alarms in %d/200 runs\n",
+           above_x10 / 10, tac == 300 ? "same   " : "unknown", (unsigned)point_ms, alarmed);
+    assert(alarmed <= 10);
+}
+
+// Rebooted at home: the stored baseline says what was there, so nothing has to be waited for.
+static void sim_fake_after_reboot(void)
+{
+    int flagged = 0;
+    for (int run = 0; run < RUNS; run++) {
+        seed(8, run);
+        world();
+        add_towers(HOME, 100);
+        boot_c6_at_home();
+        lte_sched_list_t l = home_list();
+        sim_boot(&l, 1000);
+        sim_run(rnd() % HOUR);
+        int i = add_tower(1870000, FAKE);
+        W.air[i].pct = 95;
+        s_sig[i] = -300;
+        s_tac[i] = 999;
+        uint64_t t0 = W.el;
+        sim_run(70 * MIN);
+        flagged += s_fake_flagged && s_flag_el - t0 <= 70 * MIN;
+    }
+    printf("fake in the first hour after a reboot at home: flagged in 70 min in %d/200 runs\n", flagged);
+    assert(flagged >= 190);
+}
+
+// The first sweep of an S3 without a list takes longer than the learning window.
+static void sim_first_boot(void)
+{
+    int sum = 0;
+    for (int run = 0; run < RUNS; run++) {
+        seed(9, run);
+        world();
+        add_towers(HOME, 100);
+        lte_init(&C);
+        lte_begin_safe(&C, 0, 180000u);
+        sim_boot(NULL, 1000);
+        sim_run(1 * HOUR);
+        for (int i = 0; i < C.ncells; i++) sum += C.cells[i].baseline;
+        assert(!s_alarms);
+    }
+    printf("first boot with an empty list: %.1f of 20 cells in the stored baseline\n", (double)sum / RUNS);
+    assert(sum >= 14 * RUNS);
+}
+
 int main(void)
 {
     sim_after_update();
@@ -302,6 +382,13 @@ int main(void)
     sim_fake(HOME[3]);
     sim_fake(1870000);
     sim_town_follower();
+    static const uint32_t point_ms[3] = { 50, 150, 500 };
+    for (int i = 0; i < 3; i++) {
+        sim_extra_carrier(point_ms[i], 180, 300);
+        sim_extra_carrier(point_ms[i], 50, 999);
+    }
+    sim_fake_after_reboot();
+    sim_first_boot();
     printf("OK\n");
     return 0;
 }

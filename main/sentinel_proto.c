@@ -148,8 +148,11 @@ static bool parse_cell(char *tok[], int ntok, sentinel_msg_t *out)
 
 static bool parse_scan_end(char *tok[], int ntok, sentinel_msg_t *out)
 {
-    uint32_t ncells = 0;
-    if (ntok != 2 || !parse_u32_range(tok[1], 0, 65535, &ncells)) return false;
+    uint32_t ncells = 0, progress = 0;
+    if ((ntok != 2 && ntok != 3) || !parse_u32_range(tok[1], 0, 65535, &ncells)) return false;
+    if (ntok == 3 && !parse_u32_range(tok[2], 0, 65535, &progress)) return false;
+    out->d.scan_end.progress = (uint16_t)progress;
+    out->d.scan_end.has_progress = ntok == 3;
     out->kind = SENT_MSG_SCAN_END;
     out->d.scan_end.ncells = (uint16_t)ncells;
     return true;

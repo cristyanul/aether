@@ -339,6 +339,7 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
                 break;
             case SENT_MSG_SCAN_END:
                 save_base = s_lte.scan_learning;   // this scan added to the baseline
+                if (m->d.scan_end.has_progress) lte_scan_progress(&s_lte, m->d.scan_end.progress);
                 new_anom = lte_on_scan_end(&s_lte, m->d.scan_end.ncells, t);
                 macro_move = lte_take_macro_move(&s_lte);
                 if (new_anom) top = s_lte.top_anom;

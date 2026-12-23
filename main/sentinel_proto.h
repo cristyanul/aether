@@ -66,9 +66,12 @@ typedef struct {
     uint8_t  width_mhz;
 } sentinel_cell_t;
 
-// SCAN,<ncells>: the S3 finished one full LTE scan, after its CELL frames.
+// SCAN,<ncells>[,<progress>]: the S3 finished one LTE scan, after its CELL frames. progress: how much of
+// the raster it has visited since boot, in sixteenths of a full circle, wrapping.
 typedef struct {
     uint16_t ncells;
+    uint16_t progress;
+    bool     has_progress;
 } sentinel_scan_end_t;
 
 // SPEC,<center_mhz>,<bw_mhz>,<peak_dbm>,<floor_dbm>,<b0>:<b1>:...
