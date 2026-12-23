@@ -135,12 +135,13 @@
                         <span class="label-text">Phone companion over Bluetooth (transmits while on, also in Silent)</span>
                     </div>
                     <div id="companion-box" style="margin-bottom:1.25rem;color:#a1a1aa;font-size:0.78rem;">
-                        <p style="margin-bottom:0.5rem;">PIN: <strong id="companion-pin">—</strong> · Paired phones: <span id="companion-phones">0</span></p>
+                        <p style="margin-bottom:0.5rem;">Paired phones: <span id="companion-phones">0</span></p>
+                        <p id="companion-pair-end" style="margin-bottom:0.5rem;"></p>
                         <p id="companion-hint" style="margin-bottom:0.5rem;">Pair with any BLE app, for example nRF Connect, and subscribe to the alert characteristic. Its ID ends in 0004. A notification is cut short unless the app asks for a larger MTU; reading the characteristic gives the whole alert.</p>
+                        <p style="margin-bottom:0.5rem;">Next connection (not tested): Android: nRF Connect, tab Bonded. iPhone: scan without a filter and tap the entry for Aether; it may have no name.</p>
                         <p style="margin-bottom:0.75rem;">Save the configuration first. Pairing is possible for 5 minutes, starting when you close this page. Phones already paired stay connected while it is open. To pair another one, switch Bluetooth off on those first.</p>
                         <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
                             <button type="button" class="btn" id="btn-pair" aria-describedby="companion-hint">Pair a phone</button>
-                            <button type="button" class="btn" id="btn-new-pin">New PIN</button>
                             <button type="button" class="btn danger" id="btn-forget">Remove all phones</button>
                         </div>
                         <p id="companion-note" role="status" style="margin-top:0.4rem;min-height:1em;"></p>
@@ -232,7 +233,7 @@
                             <input type="password" id="sta_pass" autocomplete="new-password" minlength="8" maxlength="64" title="8 to 63 characters, or 64 hex digits">
                         </div>
                         <button type="button" class="btn" id="btn-alert-test" aria-describedby="alert-test-note">Send test alert</button>
-                        <p id="alert-test-note" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;">A connected phone gets it at once; the webhook after this page is closed. Save the configuration first.</p>
+                        <p id="alert-test-note" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;">Save the configuration first.</p>
                         <p id="alert-test-status" role="status" style="margin-bottom:0.75rem;color:#a1a1aa;font-size:0.78rem;min-height:1em;"></p>
                         <div class="input-group">
                             <label>LTE Band Region (S3 Sentinel)</label>
@@ -259,7 +260,7 @@
                 <div class="stat-row"><span>Wi-Fi probes</span><span class="stat-value" id="stat-wifi">0/s</span></div>
                 <div class="stat-row"><span>AWDL (AirDrop)</span><span class="stat-value" id="stat-awdl">0/s</span></div>
                 <div class="stat-row"><span>RF Jam Detect</span><span id="jam-status">Paused</span></div>
-                <div class="stat-row"><span style="white-space:nowrap;margin-right:1rem;">Last alert</span><span id="alert-state" style="text-align:right;">None</span></div>
+                <div class="stat-row"><span style="white-space:nowrap;margin-right:1rem;">Last webhook alert</span><span id="alert-state" style="text-align:right;">None</span></div>
                 <div class="stat-row"><span>Phone companion</span><span id="companion-state">Off</span></div>
                 <div class="stat-row"><span>RF Mode</span><span class="stat-value" id="stat-airtime">normal</span></div>
                 <div class="stat-row"><span>Swarm Intel RX</span><span class="stat-value" id="stat-swarm-intel">0</span></div>

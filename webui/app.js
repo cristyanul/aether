@@ -31,7 +31,32 @@ const ALERT_STATES = {
 };
 
 const COMPANION_STATES = {
-    off: 'Off', no_phone: 'No phone paired', pairing: 'Pairing', advertising: 'Advertising', connected: 'Phone connected'
+    off: 'Off', no_phone: 'No phone paired', advertising: 'Advertising', connected: 'Phone connected',
+    failed: 'Could not start, see the log'
+};
+
+// Pairing happens while the page is closed, so the page tells afterwards how it went.
+const PAIR_ENDS = {
+    paired: 'a phone was paired', timeout: 'the time was over', pins: 'too many wrong PINs',
+    unsaved: 'failed, the phone could not be saved', stopped: 'stopped before a phone paired'
+};
+
+function pairEnd(st) {
+    if (!PAIR_ENDS[st.pair_end]) return '';
+    const min = Math.floor(st.pair_end_s / 60);
+    return 'Last pairing: ' + PAIR_ENDS[st.pair_end] + ' (' + (min ? min + ' min ago' : 'just now') + ').';
+}
+
+// What the test alert does on each path.
+const TEST_WEBHOOK = {
+    queued: 'Webhook: queued, sent after this page is closed.',
+    off: 'Webhook: not set up.'
+};
+const TEST_PHONE = {
+    connected: 'Phone: connected, it gets the alert if it is subscribed.',
+    away: 'Phone: paired but not connected. It gets the alert when it is back, unless Aether restarts first.',
+    none: 'Phone: none paired.',
+    off: 'Phone companion: off.'
 };
 
 async function companionPost(path) {
@@ -48,18 +73,18 @@ async function companionPost(path) {
 }
 
 async function pairPhone() {
-    if (await companionPost('pair')) {
-        document.getElementById('companion-note').textContent = 'Close this page: pairing is then possible for 5 minutes.';
-    }
+    const r = await companionPost('pair');
+    if (!r) return;
+    document.getElementById('companion-note').textContent =
+        'PIN: ' + r.companion_pin + '. Close this page, then pair within 5 minutes.';
 }
 
-// "New PIN" and "Remove all phones" are one action.
-async function newPin() {
-    if (!confirm('Make a new PIN and remove all paired phones? They must pair again.')) return;
-    const r = await companionPost('new-pin');
-    if (!r) return;
-    document.getElementById('companion-pin').textContent = r.companion_pin;
-    document.getElementById('companion-note').textContent = 'New PIN set and all phones removed.';
+async function forgetPhones() {
+    if (!confirm('Remove all paired phones? They must pair again.')) return;
+    if (!await companionPost('forget')) return;
+    document.getElementById('companion-phones').textContent = 0;
+    document.getElementById('companion-note').textContent =
+        'All phones removed. Also remove Aether in the Bluetooth settings of the phone.';
 }
 
 // The device never returns the password: the field only says whether one is stored.
@@ -75,7 +100,7 @@ async function sendTestAlert() {
         const res = await fetch('/api/alert/test', { method: 'POST' });
         const r = await res.json().catch(() => null);
         note.textContent = res.ok
-            ? 'Queued. A connected phone gets it at once; the webhook after this page is closed.'
+            ? TEST_WEBHOOK[r.webhook] + ' ' + TEST_PHONE[r.phone]
             : (r?.status || 'Error ' + res.status);
     } catch (e) {
         note.textContent = 'Offline \u2014 could not reach Aether.';
@@ -160,8 +185,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('sta_ssid').addEventListener('input', e => e.target.setCustomValidity(
         new TextEncoder().encode(e.target.value).length > 32 ? 'The network name is longer than 32 bytes' : ''));
     document.getElementById('btn-pair').addEventListener('click', pairPhone);
-    document.getElementById('btn-new-pin').addEventListener('click', newPin);
-    document.getElementById('btn-forget').addEventListener('click', newPin);
+    document.getElementById('btn-forget').addEventListener('click', forgetPhones);
 
     document.getElementById('config-form').addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -339,7 +363,6 @@ async function fetchConfig() {
         document.getElementById('airtime_adaptive').checked = cfg.airtime_adaptive !== false;
         const cb = document.getElementById('companion_ble_enabled');
         if (cb) cb.checked = !!cfg.companion_ble_enabled;
-        document.getElementById('companion-pin').textContent = cfg.companion_pin || '\u2014';
         const sm = document.getElementById('sentry_mode');
         if (sm) sm.checked = !!cfg.sentry_mode;
         document.getElementById('alert_enabled').checked = cfg.alert_enabled;
@@ -429,6 +452,7 @@ async function fetchStatus() {
         document.getElementById('alert-state').textContent = ALERT_STATES[st.alert_state] || 'None';
         document.getElementById('companion-state').textContent = COMPANION_STATES[st.companion_state] || 'Off';
         document.getElementById('companion-phones').textContent = st.companion_phones || 0;
+        document.getElementById('companion-pair-end').textContent = pairEnd(st);
         const warn = document.getElementById('swarm-key-warning');
         if (warn) warn.style.display = st.swarm_default_key ? '' : 'none';
         const apWarn = document.getElementById('ap-open-warning');

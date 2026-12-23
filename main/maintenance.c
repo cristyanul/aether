@@ -403,7 +403,9 @@ static esp_err_t api_config_post(httpd_req_t *req) {
 }
 
 static esp_err_t api_status_get(httpd_req_t *req) {
-    char buf[1024];
+    char buf[1088];
+    uint32_t pair_end_s;
+    const char *pair_end = ble_companion_pair_end(&pair_end_s);
     uint32_t uptime = esp_log_timestamp() / 1000;
     int64_t epoch_s = s_epoch_offset_s > 0 ? (s_epoch_offset_s + (int64_t)uptime) : 0;
     uint32_t heap = esp_get_free_heap_size();
@@ -429,7 +431,8 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         "\"sentinel_connected\":%u,\"lte_anomaly\":%u,\"airtime_mode\":\"%s\","
         "\"posture\":%u,\"drones\":%u,\"swarm_intel\":%lu,\"ap_open\":%u,\"version\":\"%s\","
         "\"jam_at_open\":%u,\"jam_on\":%u,\"learn_jam\":%u,\"learn_s\":%lu,\"learn_keep\":%u,\"learn_towers\":%u,"
-        "\"alert_state\":\"%s\",\"companion_state\":\"%s\",\"companion_phones\":%u}",
+        "\"alert_state\":\"%s\",\"companion_state\":\"%s\",\"companion_phones\":%u,"
+        "\"pair_end\":\"%s\",\"pair_end_s\":%lu}",
         (unsigned long)uptime, (long long)epoch_s, (unsigned long)heap,
         (unsigned long)decoys_ble_rate(),
         (unsigned long)decoys_154_rate(),
@@ -447,44 +450,55 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         (unsigned)s_jam_at_open, (unsigned)cfg.jam_detect_enabled,
         (unsigned)(cfg.jam_detect_enabled && jam_detect_learning()),
         (unsigned long)learn_s, (unsigned)learn_keep, (unsigned)sentinel_lte_learning(),
-        remote_alert_state(), ble_companion_state(), ble_companion_phones());
+        remote_alert_state(), ble_companion_state(), ble_companion_phones(), pair_end,
+        (unsigned long)pair_end_s);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
 }
 
 static esp_err_t api_alert_test_post(httpd_req_t *req) {
     httpd_resp_set_type(req, "application/json");
-    if (!remote_alert_ready() && !ble_companion_wanted()) {
+    bool web = remote_alert_ready(), on = ble_companion_wanted();
+    unsigned phones = ble_companion_phones();
+    if (!web && !(on && phones)) {
         httpd_resp_set_status(req, "409 Conflict");
-        return httpd_resp_sendstr(req, "{\"status\":\"Switch the phone companion on, or remote alerting with its "
-                                       "webhook URL and Wi-Fi, and save first.\"}");
+        return httpd_resp_sendstr(req, "{\"status\":\"Nobody can receive alerts yet: set up a webhook or pair a "
+                                       "phone.\"}");
     }
     remote_alert_test();
-    return httpd_resp_sendstr(req, "{\"status\":\"queued\"}");
+    char reply[64];
+    snprintf(reply, sizeof(reply), "{\"status\":\"queued\",\"webhook\":\"%s\",\"phone\":\"%s\"}",
+             web ? "queued" : "off",
+             !on ? "off" : ble_companion_linked() ? "connected" : phones ? "away" : "none");
+    return httpd_resp_sendstr(req, reply);
 }
 
+// "Pair a phone": each time with a new PIN, which the page shows before it is closed.
 static esp_err_t api_companion_pair_post(httpd_req_t *req) {
     httpd_resp_set_type(req, "application/json");
-    if (!ble_companion_wanted()) {
+    bool failed = !strcmp(ble_companion_state(), "failed");
+    if (failed || !ble_companion_wanted()) {
         httpd_resp_set_status(req, "409 Conflict");
-        return httpd_resp_sendstr(req, "{\"status\":\"Switch the phone companion on and save first.\"}");
+        return httpd_resp_sendstr(req, failed ? "{\"status\":\"Could not start, see the log.\"}"
+                                              : "{\"status\":\"Switch the phone companion on and save first.\"}");
     }
-    ble_companion_pair();
-    return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
-}
-
-// "New PIN" and "Remove all phones" are one action.
-static esp_err_t api_companion_new_pin_post(httpd_req_t *req) {
     aether_cfg_t c;
     config_snapshot(&c);
     c.companion_pin = config_new_pin();
-    esp_err_t err = config_apply_and_save(&c);
-    ble_companion_forget_all();
-    if (err != ESP_OK) return save_failed(req);
+    if (config_apply_and_save(&c) != ESP_OK) return save_failed(req);
+    ble_companion_pair();
     char reply[64];
     snprintf(reply, sizeof(reply), "{\"status\":\"ok\",\"companion_pin\":%lu}", (unsigned long)c.companion_pin);
-    httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, reply);
+}
+
+static esp_err_t api_companion_forget_post(httpd_req_t *req) {
+    httpd_resp_set_type(req, "application/json");
+    if (!ble_companion_forget_all()) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "{\"status\":\"The phones were not removed. Try again.\"}");
+    }
+    return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
 }
 
 static esp_err_t api_reboot_post(httpd_req_t *req) {
@@ -1209,7 +1223,7 @@ static void http_start(void)
         { .uri = "/api/reboot", .method = HTTP_POST, .handler = api_reboot_post },
         { .uri = "/api/alert/test", .method = HTTP_POST, .handler = api_alert_test_post },
         { .uri = "/api/companion/pair",    .method = HTTP_POST, .handler = api_companion_pair_post },
-        { .uri = "/api/companion/new-pin", .method = HTTP_POST, .handler = api_companion_new_pin_post },
+        { .uri = "/api/companion/forget",  .method = HTTP_POST, .handler = api_companion_forget_post },
         { .uri = "/api/close",  .method = HTTP_POST, .handler = api_close_post },
         { .uri = "/api/ota",    .method = HTTP_POST, .handler = api_ota_post },
         { .uri = "/api/threats", .method = HTTP_GET,  .handler = api_threats_get },

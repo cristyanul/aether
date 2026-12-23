@@ -53,16 +53,20 @@ static const ble_uuid128_t s_posture_uuid = UUID128(0x03);
 static const ble_uuid128_t s_alert_uuid   = UUID128(0x04);
 
 // Set by other tasks.
-static volatile bool s_on, s_page_open, s_pair_asked, s_forget_asked;
-static char s_msg[160] = "no alert since Aether started";
-static portMUX_TYPE s_msg_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool s_on, s_page_open, s_pair_asked;
+static comp_alerts_t s_alerts;   // added to by any task
+static portMUX_TYPE s_alerts_mux = portMUX_INITIALIZER_UNLOCKED;
 // Read by other tasks.
 static volatile comp_mode_t s_mode;
 static volatile uint8_t s_phones;
+static volatile bool s_authed;   // a paired phone is on the link
+static volatile comp_end_t s_end;
+static volatile uint32_t s_end_ms;
+static volatile bool s_forgot;
 
 static bool s_ready;
-static struct ble_npl_event s_tick_ev, s_notify_ev;
-static SemaphoreHandle_t s_ticked;
+static struct ble_npl_event s_tick_ev, s_notify_ev, s_forget_ev;
+static SemaphoreHandle_t s_ticked, s_forget_done;
 static uint16_t s_alert_handle;
 
 // The NimBLE host task's own.
@@ -74,7 +78,12 @@ static comp_mode_t s_addr_mode;   // what the address was made for, COMP_OFF whe
 static uint32_t    s_rotate_ms;
 static uint16_t    s_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint32_t    s_conn_ms;
-static bool        s_known, s_authed, s_slowed;
+static bool        s_known, s_slowed, s_subscribed;
+static bool        s_linking;   // advertising ended in a connection that is not reported yet
+static uint32_t    s_linking_ms;
+static comp_phone_t s_got[COMP_PHONES];
+_Static_assert(sizeof(ble_addr_t) == COMP_ID_LEN && CONFIG_BT_NIMBLE_MAX_BONDS <= COMP_PHONES,
+               "a record for every bond, keyed by its address");
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -136,11 +145,14 @@ static int alert_access(uint16_t conn_handle, uint16_t attr_handle,
 {
     (void)conn_handle; (void)attr_handle; (void)arg;
     if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) return BLE_ATT_ERR_READ_NOT_PERMITTED;
-    char msg[sizeof(s_msg)];
-    portENTER_CRITICAL(&s_msg_mux);
-    memcpy(msg, s_msg, sizeof(msg));
-    portEXIT_CRITICAL(&s_msg_mux);
-    return reply(ctxt, msg, strnlen(msg, sizeof(msg)));
+    char msg[ALERT_TEXT_LEN] = "no alert since Aether started";   // read, never notified
+    alert_item_t it;
+    portENTER_CRITICAL(&s_alerts_mux);
+    uint32_t n = s_alerts.last;
+    if (n) it = *comp_alert(&s_alerts, n);
+    portEXIT_CRITICAL(&s_alerts_mux);
+    if (n) comp_alert_text(&it, n, now_ms(), msg, sizeof(msg));
+    return reply(ctxt, msg, strlen(msg));
 }
 
 #define F_READ  (BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_READ_AUTHEN)
@@ -180,8 +192,9 @@ static int bonded_peers(ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS])
 
 // With CONFIG_BT_NIMBLE_SMP_ID_RESET the last one to go takes our identity key with it, so that a removed
 // phone cannot recognise Aether's address any more.
-static void forget_all(void)
+static void forget_on_host(struct ble_npl_event *ev)
 {
+    (void)ev;
     ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS];
     int n = bonded_peers(peers);
     for (int i = 0; i < n; i++) {
@@ -189,6 +202,36 @@ static void forget_all(void)
         if (rc != 0) ESP_LOGW(TAG, "a paired phone was not removed: %d", rc);
     }
     s_addr_mode = COMP_OFF;
+    s_authed = false;   // the link of a removed phone is closing: nothing more goes to it
+    // Said to be done only when the store is seen to be empty.
+    int left = 0;
+    s_forgot = ble_store_util_bonded_peers(peers, &left, CONFIG_BT_NIMBLE_MAX_BONDS) == 0 && left == 0;
+    s_phones = (uint8_t)left;
+    xSemaphoreGive(s_forget_done);
+}
+
+// ---------------------------------------------------------------- alerts
+
+// Sends a paired, subscribed phone what it has not had, oldest first. Counted as had once the stack takes
+// it: a notification is not confirmed.
+static void send_alerts(void)
+{
+    struct ble_gap_conn_desc desc;
+    if (!s_authed || !s_subscribed || ble_gap_conn_find(s_conn, &desc) != 0) return;
+    uint32_t *got = comp_phone_got(s_got, (const uint8_t *)&desc.peer_id_addr);
+    while (got) {
+        alert_item_t it;
+        portENTER_CRITICAL(&s_alerts_mux);
+        uint32_t n = comp_alert_next(&s_alerts, *got);
+        if (n) it = *comp_alert(&s_alerts, n);
+        portEXIT_CRITICAL(&s_alerts_mux);
+        if (!n) break;
+        char text[ALERT_TEXT_LEN];
+        comp_alert_text(&it, n, now_ms(), text, sizeof(text));
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(text, strlen(text));
+        if (!om || ble_gatts_notify_custom(s_conn, s_alert_handle, om) != 0) break;   // the next tick tries
+        *got = n;
+    }
 }
 
 // ---------------------------------------------------------------- advertising
@@ -273,8 +316,9 @@ static bool adv_start(comp_mode_t mode)
 
 // ---------------------------------------------------------------- the link
 
+// The settings of sdkconfig.defaults that the pairing rests on.
 #if !defined(CONFIG_BT_NIMBLE_STATIC_PASSKEY) || defined(CONFIG_BT_NIMBLE_SM_LEGACY)
-#error "the companion needs CONFIG_BT_NIMBLE_STATIC_PASSKEY=y and CONFIG_BT_NIMBLE_SM_LEGACY=n: see sdkconfig.defaults"
+#error "Your local sdkconfig is old. Run: idf.py set-target esp32c6"
 #endif
 
 // Before any pairing request can arrive.
@@ -284,7 +328,11 @@ static void set_pairing_rules(void)
     ble_hs_cfg.sm_sec_lvl = s_comp.pairing ? 0 : 1;   // 1: NimBLE refuses every pairing request
 }
 
-static void drop(uint16_t conn_handle) { ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM); }
+static void drop(uint16_t conn_handle)
+{
+    s_authed = false;   // nothing more is sent to it
+    ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+}
 
 static int gap_event(struct ble_gap_event *event, void *arg)
 {
@@ -295,14 +343,14 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
         s_adv = COMP_OFF;
+        s_linking = false;
         if (event->connect.status != 0) break;
         s_conn = event->connect.conn_handle;
         s_conn_ms = now_ms();
-        s_authed = s_slowed = false;
+        s_authed = s_slowed = s_subscribed = false;
         // The controller has resolved a paired phone's private address to the one in the bond.
         s_known = ble_gap_conn_find(s_conn, &desc) == 0 && bond_of(&desc.peer_id_addr, &sec) &&
                   sec.authenticated;
-        if (!s_known) comp_try(&s_comp);   // counted unless it ends up paired; nothing outside pairing mode
         set_pairing_rules();
         if (!s_known && !s_comp.pairing) {
             drop(s_conn);
@@ -314,12 +362,21 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 
     case BLE_GAP_EVENT_ADV_COMPLETE:   // also when a change of the bonds stopped it
         s_adv = COMP_OFF;
+        // Reason 0: a connection ended it and CONNECT follows. Nothing new goes on the air until then.
+        if (event->adv_complete.reason == 0 && s_conn == BLE_HS_CONN_HANDLE_NONE) {
+            s_linking = true;
+            s_linking_ms = now_ms();
+        }
         break;
 
     case BLE_GAP_EVENT_DISCONNECT:
-        comp_tried(&s_comp, false);
         ble_svc_gap_device_name_set("");
         s_conn = BLE_HS_CONN_HANDLE_NONE;
+        s_authed = s_subscribed = false;
+        break;
+
+    case BLE_GAP_EVENT_SUBSCRIBE:   // also when encryption restores a paired phone's subscription
+        if (event->subscribe.attr_handle == s_alert_handle) s_subscribed = event->subscribe.cur_notify;
         break;
 
     case BLE_GAP_EVENT_PASSKEY_ACTION:
@@ -330,21 +387,33 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_ENC_CHANGE:
         if (event->enc_change.status == 0 && ble_gap_conn_find(event->enc_change.conn_handle, &desc) == 0 &&
             desc.sec_state.encrypted && desc.sec_state.authenticated) {
+            // Read back: NimBLE goes on as if nothing happened when it could not write a bond.
+            if (!bond_of(&desc.peer_id_addr, &sec) || !sec.authenticated) {
+                ESP_LOGW(TAG, "pairing failed: the bond was not saved");
+                comp_unsaved(&s_comp);
+                drop(event->enc_change.conn_handle);
+                break;
+            }
+            if (!s_known) comp_paired(&s_comp);
             s_authed = s_known = true;
-            comp_tried(&s_comp, true);
         } else if (event->enc_change.status != 0) {
-            comp_tried(&s_comp, false);
+            // A timeout has no PARING_COMPLETE; the other failures were counted there.
+            if (event->enc_change.status == BLE_HS_ETIMEOUT) comp_failed(&s_comp);
+            drop(event->enc_change.conn_handle);
         }
         break;
 
     case BLE_GAP_EVENT_PARING_COMPLETE:
-        if (event->pairing_complete.status != 0) comp_tried(&s_comp, false);
+        if (event->pairing_complete.status != 0) {   // one per failed pairing
+            comp_failed(&s_comp);
+            drop(event->pairing_complete.conn_handle);
+        }
         break;
 
     case BLE_GAP_EVENT_REPEAT_PAIRING:
         // A phone that lost its bond pairs again, but only in pairing mode.
         if (s_comp.pairing && ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
-            comp_try(&s_comp);
+            s_known = false;
             ble_store_util_delete_peer(&desc.peer_id_addr);
             return BLE_GAP_REPEAT_PAIRING_RETRY;
         }
@@ -361,27 +430,18 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 static void tick_on_host(struct ble_npl_event *ev)
 {
     (void)ev;
-    if (s_forget_asked) {
-        s_forget_asked = false;
-        forget_all();
-    }
     if (s_pair_asked) {
         s_pair_asked = false;
         comp_arm(&s_comp);
     }
     ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS];
     s_phones = (uint8_t)bonded_peers(peers);
+    comp_phones_keep(s_got, (const uint8_t *)peers, s_phones);
     bool connected = s_conn != BLE_HS_CONN_HANDLE_NONE;
     s_mode = comp_step(&s_comp, s_on, s_page_open, connected, s_phones, now_ms());
 
-    if (comp_take_new_pin(&s_comp)) {
-        aether_cfg_t cfg;
-        config_snapshot(&cfg);
-        cfg.companion_pin = config_new_pin();
-        if (config_apply_and_save(&cfg) != ESP_OK) ESP_LOGW(TAG, "the new PIN was not saved");
-        else ESP_LOGW(TAG, "a wrong PIN was tried: new PIN on the web page");
-    }
-
+    s_end = s_comp.ended;
+    s_end_ms = s_comp.ended_ms;
     set_pairing_rules();
 
     if (connected) {
@@ -397,8 +457,9 @@ static void tick_on_host(struct ble_npl_event *ev)
 
     comp_mode_t want = s_mode == COMP_ADVERTISING || s_mode == COMP_PAIRING ? s_mode : COMP_OFF;
     bool due = s_adv != COMP_OFF && (int32_t)(now_ms() - s_rotate_ms) >= 0;
+    if (s_linking && now_ms() - s_linking_ms >= 2000) s_linking = false;   // CONNECT never came
     if (s_on) {
-        if (!s_held || s_adv != want || due) {
+        if (!s_linking && (!s_held || s_adv != want || due)) {
             adv_stop();
             s_held = true;
             if (want != COMP_OFF && adv_start(want)) s_adv = want;
@@ -407,14 +468,14 @@ static void tick_on_host(struct ble_npl_event *ev)
         adv_stop();
         s_held = false;
     }
+    send_alerts();
     xSemaphoreGive(s_ticked);
 }
 
 static void notify_on_host(struct ble_npl_event *ev)
 {
     (void)ev;
-    // For a paired phone that is away NimBLE remembers this, and notifies it when it is back.
-    ble_gatts_chr_updated(s_alert_handle);
+    send_alerts();
 }
 
 // ---------------------------------------------------------------- other tasks
@@ -437,12 +498,14 @@ void ble_companion_init(void)
     int rc = ble_gatts_count_cfg(s_svcs);
     if (rc == 0) rc = ble_gatts_add_svcs(s_svcs);
     s_ticked = xSemaphoreCreateBinary();
-    if (rc != 0 || !s_ticked) {
+    s_forget_done = xSemaphoreCreateBinary();
+    if (rc != 0 || !s_ticked || !s_forget_done) {
         ESP_LOGW(TAG, "BLE GATT companion init failed: %d", rc);
         return;
     }
     ble_npl_event_init(&s_tick_ev, tick_on_host, NULL);
     ble_npl_event_init(&s_notify_ev, notify_on_host, NULL);
+    ble_npl_event_init(&s_forget_ev, forget_on_host, NULL);
     s_ready = true;
 }
 
@@ -466,16 +529,36 @@ void ble_companion_tick(void)
 void ble_companion_notify(const char *msg)
 {
     if (!s_ready) return;
-    portENTER_CRITICAL(&s_msg_mux);
-    strlcpy(s_msg, msg, sizeof(s_msg));
-    portEXIT_CRITICAL(&s_msg_mux);
+    portENTER_CRITICAL(&s_alerts_mux);
+    comp_alert_add(&s_alerts, msg, now_ms());
+    portEXIT_CRITICAL(&s_alerts_mux);
     ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_notify_ev);
+}
+
+bool ble_companion_forget_all(void)
+{
+    if (!s_ready) return false;
+    xSemaphoreTake(s_forget_done, 0);
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_forget_ev);
+    return xSemaphoreTake(s_forget_done, pdMS_TO_TICKS(3000)) && s_forgot;
+}
+
+const char *ble_companion_state(void)
+{
+    if (!s_ready && config_get()->companion_ble_enabled) return "failed";
+    return comp_mode_name(s_mode);
+}
+
+const char *ble_companion_pair_end(uint32_t *age_s)
+{
+    comp_end_t end = s_end;
+    *age_s = end == COMP_END_NONE ? 0 : (now_ms() - s_end_ms) / 1000;
+    return comp_end_name(end);
 }
 
 void ble_companion_set_page_open(bool open) { s_page_open = open; }
 void ble_companion_pair(void)               { s_pair_asked = true; }
-void ble_companion_forget_all(void)         { s_forget_asked = true; }
-const char *ble_companion_state(void)       { return comp_mode_name(s_mode); }
+bool ble_companion_linked(void)             { return s_authed; }
 unsigned ble_companion_phones(void)         { return s_phones; }
 
 #else   // one advertising instance: the decoys need it
@@ -487,8 +570,10 @@ void ble_companion_tick(void) {}
 void ble_companion_notify(const char *msg) { (void)msg; }
 void ble_companion_set_page_open(bool open) { (void)open; }
 void ble_companion_pair(void) {}
-void ble_companion_forget_all(void) {}
+bool ble_companion_forget_all(void) { return false; }
 const char *ble_companion_state(void) { return "off"; }
+const char *ble_companion_pair_end(uint32_t *age_s) { *age_s = 0; return ""; }
+bool ble_companion_linked(void) { return false; }
 unsigned ble_companion_phones(void) { return 0; }
 
 #endif

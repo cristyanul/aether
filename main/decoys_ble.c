@@ -207,7 +207,7 @@ static void companion_step(void)
 {
     ble_companion_tick();
     uint8_t n = AETHER_INSTANCES - (ble_companion_wanted() ? 1 : 0);
-    if (n > s_decoys) configure_instance(n - 1);
+    if (n > s_decoys && configure_instance(n - 1) != 0) return;   // tried again at the next switch
     s_decoys = n;
 }
 

@@ -104,57 +104,101 @@ static void test_pairing_window(void)
     assert(comp_step(&c, true, true, false, 0, 900000) == COMP_NO_PHONE);   // it waits for the page
     assert(comp_step(&c, true, false, false, 0, 900000) == COMP_PAIRING);   // five minutes from closing
     assert(comp_step(&c, true, false, false, 0, 900000 + 299999) == COMP_PAIRING);
+    assert(c.ended == COMP_END_NONE);
     assert(comp_step(&c, true, false, false, 0, 900000 + 300000) == COMP_NO_PHONE && !c.pairing);
-    assert(!comp_take_new_pin(&c));
+    assert(c.ended == COMP_END_TIMEOUT && c.ended_ms == 900000 + 300000);
 
     // Opening the page again, or switching the companion off, ends it.
     comp_arm(&c);
     assert(comp_step(&c, true, false, false, 0, 0) == COMP_PAIRING);
     assert(comp_step(&c, true, true, false, 0, 1) == COMP_NO_PHONE);
+    assert(c.ended == COMP_END_STOPPED && c.ended_ms == 1);
     assert(comp_step(&c, true, false, false, 0, 2) == COMP_NO_PHONE);
     comp_arm(&c);
     assert(comp_step(&c, false, true, false, 0, 3) == COMP_OFF && !c.armed);
     assert(comp_step(&c, true, false, false, 0, 4) == COMP_NO_PHONE);
+    assert(c.ended_ms == 1);   // nothing was running
 }
 
-static void test_attempts(void)
+static void test_pairing_end(void)
 {
     comp_t c = {0};
+    comp_failed(&c);   // outside pairing mode nothing counts
+    assert(c.ended == COMP_END_NONE);
     comp_arm(&c);
     comp_step(&c, true, false, false, 0, 0);
-    for (int i = 0; i < 4; i++) {
-        comp_try(&c);
-        comp_tried(&c, false);
-        comp_tried(&c, false);   // one attempt is reported by more than one event
-    }
-    assert(c.pairing && !comp_take_new_pin(&c));
-    comp_try(&c);
-    comp_tried(&c, false);
+    // Every failure counts, however many one connection brings.
+    for (int i = 0; i < 4; i++) comp_failed(&c);
+    assert(c.pairing);
+    comp_failed(&c);
     assert(!c.pairing);
-    // A guesser learns bits of the PIN from each wrong one: it is not offered twice.
-    assert(comp_take_new_pin(&c) && !comp_take_new_pin(&c));
+    comp_step(&c, true, false, false, 0, 7000);
+    assert(c.ended == COMP_END_PINS && c.ended_ms == 7000);
+    comp_paired(&c);   // late: the mode is over
+    assert(c.ended == COMP_END_PINS);
 
-    // An attempt that is given up counts when the next one starts.
     comp_arm(&c);
-    comp_step(&c, true, false, false, 0, 0);
-    for (int i = 0; i < 6; i++) comp_try(&c);
-    assert(!c.pairing && comp_take_new_pin(&c));
+    comp_step(&c, true, false, false, 0, 8000);
+    for (int i = 0; i < 4; i++) comp_failed(&c);   // the count starts anew
+    assert(c.pairing);
+    comp_paired(&c);
+    comp_step(&c, true, false, true, 1, 9000);
+    assert(!c.pairing && c.ended == COMP_END_PAIRED && c.ended_ms == 9000);
 
-    // Success ends pairing mode; the PIN changes only if somebody had missed.
     comp_arm(&c);
-    comp_step(&c, true, false, false, 0, 0);
-    comp_try(&c);
-    comp_tried(&c, true);
-    assert(!c.pairing && !comp_take_new_pin(&c));
-    comp_arm(&c);
-    comp_step(&c, true, false, false, 0, 0);
-    comp_try(&c);
-    comp_tried(&c, false);
-    comp_try(&c);
-    comp_tried(&c, true);
-    assert(!c.pairing && comp_take_new_pin(&c));
-    comp_tried(&c, true);   // a bonded phone encrypting later is not an attempt
-    assert(!comp_take_new_pin(&c));
+    comp_step(&c, true, false, false, 0, 10000);
+    comp_unsaved(&c);
+    assert(!c.pairing && c.ended == COMP_END_UNSAVED);
+    assert(strcmp(comp_end_name(COMP_END_NONE), "") == 0);
+    assert(strcmp(comp_end_name(COMP_END_PINS), "pins") == 0);
+}
+
+static void test_alerts(void)
+{
+    static comp_alerts_t a;
+    char out[ALERT_TEXT_LEN];
+    assert(comp_alert_next(&a, 0) == 0);   // there is nothing: no placeholder goes to anybody
+
+    comp_alert_add(&a, "Follower", 1000);
+    assert(comp_alert_next(&a, 0) == 1 && comp_alert_next(&a, 1) == 0);
+    comp_alert_text(comp_alert(&a, 1), 1, 1000 + 120000, out, sizeof(out));
+    assert(strcmp(out, "#1 Follower") == 0);
+    comp_alert_text(comp_alert(&a, 1), 1, 1000 + 720000, out, sizeof(out));
+    assert(strcmp(out, "#1 Follower (12 min ago)") == 0);
+
+    // Two close together both wait, oldest first.
+    comp_alert_add(&a, "Jamming", 1001);
+    assert(comp_alert_next(&a, 0) == 1 && comp_alert_next(&a, 1) == 2);
+    // The last four are kept.
+    for (int i = 3; i <= 7; i++) comp_alert_add(&a, i == 7 ? "seventh" : "x", 2000);
+    assert(comp_alert_next(&a, 0) == 4 && comp_alert_next(&a, 5) == 6 && comp_alert_next(&a, 7) == 0);
+    comp_alert_text(comp_alert(&a, 7), 7, 2000, out, sizeof(out));
+    assert(strcmp(out, "#7 seventh") == 0);
+
+    char longest[300];
+    memset(longest, 'm', sizeof(longest) - 1);
+    longest[sizeof(longest) - 1] = '\0';
+    comp_alert_add(&a, longest, 0);
+    comp_alert_text(comp_alert(&a, 8), 8, 600000, out, sizeof(out));
+    assert(strstr(out, " (10 min ago)") && strncmp(out, "#8 mmm", 6) == 0);
+}
+
+static void test_phones(void)
+{
+    comp_phone_t p[COMP_PHONES] = {0};
+    uint8_t id[5][COMP_ID_LEN] = { {0, 1}, {0, 2}, {0, 3}, {0, 4}, {1, 1} };
+    *comp_phone_got(p, id[0]) = 7;
+    assert(*comp_phone_got(p, id[1]) == 0);   // a phone not seen since the start has had nothing
+    assert(*comp_phone_got(p, id[0]) == 7);   // and one that comes back is not told twice
+    assert(*comp_phone_got(p, id[4]) == 0);   // the address type is part of who it is
+    comp_phone_got(p, id[2]);
+    assert(comp_phone_got(p, id[3]) == NULL);   // no room: four bonds are all there can be
+
+    comp_phones_keep(p, &id[0][0], 1);   // the others are not paired any more
+    assert(*comp_phone_got(p, id[0]) == 7);
+    assert(comp_phone_got(p, id[3]) != NULL);
+    comp_phones_keep(p, &id[0][0], 0);
+    assert(*comp_phone_got(p, id[0]) == 0);
 }
 
 static void test_link(void)
@@ -179,7 +223,9 @@ int main(void)
     test_rotation();
     test_modes();
     test_pairing_window();
-    test_attempts();
+    test_pairing_end();
+    test_alerts();
+    test_phones();
     test_link();
     printf("OK\n");
     return 0;

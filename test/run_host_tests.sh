@@ -45,7 +45,7 @@ run swplan  test/swarm_plan_test.c   main/swarm_plan.c
 run chanpl  test/chan_plan_test.c    main/chan_plan.c
 run locate  test/locate_test.c       main/locate.c
 run alert   test/alert_core_test.c   main/alert_core.c
-run compan  test/companion_core_test.c main/companion_core.c
+run compan  test/companion_core_test.c main/companion_core.c main/alert_core.c
 run sentpr  test/sentinel_proto_test.c main/sentinel_proto.c
 run ltegrd  test/lte_guard_test.c    main/lte_guard.c main/sentinel_proto.c
 run webcore test/web_core_test.c     main/web_core.c main/locate.c main/event_log.c main/drone_detect.c main/sentinel_proto.c
