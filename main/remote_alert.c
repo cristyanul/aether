@@ -124,6 +124,12 @@ static void delivery_task(void *arg)
         if (!ready) memset(&s_queue, 0, sizeof(s_queue));   // switched off: what waited is not sent later
         // The user is at the device and may be changing the password: try again as soon as the page closes.
         if (held) s_queue.join_at_ms = now_ms();
+        // Another name or password than the last join used: its failures say nothing about this one.
+        if (s_queue.join_fails && (strcmp(config_get()->sta_ssid, s_cfg.sta_ssid) ||
+                                   strcmp(config_get()->sta_pass, s_cfg.sta_pass))) {
+            s_queue.join_fails = 0;
+            had_session = false;   // no minute between sessions either: the next try comes at once
+        }
         s_listening = s_queue.n && !held && age > ALERT_BEACON_AGE_MS && !alert_join_waiting(&s_queue, now_ms());
         bool due = alert_session_due(&s_queue, now_ms(), held, age, since);
         unlock();
@@ -132,7 +138,13 @@ static void delivery_task(void *arg)
         had_session = true;
         session_ms = now_ms();
         config_snapshot(&s_cfg);
+        uint8_t failed = s_queue.join_fails;   // only this task changes it
         alert_session_run(&s_queue, &LINK, &s_last);
+        // Once in a series of failed joins, when the page starts to say so: the page need not be open.
+        if (failed < ALERT_JOIN_FAILS_SHOWN && s_queue.join_fails >= ALERT_JOIN_FAILS_SHOWN &&
+            ble_companion_wanted()) {
+            ble_companion_notify("Aether could not join your Wi-Fi");
+        }
     }
 }
 
@@ -232,7 +244,7 @@ const char *remote_alert_state(void)
     bool near = network_age_ms() <= ALERT_BEACON_AGE_MS;
     lock();
     int n = s_queue.n;
-    bool no_join = s_queue.join_fails >= ALERT_JOIN_FAILS_SHOWN, no_room = s_queue.no_room;
+    bool no_join = s_queue.join_fails >= ALERT_JOIN_FAILS_SHOWN, no_room = s_queue.room_fails;
     alert_outcome_t last = s_last;
     unlock();
     if (n && no_join) return "no_join";

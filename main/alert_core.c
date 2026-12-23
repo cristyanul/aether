@@ -9,18 +9,20 @@ void alert_init(alert_state_t *s) { memset(s, 0, sizeof(*s)); }
 bool alert_should_send(alert_state_t *s, uint8_t kind, uint32_t now_ms, uint32_t cooldown_ms)
 {
     if (kind >= ALERT_KIND_COUNT) return false;
+    if (kind == ALERT_JAM) {   // the journal paces these (jam_log_step): a cooldown here would lose one
+        s->jam_told = true;
+        return true;
+    }
     if (kind == ALERT_JAM_END) {
         bool told = s->jam_told;
         s->jam_told = false;
         return told;
     }
-    if (kind == ALERT_JAM) s->jam_told = false;
     // Wraparound-safe: (now - (last + cooldown)) < 0 means still cooling down.
     if (s->sent[kind] && (int32_t)(now_ms - (s->last_ms[kind] + cooldown_ms)) < 0)
         return false;
     s->sent[kind]    = true;
     s->last_ms[kind] = now_ms;
-    if (kind == ALERT_JAM) s->jam_told = true;
     return true;
 }
 
@@ -83,20 +85,23 @@ static void drop(alert_queue_t *q, int i)
     memmove(&q->q[i], &q->q[i + 1], (size_t)(q->n - i) * sizeof(q->q[0]));
 }
 
-static bool waits_twice(const alert_queue_t *q, uint8_t kind)
+static int waiting_of(const alert_queue_t *q, uint8_t kind)
 {
     int n = 0;
     for (int i = 0; i < q->n; i++) n += q->q[i].kind == kind;
-    return n >= 2;
+    return n;
 }
 
 bool alert_queue_push(alert_queue_t *q, uint8_t kind, const char *msg, uint32_t now_ms)
 {
     bool room = q->n < ALERT_QUEUE_LEN;
     if (!room) {
-        int i = 0;
-        while (i < q->n && !waits_twice(q, q->q[i].kind)) i++;
-        drop(q, i < q->n ? i : 0);
+        int victim = 0, most = 0;
+        for (int i = 0; i < q->n; i++) {   // oldest first, so a tie goes to the kind that waits longest
+            int n = waiting_of(q, q->q[i].kind);
+            if (n > most) { most = n; victim = i; }
+        }
+        drop(q, victim);
     }
     alert_item_t *it = &q->q[q->n++];
     snprintf(it->msg, sizeof(it->msg), "%s", msg);
@@ -150,13 +155,13 @@ bool alert_session_due(alert_queue_t *q, uint32_t now_ms, bool held, uint32_t be
 
 bool alert_join_waiting(const alert_queue_t *q, uint32_t now_ms)
 {
-    return q->join_fails && q->join_at_ms - now_ms - 1u < ALERT_JOIN_WAIT_MAX_MS;
+    return (q->join_fails || q->room_fails) && q->join_at_ms - now_ms - 1u < ALERT_JOIN_WAIT_MAX_MS;
 }
 
-static void join_failed(alert_queue_t *q, uint32_t now_ms)
+static void back_off(alert_queue_t *q, uint8_t *fails, uint32_t now_ms)
 {
-    if (q->join_fails < 5) q->join_fails++;
-    uint32_t wait = ALERT_JOIN_WAIT_MS << (q->join_fails - 1);
+    if (*fails < 5) (*fails)++;
+    uint32_t wait = ALERT_JOIN_WAIT_MS << (*fails - 1);
     q->join_at_ms = now_ms + (wait < ALERT_JOIN_WAIT_MAX_MS ? wait : ALERT_JOIN_WAIT_MAX_MS);
 }
 
@@ -174,9 +179,10 @@ void alert_session_run(alert_queue_t *q, const alert_link_t *l, alert_outcome_t 
     alert_link_result_t joined = l->open(ALERT_CONNECT_MS);
     if (joined == ALERT_LINK_NOT_STARTED) return;
     l->lock();
-    if (joined == ALERT_LINK_FAILED) join_failed(q, l->now_ms());
+    if (joined == ALERT_LINK_FAILED) back_off(q, &q->join_fails, l->now_ms());
     else q->join_fails = 0;
-    q->no_room = joined == ALERT_LINK_NO_ROOM;
+    if (joined == ALERT_LINK_NO_ROOM) back_off(q, &q->room_fails, l->now_ms());
+    else q->room_fails = 0;
     l->unlock();
     if (joined != ALERT_LINK_UP) return;
     // A POST starts only with its full time left; what is left stays queued, without a try used.

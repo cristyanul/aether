@@ -127,8 +127,11 @@ static void log_verdict(jam_log_t *log, bool jammed, const jam_status_t *st, uin
         // (at the rising edge duration is just 1 s).
         journal_append(st, t);
         events_record_jam(st->band, st->peak_energy, st->peak_rate, st->duration_s);
-        // From here, so that no "ended" leaves without its "started".
-        remote_alert_jam(st->band, st->peak_energy, st->peak_rate, st->duration_s);
+        // From here, so that no "ended" leaves without its "started". None when the user switched the
+        // detection off: the jammer may still be on.
+        if (config_get()->jam_detect_enabled) {
+            remote_alert_jam(st->band, st->peak_energy, st->peak_rate, st->duration_s);
+        }
     }
 }
 

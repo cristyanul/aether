@@ -432,7 +432,7 @@ static void task_wifi(void *arg) {
         const char *ssid = NULL;
         uint8_t ssid_len = 0;
         uint8_t mac[6];
-        uint8_t ch;
+        uint8_t ch = 0;   // a mirrored probe's channel; ours are picked for each probe below
         bool mirrored = false;
 
         swarm_persona_t rp;
@@ -450,7 +450,6 @@ static void task_wifi(void *arg) {
             vdev_age(d, now);
             memcpy(mac, d->mac, 6);
             prof = &PROFILES[d->profile];
-            ch = coverage_channel(cfg);
             // A real device mostly sends wildcard probes; occasionally it asks
             // for a saved network by name.
             if (d->ssid_len > 0 && (esp_random() % 100) < 35) {

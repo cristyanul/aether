@@ -26,7 +26,7 @@ function jamBand(mask) {
 
 const ALERT_STATES = {
     idle: 'None', queued: 'Queued', waiting: 'Waiting for your Wi-Fi to come into range',
-    sent: 'Sent', failed: 'Failed', no_memory: 'Waiting: not enough free memory for HTTPS',
+    sent: 'Sent', failed: 'Failed', no_memory: 'Not enough memory to send right now',
     no_join: 'Could not join your Wi-Fi: check the password, or a fake network with the same name is near.'
 };
 

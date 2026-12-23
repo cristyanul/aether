@@ -1,4 +1,5 @@
 #include "alert_core.h"
+#include "jam_core.h"   // jam_log_step, which paces the jam alerts
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -319,18 +320,41 @@ static void test_boot_during_join(void) {
     CHECK(f.posts == 1 && fq.n == 0);
 }
 
+// Too little memory waits longer each time, like a failed join, but is not one.
 static void test_no_memory(void) {
+    static const uint32_t wait_min[] = { 1, 2, 4, 8, 15, 15 };
     f_start();
     f.no_room = true;
     fq.join_fails = 3;                       // the join itself worked
     fq.join_at_ms = f.now;
     alert_queue_push(&fq, ALERT_FOLLOWER, "a", f.now);
-    f_run_for(2000);
-    CHECK(f.opens == 1 && f.posts == 0 && f.closes == 0 && fq.n == 1 && fq.q[0].tries == 0);
-    CHECK(fq.no_room && fq.join_fails == 0 && f_last == ALERT_NONE);
+    uint32_t last_open = 0;
+    for (int opens = 0; opens < 7; ) {
+        f.now += 1000;
+        uint32_t since = opens ? f.now - last_open : ALERT_NEVER;
+        if (!alert_session_due(&fq, f.now, false, 0, since)) continue;
+        if (opens) {
+            uint32_t waited = f.now - last_open - f.connect_ms;
+            CHECK(waited >= wait_min[opens - 1] * 60000u && waited <= wait_min[opens - 1] * 60000u + 1000u);
+        }
+        opens++;
+        last_open = f.now;
+        alert_session_run(&fq, &LINK, &f_last);
+        CHECK(f.posts == 0 && f.closes == 0 && fq.n == 1 && fq.q[0].tries == 0 && f_last == ALERT_NONE);
+        CHECK(fq.join_fails == 0 && fq.room_fails == (opens < 5 ? opens : 5));
+    }
     f.no_room = false;
-    f_run_for(60000);
-    CHECK(f.posts == 1 && fq.n == 0 && !fq.no_room && f_last == ALERT_SENT);
+    f.now += ALERT_JOIN_WAIT_MAX_MS;
+    alert_session_run(&fq, &LINK, &f_last);
+    CHECK(f.posts == 1 && fq.n == 0 && fq.room_fails == 0 && f_last == ALERT_SENT);
+
+    // A join that fails after that says nothing about memory any more.
+    f_start();
+    alert_queue_push(&fq, ALERT_FOLLOWER, "a", f.now);
+    fq.room_fails = 2;
+    f.network = false;
+    alert_session_run(&fq, &LINK, &f_last);
+    CHECK(fq.room_fails == 0 && fq.join_fails == 1);
 }
 
 static void test_follower_survives_drones(void) {
@@ -346,17 +370,45 @@ static void test_follower_survives_drones(void) {
     CHECK(q.n == ALERT_QUEUE_LEN && q.q[0].kind == ALERT_FOLLOWER && q.q[7].kind == ALERT_CELL);
 }
 
-// "ended" goes exactly when its "started" went, whatever the cooldown said.
+// The journal paces the starts (jam_log_step), so each one it writes is sent, and "ended" only after one.
 static void test_jam_pairs(void) {
+    jam_log_t log = {0};
     alert_state_t s; alert_init(&s);
-    CHECK(alert_should_send(&s, ALERT_JAM, 1000, 60000));
-    CHECK(alert_should_send(&s, ALERT_JAM_END, 5000, 60000));
-    CHECK(!alert_should_send(&s, ALERT_JAM, 20000, 60000));       // another band, within the minute
-    CHECK(!alert_should_send(&s, ALERT_JAM_END, 70000, 60000));   // so no end for it either
-    CHECK(alert_should_send(&s, ALERT_JAM, 71000, 60000));
-    CHECK(alert_should_send(&s, ALERT_JAM_END, 72000, 60000));    // 67 s after the last "ended" or not
-    CHECK(alert_should_send(&s, ALERT_JAM, 131000, 60000));
-    CHECK(alert_should_send(&s, ALERT_JAM_END, 131500, 60000));
+    int started = 0, ended = 0, sec = 0;
+    // A Wi-Fi alarm from 0 to 12 s, an 802.15.4 jam from 40 s to one hour, then the same band again as soon
+    // as the journal allows it: within a minute of nothing but its own last start.
+    for (; sec <= 3700; sec++) {
+        uint32_t t = 1000000u + (uint32_t)sec * 1000u;
+        uint8_t band = sec < 12 ? 1 : (sec >= 40 && sec < 3600) || (sec >= 3602 && sec < 3650) ? 2 : 0;
+        jam_log_act_t act = jam_log_step(&log, band != 0, band ? band : 2, t);
+        if (act == JAM_LOG_START) { CHECK(alert_should_send(&s, ALERT_JAM, t + 5, 60000)); started++; }
+        if (act == JAM_LOG_END) { CHECK(alert_should_send(&s, ALERT_JAM_END, t, 60000)); ended++; }
+    }
+    CHECK(started == 3 && ended == 3);
+
+    // The same band right after its minute, the alert asked for a few ms later than the log was.
+    CHECK(alert_should_send(&s, ALERT_JAM, 5000064u, 60000));
+    CHECK(alert_should_send(&s, ALERT_JAM, 5060005u, 60000));
+    CHECK(alert_should_send(&s, ALERT_JAM_END, 5060006u, 60000));
+    CHECK(!alert_should_send(&s, ALERT_JAM_END, 5070000u, 60000));   // one "ended" a "started"
+}
+
+// When the queue is full the kind with the most waiting gives way, at a tie the one that waits longest.
+static void test_two_followers_survive_drones(void) {
+    alert_queue_t q = {0};
+    alert_queue_push(&q, ALERT_FOLLOWER, "f1", 0);
+    alert_queue_push(&q, ALERT_FOLLOWER, "f2", 1);
+    char m[8];
+    for (int i = 0; i < 40; i++) { snprintf(m, sizeof(m), "d%d", i); alert_queue_push(&q, ALERT_DRONE, m, 2 + i); }
+    CHECK(q.n == 8 && strcmp(q.q[0].msg, "f1") == 0 && strcmp(q.q[1].msg, "f2") == 0);
+    CHECK(strcmp(q.q[2].msg, "d34") == 0 && strcmp(q.q[7].msg, "d39") == 0);
+
+    alert_queue_t t = {0};
+    static const uint8_t kind[] = { ALERT_CELL, ALERT_DRONE, ALERT_FOLLOWER, ALERT_DRONE,
+                                    ALERT_FOLLOWER, ALERT_JAM, ALERT_JAM_END, ALERT_ROGUE_AP };
+    for (int i = 0; i < 8; i++) { snprintf(m, sizeof(m), "%d", i); alert_queue_push(&t, kind[i], m, i); }
+    alert_queue_push(&t, ALERT_CELL, "new", 9);       // drones and followers two each: the oldest drone
+    CHECK(strcmp(t.q[1].msg, "2") == 0 && strcmp(t.q[0].msg, "0") == 0);
 }
 
 static void test_beacon_age(void) {
@@ -450,6 +502,7 @@ int main(void) {
     test_boot_during_join();
     test_no_memory();
     test_follower_survives_drones();
+    test_two_followers_survive_drones();
     test_jam_pairs();
     test_beacon_age();
     test_ssid_same();
