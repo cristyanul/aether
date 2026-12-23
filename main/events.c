@@ -24,8 +24,11 @@ static void jsonl_append(const evlog_entry_t *e)
     }
     FILE *f = fopen(EVT_JSONL_PATH, mode);
     if (!f) return;
-    fprintf(f, "{\"boot\":%u,\"uptime_min\":%u,\"kind\":%u}\n",
+    fprintf(f, "{\"boot\":%u,\"uptime_min\":%u,\"kind\":%u",
             (unsigned)e->boot, (unsigned)e->uptime_min, (unsigned)e->kind);
+    // A jam's start and end differ only in this: 0 marks the start.
+    if (e->kind == EVLOG_JAM) fprintf(f, ",\"dur\":%u", (unsigned)e->d.jam.duration_s);
+    fputs("}\n", f);
     fclose(f);
 }
 

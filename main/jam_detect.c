@@ -99,11 +99,26 @@ int jam_detect_journal(jam_event_t *out, int max)
     return n;
 }
 
+// Start and end of an alarm, as a pair. `st` is the alarm's latest status.
+static void log_verdict(jam_log_t *log, bool jammed, const jam_status_t *st, uint32_t t)
+{
+    jam_log_act_t act = jam_log_step(log, jammed, st->band, t);
+    if (act == JAM_LOG_START) {
+        // An alarm that never ends must be in the log too. Duration 0 marks the start.
+        events_record_jam(st->band, st->peak_energy, st->peak_rate, 0);
+    } else if (act == JAM_LOG_END) {
+        // The end entry carries the episode's real peak energy/rate and duration
+        // (at the rising edge duration is just 1 s).
+        journal_append(st, t);
+        events_record_jam(st->band, st->peak_energy, st->peak_rate, st->duration_s);
+    }
+}
+
 static void jam_task(void *arg)
 {
     bool was_jammed = false;
     bool abnormal_logged = false;
-    static jam_log_gate_t start_gate, end_gate;
+    static jam_log_t log;
     jam_status_t episode_st = {0};   // latest status of the in-progress episode
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -117,6 +132,7 @@ static void jam_task(void *arg)
             // Toggled off: no verdict stays on the UI/LED, and nothing fed meanwhile is kept.
             s_wifi_trip = false;
             was_jammed = false;
+            log_verdict(&log, false, &episode_st, now_ms());
             if (xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) { jam_reset(&s_state); xSemaphoreGive(s_lock); }
             continue;
         }
@@ -149,23 +165,13 @@ static void jam_task(void *arg)
         if (now_jammed && !was_jammed) {
             ESP_LOGW(TAG, "JAMMING detected: band=%u ED_peak=%ddBm wifi_rate=%u/s",
                      st.band, st.peak_energy, st.peak_rate);
-            // An alarm that never ends must be in the log too. Duration 0 marks the start.
-            if (jam_log_due(&start_gate, st.band, t)) {
-                events_record_jam(st.band, st.peak_energy, st.peak_rate, 0);
-            }
         } else if (!now_jammed && was_jammed) {
-            // Journal on the FALLING edge so the entry carries the episode's real
-            // peak energy/rate and duration (at the rising edge duration is just 1 s).
             ESP_LOGW(TAG, "jamming cleared (band=%u ED_peak=%ddBm wifi_rate=%u/s dur=%us)",
                      episode_st.band, episode_st.peak_energy, episode_st.peak_rate, episode_st.duration_s);
-            if (jam_log_due(&end_gate, episode_st.band, t)) {
-                journal_append(&episode_st, t);
-                events_record_jam(episode_st.band, episode_st.peak_energy,
-                                  episode_st.peak_rate, episode_st.duration_s);
-            }
             remote_alert_jam(episode_st.band, episode_st.peak_energy,
                              episode_st.peak_rate, episode_st.duration_s);
         }
+        log_verdict(&log, now_jammed, &episode_st, t);
         was_jammed = now_jammed;
     }
 }

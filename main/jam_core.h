@@ -63,8 +63,8 @@ typedef struct {
     bool     good_base_set[JAM_WIFI_CHANS]; // which channels were seen during learning
     int8_t   ed_base[JAM_ED_CHANS];
     bool     ed_base_set[JAM_ED_CHANS];
-    int8_t   sdr_base;               // quietest 2.4 GHz sweep peak
-    bool     sdr_base_set;
+    int8_t   sdr_floor;              // quietest 2.4 GHz sweep floor
+    bool     sdr_floor_set;
     bool     abnormal_boot;      // baseline looked already-jammed at startup
 
     // latest sample of each source: held = still valid, fresh = not seen by a tick yet
@@ -112,9 +112,11 @@ void jam_tick(jam_state_t *s, uint32_t now_ms);
 // verdict doesn't persist across a disable.
 void jam_reset(jam_state_t *s);
 bool jam_active(const jam_state_t *s);
-// A log takes at most one entry a minute for one kind (band mask) of alarm.
-typedef struct { uint32_t at[8]; uint8_t set; } jam_log_gate_t;
-bool jam_log_due(jam_log_gate_t *g, uint8_t band, uint32_t now_ms);
+// What to log of the verdict, fed as often as it is known. Starts and ends come in pairs: a start
+// within a minute of the last one of its kind (band mask) is left out, and its end with it.
+typedef struct { uint32_t at[8]; uint8_t set; bool up, written; } jam_log_t;
+typedef enum { JAM_LOG_NONE = 0, JAM_LOG_START, JAM_LOG_END } jam_log_act_t;
+jam_log_act_t jam_log_step(jam_log_t *l, bool jammed, uint8_t band, uint32_t now_ms);
 bool jam_wifi_trip(const jam_state_t *s);
 void jam_get_status(const jam_state_t *s, jam_status_t *out);
 

@@ -3,7 +3,7 @@
 // pulls aggregate health samples from the Wi-Fi sniffer and the 802.15.4 task.
 //
 // Core signature, per band: ENERGY UP *AND* DECODE DOWN. That separates a jammer
-// (lots of RF energy, nothing decodes / TX never completes) from a quiet channel
+// (lots of RF energy, nothing decodes) from a quiet channel
 // (no energy) and a busy-but-healthy channel (energy + decodes fine). A hysteresis
 // state machine rides out brief blips and avoids flapping: it asserts on new tripping
 // samples, and a sample merely still held neither adds to that nor counts as quiet.
@@ -40,9 +40,11 @@
 #define JAM_WIFI_DEAUTH_MIN  8    // deauth+disassoc/s above this = attack
 #define JAM_WIFI_FLOOD_MIN  80    // MGMT good-frames/s floor for a flood (absolute guard)
 #define JAM_WIFI_FLOOD_MULT  4    // ...and must exceed the learned normal ceiling by this factor
-#define JAM_SDR_MARGIN_DB   20    // SDR peak rise over learned band baseline
-#define JAM_SDR_MIN_DBM    (-65)  // absolute SDR peak floor for jamming
-#define JAM_SDR_SPAN_DB     25    // peak-over-floor trip when baseline not yet learned
+// The SDR is judged on the sweep's floor (the 25th percentile of its 16 bins), not its peak: one
+// transmitter covers few bins, so only a signal across most of the band raises the floor.
+#define JAM_SDR_MARGIN_DB   20    // floor rise over the quietest floor learned
+#define JAM_SDR_MIN_DBM    (-65)  // ... and at least this loud
+#define JAM_SDR_NO_DATA    (-98)  // what the S3 reports for bins it could not capture
 // One loud sweep is ordinary Wi-Fi, so only a run of them counts.
 #define JAM_SDR_RUN_ISM     3     // loud sweeps in a row, with decoding collapsed
 #define JAM_SDR_RUN_ALONE  20     // ... where decoding says nothing, and Aether sent nothing
@@ -111,15 +113,19 @@ void jam_reset(jam_state_t *s)
     s->ed_hot = s->sdr_loud = s->sdr_loud_quiet = 0;
 }
 
-bool jam_log_due(jam_log_gate_t *g, uint8_t band, uint32_t now_ms)
+jam_log_act_t jam_log_step(jam_log_t *l, bool jammed, uint8_t band, uint32_t now_ms)
 {
+    if (jammed == l->up) return JAM_LOG_NONE;
+    l->up = jammed;
+    if (!jammed) return l->written ? JAM_LOG_END : JAM_LOG_NONE;
     uint8_t k = band & 7u;
     // The S3 hearing the 802.15.4 jam too does not make it another kind.
     if (k & JAM_BAND_154) k &= (uint8_t)~JAM_BAND_SDR;
-    if ((g->set & (1u << k)) && now_ms - g->at[k] < 60000u) return false;
-    g->set |= (uint8_t)(1u << k);
-    g->at[k] = now_ms;
-    return true;
+    l->written = !(l->set & (1u << k)) || now_ms - l->at[k] >= 60000u;
+    if (!l->written) return JAM_LOG_NONE;
+    l->set |= (uint8_t)(1u << k);
+    l->at[k] = now_ms;
+    return JAM_LOG_START;
 }
 
 bool jam_active(const jam_state_t *s)    { return s->jammed; }
@@ -247,21 +253,21 @@ static bool ed_trip(const jam_state_t *s, uint32_t now_ms)
                       : s->ed_hot >= JAM_ED_HOT_ALONE;
 }
 
-// Far above the quietest peak learned.
+// The whole band loud, and far above how quiet it has been.
 static bool sdr_is_loud(const jam_state_t *s, const jam_sdr_sample_t *r)
 {
-    if (r->peak_dbm < JAM_SDR_MIN_DBM) return false;
-    if (s->sdr_base_set) return (int)r->peak_dbm - (int)s->sdr_base >= JAM_SDR_MARGIN_DB;
-    return (int)r->peak_dbm - (int)r->floor_dbm >= JAM_SDR_SPAN_DB;
+    if (r->floor_dbm < JAM_SDR_MIN_DBM) return false;
+    return !s->sdr_floor_set || (int)r->floor_dbm - (int)s->sdr_floor >= JAM_SDR_MARGIN_DB;
 }
 
 void jam_feed_sdr(jam_state_t *s, const jam_sdr_sample_t *r, uint32_t now_ms)
 {
     if (!r || !r->valid || !is_2g4(r->center_mhz)) return;
     if (s->learning && (int32_t)(now_ms - s->learn_until_ms) < 0) {
-        if (!s->sdr_base_set || r->peak_dbm < s->sdr_base) {
-            s->sdr_base = r->peak_dbm;
-            s->sdr_base_set = true;
+        // A failed capture is not a quiet band.
+        if (r->floor_dbm > JAM_SDR_NO_DATA && (!s->sdr_floor_set || r->floor_dbm < s->sdr_floor)) {
+            s->sdr_floor = r->floor_dbm;
+            s->sdr_floor_set = true;
         }
         return;
     }
@@ -280,9 +286,6 @@ void jam_feed_sdr(jam_state_t *s, const jam_sdr_sample_t *r, uint32_t now_ms)
 static bool sdr_trip(const jam_state_t *s, uint32_t now_ms)
 {
     if (!s->sdr_held) return false;
-    // A 2.4 GHz jammer raises the 802.15.4 channels too: where they are measured and the energy
-    // does not last, a loud sweep is somebody's traffic.
-    if (s->ed_held && s->ed_hot < JAM_ED_HOT_MIN) return false;
     if (!decodes(s)) return s->sdr_loud_quiet >= JAM_SDR_RUN_ALONE;
     return s->sdr_loud >= JAM_SDR_RUN_ISM && decode_collapsed(s, now_ms);
 }

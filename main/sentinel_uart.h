@@ -3,7 +3,7 @@
 // Connects over a dedicated UART (zero Wi-Fi/BLE airtime conflict) using the
 // CRC-16 framed ASCII protocol in sentinel_proto.h. Dispatches:
 //   - CELL, SCAN -> lte_guard (Stingray heuristics + macro-move hint to detector)
-//   - SPEC -> jam_detect (wideband cellular/ISM SDR jam sensing + UI sparkline)
+//   - SPEC -> jam_detect (2.4 GHz sweeps only, for jam sensing) + UI sparkline
 //   - CFO  -> detector (hardware-level MAC-rotation re-linking)
 //   - HB   -> heartbeat / crystal calibration status
 #pragma once
