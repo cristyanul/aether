@@ -19,10 +19,37 @@ Words used: **CFO** (carrier frequency offset) is the small frequency error of a
 | Wrong link between an old and a new address | Two transmitters whose frequency errors differ by less than the measuring noise look the same. No method can separate them. | No link was ever made. | A stranger inherits your trust after you leave in 2.3 % of runs, and in 6.1 % if phones' frequency errors are close together. After an address change the trust follows the right device in 97.7 to 99.7 % of runs, and a stranger in at most 0.75 %. | simulation, `test/detect_core_test.c`, 5 strangers, 2,000 runs each |
 | Spectrum: how steady a level is | An average of K independent pieces still varies by about 1 part in the square root of K. One receiver sees 40 MHz of the 80 MHz band at a time. | 4 pieces per step: about 50 % (C). | 6.9 % for one capture, about 4 % for the three used (C). | simulation, `test/spec_core_test.c`, and calculation |
 | Spectrum: air time used | Looking costs time that the S3 then does not listen. | 12.8 µs of signal per step (C). | 1.23 ms per step, 96 times more. A look at the whole band takes about 0.3 s, about 8 to 10 % of the S3's time. | calculation, and emulator |
-| Jam detection delay | It takes several looks to tell jamming from a short burst. Silence only counts when frames that should arrive do not. | The radio board's signal never raised an alarm, and in Silent Sensor a jammer was not found (D). | A jammer across the whole band: 20 to 40 s. In a very quiet place 60 to 90 s. The alarm ends within 15 s of the jammer. | simulation, `test/jam_core_test.c` |
+| Jam detection delay | It takes several looks to tell jamming from a short burst. Silence only counts when frames that should arrive do not. | The radio board's signal never raised an alarm, and in Silent Sensor a jammer was not found (D). | A jammer across the whole band: 10 to 40 s; on average 13 s with 802.15.4 sensing, 20 s with the S3 alone. In a very quiet place 60 to 90 s. The alarm ends within 15 s of the jammer. | simulation, `test/jam_core_test.c` |
 | Towers: "you moved" while standing still | A weak tower is often missed in a scan by chance. It cannot be zero. | 197 of 200 one-hour runs with two towers of nearly equal strength (D, one-time simulation). | 0 of 200 in that case. 200 days standing still: 1 or 2 false moves with 5 towers heard, 0 with 12 or 23. | simulation, `test/lte_guard_test.c` |
-| Shared radio time on the C6 | One receiver. The shares of Bluetooth, Wi-Fi and 802.15.4 add up to at most all of the time. | The same shares, but the 802.15.4 energy measurement was stopped before it finished (D). | Bluetooth scan: 40 ms of every 100 ms. 802.15.4 in Silent Sensor: 40 ms of about every 500 ms, one of 16 channels at a time. Wi-Fi gets what the chip's sharing logic leaves. | calculation from the settings in the code; the real split is not known |
+| Shared radio time on the C6 | One receiver. The shares of Bluetooth, Wi-Fi and 802.15.4 add up to at most all of the time. | The same shares, but the 802.15.4 energy measurement was stopped before it finished (D). | Bluetooth scan: 25 ms of every 100 ms for ordinary advertisements, and 15 ms for the long-range kind. 802.15.4 in Silent Sensor: 40 ms of about every 500 ms, one of 16 channels at a time. Wi-Fi gets what the chip's sharing logic leaves. | calculation from the settings in the code; the real split is not known |
 | Follower and tracking tag delay | A follower and a neighbour look the same until your surroundings change. | The same rule, but with false alarms from false LTE movement and from Aether's own decoys. | 3 changes of surroundings in windows of 45 s: at least 2 to 3 minutes of changing surroundings (E). Never while nothing changes. | calculation from `main/detect_core.c` |
+
+### Distance to the physical limit
+
+"Bound" is the best any receiver of this kind could do. "Factor" is how far Aether is from it. *Estimate* means that a number in the row was assumed, not computed or simulated. "One-time" simulations are not in the repository.
+
+| Path | Bound | Reached | Factor | What keeps it there | How obtained |
+|---|---|---|---|---|---|
+| Crystal offset, one packet at 20 dB | 70.8 Hz short, 10.3 Hz long | 77.1 Hz, 12.6 Hz | 1.1, 1.2 | At the limit | simulation, `test/cfo_core_test.c` |
+| Listening for crystal offsets, share of the S3's listening time | 100 % on two channels | 39 % quiet, 15 to 23 % with traffic | 2.6; 4 to 7 | Memory for the capture, processor time | emulator, and calculation |
+| The same, share of all time | 100 % | 26 % quiet | 3.8 | Towers and spectrum need their time | calculation, and simulation |
+| Wrong link to a stranger | not zero: equal crystals look equal | 2.3 %, or 6.1 % if close together | no known bound | Drift of the crystals | simulation, `test/detect_core_test.c` |
+| Bluetooth on the C6 | 100 % if nothing else listens | 25 % ordinary, 15 % long range | 4; 6.7 | Shared with Wi-Fi and 802.15.4 | calculation from the settings |
+| Wi-Fi on the C6 | the rest of the time, 1 of 13 channels | not known | not known | The chip's sharing logic | needs hardware |
+| 802.15.4 energy | 100 % of the time, 1 of 16 channels | about 8 % | 13 | Shared with Bluetooth and Wi-Fi | calculation from the settings |
+| Follower or tag, delay | 3 changes of surroundings: 2.25 min | 2.25 to 3 min | up to 1.3 | Windows of 45 s | calculation, and one-time simulation |
+| ... with 4 trusted devices on you and 2 strangers passing per 45 s | 3.2 min | 11.2 min | 3.5 | Finding it sooner means false alarms at home | one-time simulation |
+| Towers: one look at the whole range (EU) | 0.07 s of air | 620 s the first time, then a full circle in 1,922 s | about 9,000; 29,000 | The vendor's search, memory, shared time | bound: *estimate* (4.4 ms per retune); reached: simulation, `test/lte_sched_test.c`, *estimate* of 0.15 s per step |
+| Tower sensitivity | about -6 dB, what phones must handle | 90 % of cells at about +3 dB | about 9 dB | The vendor's search looks once and does not average | *estimate* from memory of the standard; one-time simulation |
+| Following tower, in a town | every trip | 298 of 300 trips | 1.01 | At the limit | simulation, `test/lte_guard_test.c` |
+| Spectrum, steadiness of a level | 7.2 % for one capture | 6.9 %; 4 % for three | 1 | At the limit | simulation, `test/spec_core_test.c`; the bound is an approximation |
+| Spectrum, air looked at | 40 of 80 MHz all the time | 1.23 ms per centre every 3 s: 0.04 % | about 1,200 | The S3 listens for crystal offsets instead | calculation |
+| Jammer, delay | 1.4 to 7 s of missing frames | 13 s; S3 alone 20 s | 2 to 14 | One access point must not be missed by chance; 8 loud measurements in a row | bound: calculation for 10 to 2 frames/s; reached: simulation, `test/jam_core_test.c` |
+| Weakest jammer, 802.15.4 | 6.6 dB below the noise | 25 dB above the quiet level | 32 dB | Ordinary traffic swings by 20 dB (*estimate*, claimed for an earlier version) | calculation |
+| Jammer on one Wi-Fi channel | visible | never reported | unlimited | It looks like a microwave oven, or an access point switched off | reading of the code |
+| Drone control link that hops (ELRS) | 3 hops: 24 to 120 ms | 95 % of links within 26 to 40 s at 150 to 500 Hz, 53 s at 100 Hz, 89 s at 50 Hz | about 400 to 1,400 | One look of 48 ms every 3.3 s | simulation, `test/vtx_core_test.c`; packet lengths are *estimates* |
+| Drone Remote ID over Wi-Fi | every frame received | every frame received while the C6 is on its channel | 1 per frame | The channel changes | test, `test/drone_detect_test.c` |
+| Drone video at 2375 and 2505 MHz | one look | three looks in a row, about 7 to 10 s | - | Phones send there in bursts | calculation, and `test/vtx_core_test.c` |
 
 ### The calculations
 
@@ -62,6 +89,8 @@ In quiet air the page's "CFO listening" share should be about 25 % (39 % of 67 %
 
 The S3 sees only LTE towers, on three bands for the chosen region. It does not see 2G, 3G or 5G.
 
+It reads the tower number and area code only from cells that are 10 MHz wide and have two antenna ports. For all others the "area code" alarm can never come, and only frequency, PCI and strength are known.
+
 In simulation (`test/lte_guard_test.c`): in a town, 2 hours of driving with no follower gave a false "following" tower in 1.7 % of trips and 0.12 false "strong" or "area code" alarms per trip. A tower that really followed was flagged in 298 of 300 trips, after 27 scans (about 80 minutes). Where few towers are heard, a following tower was flagged in only 20 of 300 two-hour trips and 246 of 300 four-hour trips.
 
 What it misses:
@@ -87,7 +116,9 @@ When it raises a false alarm:
 - After a false tower was reported at home, a nearby place that shares several towers with home may raise a rare false area code alarm (at worst about one per 9 working days, one-time simulation).
 - "I'm safe" within seconds after power-on at a new place may keep old towers in the stored list. A tower flagged less than 10 minutes after the list was last written is forgotten by a restart.
 
-All tower timing assumes that the S3 needs 0.15 s per frequency step (not measured). At 0.3 s or more, the first sweep takes longer than 12 minutes and a full round longer than an hour.
+All tower timing assumes that the S3 needs 0.15 s per frequency step (not measured). At 0.3 s or more, the first sweep takes longer than 12 minutes and a full round about an hour or longer.
+
+In the EU region the sweep of band 1 ends at 2170 MHz, where the band ends. A false tower between 2170 and 2200 MHz is not seen. 1805 to 1840 MHz is not looked at either.
 
 ### Jamming
 
@@ -108,6 +139,7 @@ Not reported:
 False alarms are possible:
 
 - In a place with hardly any Wi-Fi (fewer than 2 frames a second), loud energy alone counts. A microwave oven or another steady source can raise it.
+- With one access point in range and constantly loud air for an hour, the frames can be missed by chance while an alert waits for its network: 67 of 10,000 runs (one-time simulation). With several Aether devices sharing the channels, one of them may hear too few frames for the usual rule, and the loud air alone then raised an alarm in 44 of 200 such hours (one-time simulation, the same before this version).
 - With 802.15.4 sensing off, three busy routers on channels 1, 6 and 11, or one very busy wide (40 MHz) router close by, can look like a full band. The same applies when most 802.15.4 energy measurements fail. How likely this is depends on the S3's noise, which is not measured.
 
 The S3's levels are not calibrated in dBm, and the thresholds for them are guesses until tried.
@@ -120,7 +152,11 @@ Switching jam detection off during an alarm sends no "ended" alert.
 
 - No 5 GHz, 5.8 GHz or sub-GHz. A drone that uses only those, and sends no Remote ID on 2.4 GHz, is invisible.
 - Every 3 s the S3 captures only a few thousandths of a second of the 2.4 GHz band. A short burst in between is missed.
-- Outside 2.4 GHz it checks two spots, 2375 and 2505 MHz.
+- Outside 2.4 GHz it checks two spots, 2375 and 2505 MHz. A spot must be loud in three looks in a row, so a video signal there is reported after about 7 to 10 s.
+- Phones on LTE band 7, yours too, send from 2500 MHz up. Short uploads raise nothing. An upload that lasts longer than about 7 s, or bursts that happen to meet three looks in a row, can still raise a false drone alarm.
+- A drone control link that hops (ELRS) is reported when three channels were each heard twice in a row. Strong links are found in 95 % of runs within 40 s at 150 to 500 packets a second, 53 s at 100 and 89 s at 50 (simulation, `test/vtx_core_test.c`).
+- Bluetooth earphones hop too. Music raised no false drone alarm in 2,000 runs of 11 minutes, a phone call in 9. **Next to busy Wi-Fi a call uses fewer channels and is mistaken more often: in about 10 % of such runs with 40 channels, about 33 % with 20** (same simulation).
+- Remote ID over Wi-Fi is read to the end of the frame, but only while the C6 is on the drone's channel.
 - A wide video signal at medium strength (about -45 to -55 dBm on the S3's uncalibrated scale) can be missed when the S3's converter noise is high. That noise is not measured (one-time simulation).
 - "Known drone name or maker" is a guess from the network name or address. A camera or gimbal of a drone maker can trigger it.
 
