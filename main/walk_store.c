@@ -23,7 +23,7 @@ static const char *TAG = "aether-walk";
 #define FS_SLACK   16384u    // LittleFS writes a block anew before it frees the old one
 
 // Only while a recording runs: the packer with its numbers, and two blocks, one filling while the other is
-// written. About 33 KB of heap with 512 numbers, 21 KB with 256.
+// written. About 35 KB of heap with 512 numbers, 22 KB with 256.
 typedef struct {
     walk_pack_t pack;
     uint8_t block[2][WALK_BLOCK_LEN];
