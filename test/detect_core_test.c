@@ -549,6 +549,88 @@ static void test_allow_load(void) {
     CHECK(s.nallow == 0);
 }
 
+// A window that ended must stay closed however long the device then runs.
+static void expired_window_run(uint32_t base) {
+    dc_state_t s; dc_init(&s);
+    dc_begin_safe(&s, base, 5000, true);
+    dc_sighting_t a = mk_st(1);
+    uint32_t t = base;
+    for (uint32_t i = 0; i < 50u * 24u * 3600u / 45u; i++) {   // 50 days of ticks
+        t += 45000u;
+        dc_scene_tick(&s, t);
+        dc_ingest(&s, &a, t + 1000u);
+    }
+    CHECK(!trusted(&s, a.id));
+    CHECK(s.nallow == 0);
+}
+
+static void test_expired_window_stays_closed(void) {
+    expired_window_run(0);                       // 50 days also wraps the counter
+    expired_window_run(0xFFFFF000u);             // window itself straddles the wrap
+}
+
+static void test_untrust_survives_open_window(void) {
+    dc_state_t s; dc_init(&s);
+    dc_sighting_t a = mk_st(1);
+    dc_begin_safe(&s, 0, 60000, true);
+    dc_ingest(&s, &a, 1000);
+    CHECK(trusted(&s, a.id));
+    CHECK(dc_allow(&s, a.id, false) == DC_ALLOW_OK);
+    for (uint32_t i = 0; i < 10; i++) dc_ingest(&s, &a, 2000 + i);
+    CHECK(!trusted(&s, a.id));
+    CHECK(s.nallow == 0);
+    CHECK(dc_allow(&s, a.id, true) == DC_ALLOW_OK);
+    CHECK(trusted(&s, a.id) && stored(&s, a.id, 1));
+
+    // a new window is a new decision
+    dc_allow(&s, a.id, false);
+    dc_begin_safe(&s, 3000, 60000, true);
+    dc_ingest(&s, &a, 4000);
+    CHECK(trusted(&s, a.id) && stored(&s, a.id, 0));
+}
+
+// 32 imported learned entries, none of them around.
+static void load_old_junk(dc_state_t *s) {
+    static uint8_t old[DC_ALLOW_MAX * 6];
+    for (int i = 0; i < DC_ALLOW_MAX; i++) memcpy(&old[i * 6], mk_st((uint8_t)(100 + i)).id, 6);
+    dc_init(s);
+    dc_allow_load(s, old, sizeof(old), 6);
+}
+
+static void test_learning_replaces_absent_learned_entries(void) {
+    dc_state_t s; load_old_junk(&s);
+    CHECK(!s.allow_learned);                     // loading is not a change to save
+    dc_begin_safe(&s, 0, 5000, true);
+    for (uint8_t i = 1; i <= 3; i++) {
+        dc_sighting_t x = mk_st(i); dc_ingest(&s, &x, 1000);
+        CHECK(stored(&s, x.id, 0));
+    }
+    CHECK(s.nallow == DC_ALLOW_MAX);
+    CHECK(s.allow_learned);                      // same count, still has to be saved
+    for (uint8_t i = 0; i < 3; i++) CHECK(!stored(&s, mk_st((uint8_t)(100 + i)).id, 0));
+    CHECK(stored(&s, mk_st(103).id, 0));
+
+    // a learned entry whose device is in the table stays
+    load_old_junk(&s);
+    dc_sighting_t here = mk_st(100); dc_ingest(&s, &here, 100);
+    dc_begin_safe(&s, 200, 5000, true);
+    dc_sighting_t x = mk_st(1); dc_ingest(&s, &x, 1000);
+    CHECK(stored(&s, here.id, 0));
+    CHECK(!stored(&s, mk_st(101).id, 0));
+    CHECK(stored(&s, x.id, 0));
+
+    // user entries never give way to learning
+    dc_init(&s);
+    for (uint8_t i = 0; i < DC_ALLOW_MAX; i++) dc_allow(&s, mk_st((uint8_t)(100 + i)).id, true);
+    static dc_allow_ent_t before[DC_ALLOW_MAX];
+    memcpy(before, s.allow, sizeof(before));
+    dc_begin_safe(&s, 0, 5000, true);
+    for (uint8_t i = 1; i <= 3; i++) { dc_sighting_t y = mk_st(i); dc_ingest(&s, &y, 1000); }
+    CHECK(s.nallow == DC_ALLOW_MAX);
+    CHECK(memcmp(before, s.allow, sizeof(before)) == 0);
+    CHECK(!s.allow_learned);
+}
+
 int main(void) {
     test_ingest_adds_and_updates();
     test_scene_survival();
@@ -570,6 +652,9 @@ int main(void) {
     test_rotating_trust_is_session_only();
     test_untrust_clears_flag_and_entry();
     test_allow_load();
+    test_expired_window_stays_closed();
+    test_untrust_survives_open_window();
+    test_learning_replaces_absent_learned_entries();
     if (g_fail) { printf("%d CHECK(s) FAILED\n", g_fail); return 1; }
     printf("OK\n"); return 0;
 }

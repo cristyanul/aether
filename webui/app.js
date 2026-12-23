@@ -379,7 +379,7 @@ function showBlip(d) {
 }
 const ALLOW_NOTES = {
     ok: '',
-    session: 'This device changes its address. It stays trusted until Aether restarts.',
+    session: 'This device changes its address. Trust lasts until the address changes or Aether restarts.',
     full: 'The trusted list is full. Remove a device first.',
     'not saved': 'Could not save. The change lasts until Aether restarts.'
 };

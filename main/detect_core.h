@@ -18,6 +18,7 @@ typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE
 #define DC_F_ALLOW   0x01u   // trusted ("my device")
 #define DC_F_THREAT  0x02u   // currently scored as a follower
 #define DC_F_KEEP    0x04u   // user-trusted rotating address: the trust lives only in this record
+#define DC_F_DENY    0x08u   // user removed trust: learning skips this record
 
 // One stored trust-list entry. Also the NVS layout.
 typedef struct { uint8_t id[6]; uint8_t user; } dc_allow_ent_t;   // user 1 = the user tapped Trust
@@ -102,6 +103,7 @@ typedef struct {
     dc_allow_ent_t allow[DC_ALLOW_MAX];   // oldest first
     int      nallow;
     bool     safe_keep;       // this safe window also stores what it trusts
+    bool     allow_learned;   // learning changed the stored list; the glue saves and clears it
     uint32_t scene_started_ms;
     uint32_t safe_until_ms;
     // tunables (set by dc_init)
@@ -154,7 +156,8 @@ typedef enum { DC_ALLOW_FULL = 0, DC_ALLOW_OK, DC_ALLOW_SESSION, DC_ALLOW_NOT_SA
 dc_allow_result_t dc_allow(dc_state_t *s, const uint8_t id[6], bool on);
 
 // Devices seen close during a safe window are trusted. `keep` also stores the
-// non-rotating ones, while there is room.
+// non-rotating ones; on a full list they replace only learned entries whose
+// device is not in the table.
 void dc_begin_safe(dc_state_t *s, uint32_t now_ms, uint32_t dur_ms, bool keep);
 
 // Replace the trust list with a stored one. `stride` is sizeof(dc_allow_ent_t),

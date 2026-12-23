@@ -59,11 +59,13 @@ static void allow_load(void)
     if (nvs_open(DET_NS, NVS_READWRITE, &h) != ESP_OK) return;
     // The old key counts only while the new one does not exist, so a power cut
     // before the erase cannot bring removed entries back.
-    if (allow_read(h, DET_KEY, sizeof(dc_allow_ent_t)) == ESP_ERR_NVS_NOT_FOUND &&
-        allow_read(h, OLD_KEY, 6) == ESP_OK && allow_save()) {
-        nvs_erase_key(h, OLD_KEY);
-        nvs_commit(h);
+    esp_err_t err = allow_read(h, DET_KEY, sizeof(dc_allow_ent_t));
+    if (err == ESP_ERR_NVS_NOT_FOUND && allow_read(h, OLD_KEY, 6) == ESP_OK && allow_save()) {
+        err = ESP_OK;
     }
+    // Retried every boot: removed addresses must not stay in flash after a power
+    // cut or a failed erase. Erasing an absent key writes nothing.
+    if (err == ESP_OK && nvs_erase_key(h, OLD_KEY) == ESP_OK) nvs_commit(h);
     nvs_close(h);
 }
 
@@ -254,7 +256,6 @@ static void detector_task(void *arg)
         bool got = (xQueueReceive(s_queue, &sg, pdMS_TO_TICKS(1000)) == pdTRUE);
         if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) continue;
         uint32_t t = now_ms();
-        int allow_before = s_state.nallow;
         if (got) dc_ingest(&s_state, &sg, t);
 
         // Swarm: ingest peer threat reports so they corroborate local sightings.
@@ -321,7 +322,10 @@ static void detector_task(void *arg)
         // "I'm safe" grows the allowlist in RAM; persist it so the learned home
         // baseline survives a reboot or reflash. Growth only happens during that
         // window, so this is not a hot-path write.
-        if (s_state.nallow != allow_before) allow_save();
+        if (s_state.allow_learned) {
+            s_state.allow_learned = false;
+            allow_save();
+        }
         xSemaphoreGive(s_lock);
         if (scene_due) sentinel_on_scene_change();
     }

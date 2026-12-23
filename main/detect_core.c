@@ -90,6 +90,23 @@ static void allow_append(dc_state_t *s, const uint8_t id[6], uint8_t user)
     s->allow[s->nallow++].user = user;
 }
 
+// Store a learned device. A full list gives up its oldest learned entry that is
+// not around any more, so old entries cannot block learning for good.
+static void learn_store(dc_state_t *s, const uint8_t id[6])
+{
+    if (s->nallow == DC_ALLOW_MAX) {
+        for (int i = 0; i < s->nallow; i++) {
+            if (!s->allow[i].user && !dc_find(s, s->allow[i].id)) {
+                allow_remove(s, i);
+                break;
+            }
+        }
+        if (s->nallow == DC_ALLOW_MAX) return;
+    }
+    allow_append(s, id, 0);
+    s->allow_learned = true;
+}
+
 void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
 {
     dc_dev_t *d = dc_find(s, sg->id);
@@ -120,13 +137,10 @@ void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
     // Auto-learn: trust devices seen close during a safe window. Wraparound-safe
     // (see dc_due_scene / peer_prune): the raw uint32 ms counter wraps every
     // ~49.7 days, so compare via signed subtraction, not an absolute `now < until`.
-    if ((int32_t)(now_ms - s->safe_until_ms) < 0 && sg->rssi >= s->rssi_close) {
+    if ((int32_t)(now_ms - s->safe_until_ms) < 0 && sg->rssi >= s->rssi_close &&
+        !(d->flags & DC_F_DENY)) {
         d->flags |= DC_F_ALLOW;
-        // Learned entries never push out another one.
-        if (s->safe_keep && !d->rotating && s->nallow < DC_ALLOW_MAX &&
-            allow_index(s, d->id) < 0) {
-            allow_append(s, d->id, 0);
-        }
+        if (s->safe_keep && !d->rotating && allow_index(s, d->id) < 0) learn_store(s, d->id);
     }
 }
 
@@ -140,6 +154,9 @@ bool dc_due_scene(const dc_state_t *s, uint32_t now_ms)
 // credit devices present in both scenes with a survived transition.
 void dc_scene_tick(dc_state_t *s, uint32_t now_ms)
 {
+    // Drag an ended window along, or it reads as open again 2^31 ms later.
+    if ((int32_t)(now_ms - s->safe_until_ms) >= 0) s->safe_until_ms = now_ms;
+
     int prev = 0, curr = 0, both = 0;
     for (int i = 0; i < s->ndev; i++) {
         if (s->dev[i].in_prev_scene) prev++;
@@ -219,12 +236,12 @@ dc_allow_result_t dc_allow(dc_state_t *s, const uint8_t id[6], bool on)
     dc_dev_t *d = dc_find(s, id);
     int i = allow_index(s, id);
     if (!on) {
-        if (d) d->flags &= ~(DC_F_ALLOW | DC_F_KEEP);
+        if (d) d->flags = (uint8_t)((d->flags & ~(DC_F_ALLOW | DC_F_KEEP)) | DC_F_DENY);
         if (i >= 0) allow_remove(s, i);
         return DC_ALLOW_OK;
     }
     if (d && d->rotating) {
-        d->flags |= DC_F_ALLOW | DC_F_KEEP;
+        d->flags = (uint8_t)((d->flags & ~DC_F_DENY) | DC_F_ALLOW | DC_F_KEEP);
         return DC_ALLOW_SESSION;
     }
     if (i >= 0) {
@@ -237,7 +254,7 @@ dc_allow_result_t dc_allow(dc_state_t *s, const uint8_t id[6], bool on)
         }
         allow_append(s, id, 1);
     }
-    if (d) d->flags |= DC_F_ALLOW;
+    if (d) d->flags = (uint8_t)((d->flags & ~DC_F_DENY) | DC_F_ALLOW);
     return DC_ALLOW_OK;
 }
 
@@ -252,6 +269,7 @@ void dc_allow_load(dc_state_t *s, const uint8_t *blob, size_t len, size_t stride
 void dc_begin_safe(dc_state_t *s, uint32_t now_ms, uint32_t dur_ms, bool keep)
 {
     s->safe_keep = keep;
+    for (int i = 0; i < s->ndev; i++) s->dev[i].flags &= (uint8_t)~DC_F_DENY;
     s->safe_until_ms = now_ms + dur_ms;
     // Re-learning the surroundings re-establishes the per-kind tracker baselines.
     memset(s->kind_baseline, 0, sizeof(s->kind_baseline));
