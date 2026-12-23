@@ -7,6 +7,7 @@
 // when that is on (ble_companion.h), and queues it for the webhook when alerting is on and both the webhook
 // and the Wi-Fi for alerts are set: one task joins the user's network when its beacon is near and posts what
 // waits (wifi_uplink.h). Both paths are off by default. Delivery was not tried on a radio.
+
 // What one HTTPS request needs: in one piece, and in all. The emulated peak was 33 KB, plus 10 KB of
 // margin. Not measured on hardware.
 #define TLS_MIN_BLOCK     (20 * 1024)

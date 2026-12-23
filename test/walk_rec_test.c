@@ -804,8 +804,9 @@ static void test_links(void)
     }
 }
 
-// Strangers around: `n` of them at a time, each for `stay` seconds, and one follower.
-static void crowd(uint32_t n, uint32_t stay, uint32_t minutes, uint32_t seed)
+// Strangers around: `n` of them at a time, each for `stay` seconds, and one follower. `often` and `f_often`:
+// in how many of a hundred seconds a stranger and the follower are heard.
+static void crowd(uint32_t n, uint32_t stay, uint32_t minutes, uint32_t seed, uint32_t often, uint32_t f_often)
 {
     rnd_state = seed;
     boot();
@@ -815,9 +816,9 @@ static void crowd(uint32_t n, uint32_t stay, uint32_t minutes, uint32_t seed)
         for (uint32_t k = 0; k < n; k++) {
             uint32_t who = 3000 + (sec + k * stay / n) / stay * n + k;
             int level = -60 - (int)(who * 7 % 30) + (int)(rnd() % 7) - 3;
-            sight(t + 1 + k * 8, who, level, DC_TRK_NONE, 1);
+            if (rnd() % 100 < often) sight(t + 1 + k * 8, who, level, DC_TRK_NONE, 1);
         }
-        if (sec > 90) sight(t + 900, FOLLOWER, -58 + (int)(rnd() % 7) - 3, DC_TRK_NONE, 1);
+        if (sec > 90 && rnd() % 100 < f_often) sight(t + 999, FOLLOWER, -58 + (int)(rnd() % 7) - 3, DC_TRK_NONE, 1);
     }
     rec_close();
 }
@@ -837,7 +838,7 @@ static void test_crowd(void)
     for (uint32_t n = 80; n <= 90; n += 10) {
         for (uint32_t stay = 25; stay <= 60; stay += stay == 25 ? 15 : 20) {
             for (uint32_t seed = 1; seed <= 5; seed++) {
-                crowd(n, stay, 5, seed);
+                crowd(n, stay, 5, seed, 100, 100);
                 replay_sum_t s = replay(file_len, &(replay_opt_t){ 0 });
                 bool d = raised_at(direct, ndirect, FOLLOWER), r = raised_at(replayed, nreplayed, FOLLOWER);
                 if (!d || !r) fprintf(stderr, "%u around, %u s each, seed %u: device %d replay %d\n", n, stay, seed, d, r);
@@ -846,13 +847,62 @@ static void test_crowd(void)
         }
     }
 
-    crowd(80, 60, 8, 5);
+    // Heard now and then, an address has long gaps between its records, and is around all the same: the replay
+    // misses none the device raised. The device itself loses it on some seeds, to addresses that just left.
+    int both = 0;
+    for (uint32_t seed = 1; seed <= 10; seed++) {
+        crowd(90, 40, 5, seed, 20, 30);
+        replay_sum_t s = replay(file_len, &(replay_opt_t){ 0 });
+        bool d = raised_at(direct, ndirect, FOLLOWER), r = raised_at(replayed, nreplayed, FOLLOWER);
+        if ((d && !r) || (d != r && !s.crowded)) fprintf(stderr, "90 sparse, seed %u: device %d replay %d\n", seed, d, r);
+        assert((!d || r) && (d == r || s.crowded) && !s.damaged);
+        both += d;
+    }
+    assert(both >= 5);
+
+    // More than the detector holds: the two may differ, but never without the warning. With the addresses that
+    // have just left, 90 around are already more.
+    for (uint32_t n = 90; n <= 120; n += 10) {
+        for (uint32_t seed = 1; seed <= 6; seed++) {
+            crowd(n, seed & 1 ? 25 : 40, 5, seed, 20, 30);
+            replay_sum_t s = replay(file_len, &(replay_opt_t){ 0 });
+            bool d = raised_at(direct, ndirect, FOLLOWER), r = raised_at(replayed, nreplayed, FOLLOWER);
+            if (d != r && !s.crowded) fprintf(stderr, "%u around, seed %u: device %d replay %d\n", n, seed, d, r);
+            assert(d == r || s.crowded);
+        }
+    }
+
+    // Far above its 96 the detector must still choose whom to forget by who was heard longest ago. Given one time
+    // for all who are around, they push each other out and a follower comes up that the device never raised.
+    for (uint32_t seed = 1; seed <= 4; seed++) {
+        crowd(120, 100, 5, seed, 20, 30);
+        replay_sum_t s = replay(file_len, &(replay_opt_t){ 0 });
+        bool d = raised_at(direct, ndirect, FOLLOWER), r = raised_at(replayed, nreplayed, FOLLOWER);
+        if (d != r) fprintf(stderr, "120 around, seed %u: device %d replay %d\n", seed, d, r);
+        assert(d == r && s.crowded);
+    }
+
+    // A present address can go this long between two stored sightings: the replay must still count it present.
+    rec_open(8);
+    pack_one(100000, 1, -60, 0, 0);
+    pack_one(100000 + 8999, 1, -60, 0, 0);
+    pack_one(100000 + 8999 + 9999, 1, -60, 0, 0);
+    rec_close();
+    uint32_t at[4];
+    int rssi[4];
+    assert(stored(100000, at, rssi, 4) == 2 && at[1] == 18998 && STAYS_MS >= at[1]);
+
+    crowd(80, 60, 8, 5, 100, 100);
     replay_sum_t sum = replay(file_len, &(replay_opt_t){ 0 });
     uint32_t d = raised_at(direct, ndirect, FOLLOWER), r = raised_at(replayed, nreplayed, FOLLOWER);
-    assert(d && r && d / 45000 == r / 45000 && !sum.crowded && !sum.damaged);
+    assert(d && r && d / 45000 == r / 45000 && !sum.damaged);
     printf("80 around: %.0f B/s\n", (double)file_len / (8 * 60));
 
-    crowd(250, 60, 3, 5);                            // more than the detector's 96: size and reading only
+    crowd(60, 60, 8, 5, 100, 100);                   // the detector fills up with addresses long gone: no warning
+    sum = replay(file_len, &(replay_opt_t){ 0 });
+    assert(!sum.crowded && sum.addresses > DC_MAX_DEVICES);
+
+    crowd(250, 60, 3, 5, 100, 100);                  // more than the detector's 96: size and reading only
     sum = replay(file_len, &(replay_opt_t){ 0 });
     assert(sum.crowded && !sum.damaged && !sum.skipped && sum.used == file_len && !pack.dropped);
     printf("250 around: %.0f B/s\n", (double)file_len / (3 * 60));

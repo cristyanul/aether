@@ -158,7 +158,7 @@ Off by default. **Its pairing security has had no independent review.**
 - There is no clock. Times come from your phone when you open the page. A jam that starts within a minute of an earlier one gets the later time of writing.
 - A walk recording starts without the device's history, and repeated sightings are thinned. A replay can judge a borderline case differently from the device.
 - A replay shows only the links between changing addresses that the device made on the walk. Other link thresholds cannot be tried in a replay.
-- Follower detection holds 96 devices. With more than that on the air at once it forgets some, and may miss a follower. `tools/replay.sh` says when a recording had such a moment.
+- Follower detection holds 96 devices. With more than that on the air within a few seconds, those that have just left included, it forgets some, and may miss a follower. `tools/replay.sh` says when a recording had such a moment. From there on the replay and the device can differ: the replay can also raise a follower that the device had lost.
 - A recording holds scrambled device addresses and **real cell tower numbers**, also the towers of the place where you last pressed I'm safe, usually your home. Crystal offsets are stored in clear and can partly identify a device across recordings. Event files and packet captures hold network names and addresses. Keep them private.
 
 ## What makes you recognisable
