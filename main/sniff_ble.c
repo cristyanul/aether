@@ -12,6 +12,7 @@
 #include <string.h>
 
 static const char *TAG = "aether-snble";
+static volatile bool s_stopped;   // on purpose, by sniff_ble_stop
 
 static int gap_event(struct ble_gap_event *event, void *arg)
 {
@@ -19,6 +20,11 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     int8_t rssi;
     const uint8_t *data;
     uint8_t len;
+    // A change of the bonds (a phone pairs or is removed) makes NimBLE stop the scan, and it stays stopped.
+    if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) {
+        if (event->disc_complete.reason == BLE_HS_EPREEMPTED && !s_stopped) sniff_ble_start();
+        return 0;
+    }
 #if defined(CONFIG_BT_NIMBLE_EXT_ADV)
     // Extended-advertising builds deliver scan results as EXT_DISC events.
     if (event->type != BLE_GAP_EVENT_EXT_DISC) return 0;
@@ -33,6 +39,9 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     len  = d->length_data;
 
     if (sentinel_is_own_decoy(addr->val)) return 0;  // our S3's decoy, not somebody else's device
+    // An identity type means the controller resolved a bonded phone's private address: the wearer's own,
+    // which would otherwise be the most persistent follower of all.
+    if (addr->type == BLE_ADDR_PUBLIC_ID || addr->type == BLE_ADDR_RANDOM_ID) return 0;
 
     // Intercept S3↔C6 symbiosis frames before polluting follower/world/drone tables.
     if (len > 0 && data) {
@@ -72,6 +81,7 @@ void sniff_ble_start(void)
     // Scan with the controller's PUBLIC address (always present) so we don't
     // depend on a host random address being configured.
     int rc;
+    s_stopped = false;
 #if defined(CONFIG_BT_NIMBLE_EXT_ADV)
     // The decoy runs the controller in extended-advertising mode, so the legacy
     // ble_gap_disc() is rejected (HCI 0x12, Invalid Command Parameters). Use the
@@ -115,6 +125,7 @@ void sniff_ble_start(void)
 
 void sniff_ble_stop(void)
 {
+    s_stopped = true;
     int rc = ble_gap_disc_cancel();
     if (rc == 0) ESP_LOGI(TAG, "BLE observer scan paused");
 }

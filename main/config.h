@@ -66,7 +66,8 @@ typedef struct {
     bool     airtime_adaptive;   // throttle decoy TX under threat/jam for RX dwell
     uint8_t  posture;            // aether_posture_t (0=silent, 1=reactive, 2=cloak, 3=full)
     uint8_t  lte_region;         // 0=EU (B3/B1/B7), 1=NA (B2/B4/B7), 2=APAC (B1/B3/B7)
-    bool     companion_ble_enabled; // expose BLE GATT companion status/posture service
+    bool     companion_ble_enabled; // the phone companion over BLE (ble_companion.h)
+    uint32_t companion_pin;         // its pairing passkey, 100000..999999; random at first boot, never logged
     bool     sentry_mode;           // duty-cycled low-power mode when idle without alerts
 } aether_cfg_t;
 
@@ -82,6 +83,9 @@ void config_snapshot(aether_cfg_t *out);
 
 // Thread-safe sanitize, update in-RAM copy, and persist to NVS.
 esp_err_t config_apply_and_save(const aether_cfg_t *next);
+
+// A random companion PIN, 100000..999999.
+uint32_t config_new_pin(void);
 
 // True if the fleet swarm key is still the built-in compile-time default (which is
 // public). Swarm authenticity is meaningless until a per-fleet key is set.

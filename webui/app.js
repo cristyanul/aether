@@ -29,6 +29,38 @@ const ALERT_STATES = {
     sent: 'Sent', failed: 'Failed'
 };
 
+const COMPANION_STATES = {
+    off: 'Off', no_phone: 'No phone paired', pairing: 'Pairing', advertising: 'Advertising', connected: 'Phone connected'
+};
+
+async function companionPost(path) {
+    const note = document.getElementById('companion-note');
+    try {
+        const res = await fetch('/api/companion/' + path, { method: 'POST' });
+        const r = await res.json().catch(() => null);
+        if (res.ok) return r || {};
+        note.textContent = r?.status || 'Error ' + res.status;
+    } catch (e) {
+        note.textContent = 'Offline \u2014 could not reach Aether.';
+    }
+    return null;
+}
+
+async function pairPhone() {
+    if (await companionPost('pair')) {
+        document.getElementById('companion-note').textContent = 'Close this page: pairing is then possible for 5 minutes.';
+    }
+}
+
+// "New PIN" and "Remove all phones" are one action.
+async function newPin() {
+    if (!confirm('Make a new PIN and remove all paired phones? They must pair again.')) return;
+    const r = await companionPost('new-pin');
+    if (!r) return;
+    document.getElementById('companion-pin').textContent = r.companion_pin;
+    document.getElementById('companion-note').textContent = 'New PIN set and all phones removed.';
+}
+
 // The device never returns the password: the field only says whether one is stored.
 function showStaPassword(set) {
     const el = document.getElementById('sta_pass');
@@ -41,7 +73,9 @@ async function sendTestAlert() {
     try {
         const res = await fetch('/api/alert/test', { method: 'POST' });
         const r = await res.json().catch(() => null);
-        note.textContent = res.ok ? 'Queued. Aether sends it after this page is closed.' : (r?.status || 'Error ' + res.status);
+        note.textContent = res.ok
+            ? 'Queued. A connected phone gets it at once; the webhook after this page is closed.'
+            : (r?.status || 'Error ' + res.status);
     } catch (e) {
         note.textContent = 'Offline \u2014 could not reach Aether.';
     }
@@ -121,6 +155,9 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     document.getElementById('btn-close').addEventListener('click', closePage);
     document.getElementById('btn-alert-test').addEventListener('click', sendTestAlert);
+    document.getElementById('btn-pair').addEventListener('click', pairPhone);
+    document.getElementById('btn-new-pin').addEventListener('click', newPin);
+    document.getElementById('btn-forget').addEventListener('click', newPin);
 
     document.getElementById('config-form').addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -298,6 +335,7 @@ async function fetchConfig() {
         document.getElementById('airtime_adaptive').checked = cfg.airtime_adaptive !== false;
         const cb = document.getElementById('companion_ble_enabled');
         if (cb) cb.checked = !!cfg.companion_ble_enabled;
+        document.getElementById('companion-pin').textContent = cfg.companion_pin || '\u2014';
         const sm = document.getElementById('sentry_mode');
         if (sm) sm.checked = !!cfg.sentry_mode;
         document.getElementById('alert_enabled').checked = cfg.alert_enabled;
@@ -333,6 +371,9 @@ function applyCaps(caps) {
      'ieee154_chan_mask', 'ieee154_beacon_ms'].forEach(function (id) {
         gateControl(id, gate154, chip);
     });
+    // A board with one advertising instance has no companion.
+    gateControl('companion_ble_enabled', !!caps.companion, chip);
+    document.getElementById('companion-box').style.display = caps.companion ? '' : 'none';
 }
 
 function gateControl(id, supported, chip) {
@@ -382,6 +423,8 @@ async function fetchStatus() {
         jamEl.className = st.jam_at_open ? 'jam-status-alert' : '';
         showLearning(st);
         document.getElementById('alert-state').textContent = ALERT_STATES[st.alert_state] || 'None';
+        document.getElementById('companion-state').textContent = COMPANION_STATES[st.companion_state] || 'Off';
+        document.getElementById('companion-phones').textContent = st.companion_phones || 0;
         const warn = document.getElementById('swarm-key-warning');
         if (warn) warn.style.display = st.swarm_default_key ? '' : 'none';
         const apWarn = document.getElementById('ap-open-warning');

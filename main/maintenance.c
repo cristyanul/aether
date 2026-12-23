@@ -43,6 +43,7 @@
 #include "sniff_ble.h"
 #include "web_core.h"
 #include "remote_alert.h"
+#include "ble_companion.h"
 #include "wifi_uplink.h"
 
 static const char *TAG = "aether-maint";
@@ -249,6 +250,7 @@ static esp_err_t api_config_get(httpd_req_t *req) {
     cJSON_AddBoolToObject(root, "s3_ism_tx_enabled", c.s3_ism_tx_enabled);
     cJSON_AddBoolToObject(root, "airtime_adaptive", c.airtime_adaptive);
     cJSON_AddBoolToObject(root, "companion_ble_enabled", c.companion_ble_enabled);
+    cJSON_AddNumberToObject(root, "companion_pin", c.companion_pin);
     cJSON_AddBoolToObject(root, "sentry_mode", c.sentry_mode);
     cJSON_AddNumberToObject(root, "posture", c.posture);
     cJSON_AddNumberToObject(root, "lte_region", c.lte_region);
@@ -260,6 +262,7 @@ static esp_err_t api_config_get(httpd_req_t *req) {
         cJSON_AddBoolToObject(cj, "ble", caps.ble);
         cJSON_AddBoolToObject(cj, "ble_extadv", caps.ble_ext_adv);
         cJSON_AddBoolToObject(cj, "ieee154", caps.ieee154);
+        cJSON_AddBoolToObject(cj, "companion", ble_companion_supported());
         cJSON_AddStringToObject(cj, "chip", caps.chip);
     }
     return send_cjson(req, root);
@@ -400,7 +403,7 @@ static esp_err_t api_config_post(httpd_req_t *req) {
 }
 
 static esp_err_t api_status_get(httpd_req_t *req) {
-    char buf[960];
+    char buf[1024];
     uint32_t uptime = esp_log_timestamp() / 1000;
     int64_t epoch_s = s_epoch_offset_s > 0 ? (s_epoch_offset_s + (int64_t)uptime) : 0;
     uint32_t heap = esp_get_free_heap_size();
@@ -426,7 +429,7 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         "\"sentinel_connected\":%u,\"lte_anomaly\":%u,\"airtime_mode\":\"%s\","
         "\"posture\":%u,\"drones\":%u,\"swarm_intel\":%lu,\"ap_open\":%u,\"version\":\"%s\","
         "\"jam_at_open\":%u,\"jam_on\":%u,\"learn_jam\":%u,\"learn_s\":%lu,\"learn_keep\":%u,\"learn_towers\":%u,"
-        "\"alert_state\":\"%s\"}",
+        "\"alert_state\":\"%s\",\"companion_state\":\"%s\",\"companion_phones\":%u}",
         (unsigned long)uptime, (long long)epoch_s, (unsigned long)heap,
         (unsigned long)decoys_ble_rate(),
         (unsigned long)decoys_154_rate(),
@@ -444,20 +447,44 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         (unsigned)s_jam_at_open, (unsigned)cfg.jam_detect_enabled,
         (unsigned)(cfg.jam_detect_enabled && jam_detect_learning()),
         (unsigned long)learn_s, (unsigned)learn_keep, (unsigned)sentinel_lte_learning(),
-        remote_alert_state());
+        remote_alert_state(), ble_companion_state(), ble_companion_phones());
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
 }
 
 static esp_err_t api_alert_test_post(httpd_req_t *req) {
     httpd_resp_set_type(req, "application/json");
-    if (!remote_alert_ready()) {
+    if (!remote_alert_ready() && !ble_companion_wanted()) {
         httpd_resp_set_status(req, "409 Conflict");
-        return httpd_resp_sendstr(req, "{\"status\":\"Switch remote alerting on, set the webhook URL and the "
-                                       "Wi-Fi for alerts, and save first.\"}");
+        return httpd_resp_sendstr(req, "{\"status\":\"Switch the phone companion on, or remote alerting with its "
+                                       "webhook URL and Wi-Fi, and save first.\"}");
     }
     remote_alert_test();
     return httpd_resp_sendstr(req, "{\"status\":\"queued\"}");
+}
+
+static esp_err_t api_companion_pair_post(httpd_req_t *req) {
+    httpd_resp_set_type(req, "application/json");
+    if (!ble_companion_wanted()) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "{\"status\":\"Switch the phone companion on and save first.\"}");
+    }
+    ble_companion_pair();
+    return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
+}
+
+// "New PIN" and "Remove all phones" are one action.
+static esp_err_t api_companion_new_pin_post(httpd_req_t *req) {
+    aether_cfg_t c;
+    config_snapshot(&c);
+    c.companion_pin = config_new_pin();
+    esp_err_t err = config_apply_and_save(&c);
+    ble_companion_forget_all();
+    if (err != ESP_OK) return save_failed(req);
+    char reply[64];
+    snprintf(reply, sizeof(reply), "{\"status\":\"ok\",\"companion_pin\":%lu}", (unsigned long)c.companion_pin);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, reply);
 }
 
 static esp_err_t api_reboot_post(httpd_req_t *req) {
@@ -1165,7 +1192,7 @@ static void http_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.lru_purge_enable = true;
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 28; // default is 8; we register 25 and want headroom
+    cfg.max_uri_handlers = 30; // default is 8; we register 27 and want headroom
     cfg.send_wait_timeout = 10;
     cfg.recv_wait_timeout = 10;
     if (httpd_start(&srv, &cfg) != ESP_OK) {
@@ -1181,6 +1208,8 @@ static void http_start(void)
         { .uri = "/api/status", .method = HTTP_GET,  .handler = api_status_get },
         { .uri = "/api/reboot", .method = HTTP_POST, .handler = api_reboot_post },
         { .uri = "/api/alert/test", .method = HTTP_POST, .handler = api_alert_test_post },
+        { .uri = "/api/companion/pair",    .method = HTTP_POST, .handler = api_companion_pair_post },
+        { .uri = "/api/companion/new-pin", .method = HTTP_POST, .handler = api_companion_new_pin_post },
         { .uri = "/api/close",  .method = HTTP_POST, .handler = api_close_post },
         { .uri = "/api/ota",    .method = HTTP_POST, .handler = api_ota_post },
         { .uri = "/api/threats", .method = HTTP_GET,  .handler = api_threats_get },
@@ -1227,6 +1256,7 @@ static void back_to_sensing(void)
     world_sensor_set_frozen(false);
     jam_detect_set_paused(false);
     detector_set_paused(false);
+    ble_companion_set_page_open(false);   // pairing mode, if asked for, starts now
     wifi_uplink_hold(false);   // sniffing is back: waiting alerts may leave now
 }
 
@@ -1236,6 +1266,7 @@ bool webui_start(void)
     ESP_LOGW(TAG, "Starting Web UI...");
     // First: ends an alert session, if one runs, and keeps the radio until sensing is back.
     wifi_uplink_hold(true);
+    ble_companion_set_page_open(true);   // paired phones stay; pairing mode ends
 
     // Before anything stops: the page shows it, since no verdict is made while it is served.
     s_jam_at_open = config_get()->jam_detect_enabled && jam_detect_alert();

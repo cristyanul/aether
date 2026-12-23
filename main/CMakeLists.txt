@@ -43,6 +43,7 @@ idf_component_register(
         "pcap_ring.c"
         "pcap_capture.c"
         "ble_companion.c"
+        "companion_core.c"
     INCLUDE_DIRS "."
     REQUIRES bt nvs_flash esp_driver_gpio esp_driver_uart led_strip
              esp_wifi esp_event esp_netif esp_http_server esp_http_client app_update

@@ -2,6 +2,7 @@
 // with esp_http_client over wifi_uplink. The webhook may carry a secret topic: it is in no log or status.
 #include "remote_alert.h"
 #include "alert_core.h"
+#include "ble_companion.h"
 #include "config.h"
 #include "detect_core.h"   // dc_tracker_t / dc_radio_t
 #include "wifi_uplink.h"
@@ -42,6 +43,9 @@ bool remote_alert_ready(void)
     const aether_cfg_t *c = config_get();
     return c->alert_enabled && c->alert_webhook[0] && c->sta_ssid[0] && c->sta_pass[0];
 }
+
+// A paired phone is a path of its own, beside the webhook.
+static bool any_path(void) { return remote_alert_ready() || ble_companion_wanted(); }
 
 // How long ago the network was heard. While the web UI has the radio nothing is heard: as it was then.
 static uint32_t network_age_ms(void)
@@ -131,18 +135,19 @@ void remote_alert_init(void)
     esp_log_level_set("esp-tls", ESP_LOG_NONE);
 }
 
-// Queues `msg` unless its kind is cooling down. ALERT_KIND_COUNT (the test) has no cooldown, but waits only
-// once, so that pressing the button again cannot push real alerts out.
+// Hands `msg` to the companion at once and queues it for the webhook, unless its kind is cooling down.
+// ALERT_KIND_COUNT (the test) has no cooldown, but waits only once, so that pressing the button again cannot
+// push real alerts out.
 static void raise_alert(uint8_t kind, const char *msg)
 {
     uint32_t now = now_ms();
+    bool web = remote_alert_ready();
     lock();
-    bool send = kind != ALERT_KIND_COUNT && alert_should_send(&s_alert, kind, now, ALERT_COOLDOWN_MS);
+    bool send = kind == ALERT_KIND_COUNT || alert_should_send(&s_alert, kind, now, ALERT_COOLDOWN_MS);
     if (kind == ALERT_KIND_COUNT) {
-        send = true;
-        for (int i = 0; i < s_queue.n; i++) if (!strcmp(s_queue.q[i].msg, msg)) send = false;
+        for (int i = 0; i < s_queue.n; i++) if (!strcmp(s_queue.q[i].msg, msg)) web = false;
     }
-    if (send) {
+    if (send && web) {
         if (!alert_queue_push(&s_queue, msg, now)) ESP_LOGW(TAG, "queue full: oldest alert dropped");
         if (!s_task && xTaskCreate(delivery_task, "aether_alert", 8192, NULL, 3, &s_task) != pdPASS) {
             s_task = NULL;
@@ -150,6 +155,7 @@ static void raise_alert(uint8_t kind, const char *msg)
         }
     }
     unlock();
+    if (send && ble_companion_wanted()) ble_companion_notify(msg);
 }
 
 static const char *trk_name(uint8_t k)
@@ -165,7 +171,7 @@ static const char *trk_name(uint8_t k)
 
 void remote_alert_follower(uint8_t radio, uint8_t tracker_kind, int8_t rssi, uint16_t minutes)
 {
-    if (!remote_alert_ready()) return;
+    if (!any_path()) return;
     char msg[160];
     alert_format_follower(msg, sizeof(msg), trk_name(tracker_kind),
                           radio == DC_RADIO_WIFI, rssi, minutes);
@@ -174,7 +180,7 @@ void remote_alert_follower(uint8_t radio, uint8_t tracker_kind, int8_t rssi, uin
 
 void remote_alert_jam(uint8_t band, int8_t peak_energy, uint16_t rate, uint16_t dur_s)
 {
-    if (!remote_alert_ready()) return;
+    if (!any_path()) return;
     char msg[160];
     alert_format_jam(msg, sizeof(msg), band, peak_energy, rate, dur_s);
     raise_alert(dur_s ? ALERT_JAM_END : ALERT_JAM, msg);
@@ -182,7 +188,7 @@ void remote_alert_jam(uint8_t band, int8_t peak_energy, uint16_t rate, uint16_t 
 
 void remote_alert_cell(uint8_t band, uint16_t pci, uint8_t flags, int16_t sig_dbm)
 {
-    if (!remote_alert_ready()) return;
+    if (!any_path()) return;
     char msg[160];
     alert_format_cell(msg, sizeof(msg), band, pci, flags, sig_dbm);
     raise_alert(ALERT_CELL, msg);
@@ -190,7 +196,7 @@ void remote_alert_cell(uint8_t band, uint16_t pci, uint8_t flags, int16_t sig_db
 
 void remote_alert_drone(const char *src, const char *label, uint16_t freq_mhz, int8_t rssi)
 {
-    if (!remote_alert_ready()) return;
+    if (!any_path()) return;
     char msg[160];
     alert_format_drone(msg, sizeof(msg), src, label, freq_mhz, rssi);
     raise_alert(ALERT_DRONE, msg);
@@ -198,7 +204,7 @@ void remote_alert_drone(const char *src, const char *label, uint16_t freq_mhz, i
 
 void remote_alert_rogue_ap(const char *ssid, uint8_t channel, int8_t rssi)
 {
-    if (!remote_alert_ready()) return;
+    if (!any_path()) return;
     char msg[160];
     alert_format_rogue_ap(msg, sizeof(msg), ssid, channel, rssi);
     raise_alert(ALERT_ROGUE_AP, msg);
@@ -206,7 +212,7 @@ void remote_alert_rogue_ap(const char *ssid, uint8_t channel, int8_t rssi)
 
 void remote_alert_test(void)
 {
-    if (remote_alert_ready()) raise_alert(ALERT_KIND_COUNT, "aether: test alert");
+    if (any_path()) raise_alert(ALERT_KIND_COUNT, "aether: test alert");
 }
 
 const char *remote_alert_state(void)

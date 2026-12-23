@@ -38,6 +38,11 @@ static uint16_t clamp_u16(uint16_t v, uint16_t lo, uint16_t hi)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+uint32_t config_new_pin(void)
+{
+    return 100000u + esp_random() % 900000u;
+}
+
 void config_sanitize(aether_cfg_t *c)
 {
     // BLE advertising interval: legal minimum is 20 ms; the field feeds a
@@ -69,6 +74,7 @@ void config_sanitize(aether_cfg_t *c)
     c->sta_pass[sizeof(c->sta_pass) - 1] = '\0';
     if (!c->sta_ssid[0]) c->sta_pass[0] = '\0';
     if (c->posture > 3) c->posture = 0;
+    if (c->companion_pin < 100000u || c->companion_pin > 999999u) c->companion_pin = config_new_pin();
     if (c->lte_region > 2) c->lte_region = 0;
 }
 
@@ -105,6 +111,7 @@ void config_set_defaults(aether_cfg_t *c)
     c->posture            = 0;   // POSTURE_SILENT_SENSOR by default
     c->lte_region         = 0;   // EU (B3/B1/B7)
     c->companion_ble_enabled = false;
+    c->companion_pin         = config_new_pin();
     c->sentry_mode           = false;
 
     // Per-device SoftAP SSID derived from the MAC; WPA2 password is randomly
@@ -182,6 +189,7 @@ static void config_load_keys(nvs_handle_t h)
     nvs_get_u8(h, "posture", &s_cfg.posture);
     nvs_get_u8(h, "lte_reg", &s_cfg.lte_region);
     load_bool(h, "ble_cmp",  &s_cfg.companion_ble_enabled);
+    nvs_get_u32(h, "ble_pin", &s_cfg.companion_pin);
     load_bool(h, "sentry",   &s_cfg.sentry_mode);
 }
 
@@ -199,9 +207,13 @@ void config_init(void)
 
     uint8_t ver;
     if (nvs_get_u8(h, CFG_KEY_VERSION, &ver) == ESP_OK) {
+        uint32_t pin;
+        bool have_pin = nvs_get_u32(h, "ble_pin", &pin) == ESP_OK;
         config_load_keys(h);
         nvs_close(h);
         config_sanitize(&s_cfg);
+        // Without this an updated device would have another PIN after every restart.
+        if (!have_pin) config_save();
         ESP_LOGI(TAG, "loaded config (per-key store, ver %u); SoftAP SSID='%s'", ver, s_cfg.softap_ssid);
         return;
     }
@@ -311,6 +323,7 @@ esp_err_t config_save(void)
     KEEP(nvs_set_u8 (h, "posture",  s_cfg.posture));
     KEEP(nvs_set_u8 (h, "lte_reg",  s_cfg.lte_region));
     KEEP(nvs_set_u8 (h, "ble_cmp",  s_cfg.companion_ble_enabled));
+    KEEP(nvs_set_u32(h, "ble_pin",  s_cfg.companion_pin));
     KEEP(nvs_set_u8 (h, "sentry",   s_cfg.sentry_mode));
 #undef KEEP
     esp_err_t committed = nvs_commit(h);
