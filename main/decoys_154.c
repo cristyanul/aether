@@ -8,8 +8,8 @@
 //
 // Runs at lower task priority than the BLE decoy task and paces itself with a
 // configurable inter-beacon delay, and transmits with CCA (clear channel
-// assessment) so it stays polite and never stomps on real traffic. Net effect:
-// BLE performance is unaffected (verified on hardware).
+// assessment) so it stays polite and never stomps on real traffic. The effect on
+// BLE performance is not measured on hardware for this version.
 
 #include "decoys_154.h"
 #include "hw_caps.h"

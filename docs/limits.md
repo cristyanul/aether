@@ -154,7 +154,7 @@ Off by default. **Its pairing security has had no independent review.**
 - The event list holds 32 entries, of which drones and false access points at most 8 each. For those two, more than 4 in a short time are dropped (then one per 2 minutes) and counted.
 - There is no clock. Times come from your phone when you open the page. A jam that starts within a minute of an earlier one gets the later time of writing.
 - A walk recording starts without the device's history, and repeated sightings are thinned. A replay can judge a borderline case differently from the device.
-- A recording holds scrambled device addresses and **real cell tower numbers**. Event files and packet captures hold network names and addresses. Keep them private.
+- A recording holds scrambled device addresses and **real cell tower numbers**, also the towers of the place where you last pressed I'm safe, usually your home. Crystal offsets are stored in clear and can partly identify a device across recordings. Event files and packet captures hold network names and addresses. Keep them private.
 
 ## What makes you recognisable
 

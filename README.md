@@ -177,7 +177,7 @@ A recording lets you check the detection thresholds on a computer, with what you
 3. Press "Download recording".
 4. On a computer with a C compiler, in this repository: `tools/replay.sh aether-walk.bin`. It prints what the detection decided and when. Try other thresholds with `--persist N` (moves a follower must stay through, default 3), `--close DBM` (signal level that counts as close, default -70) and `--scene MS` (length of one time window, default 45000).
 
-Device addresses in the file are scrambled. **The file contains cell tower numbers, which show where you were. Never attach it to a public issue.**
+Device addresses in the file are scrambled. **The file contains cell tower numbers, which show where you were. It also contains the towers of the place where you last pressed I'm safe, usually your home. Crystal offsets are stored in clear and can partly identify a device across recordings. Never attach the file to a public issue.**
 
 To report a problem, send: the "Installed version" from the page, the posture, what happened and what you expected, and the replay output **without its `LTE` lines**. Serial logs can contain the Wi-Fi password of the first start, network names, device addresses and tower numbers. Remove those before you share a log.
 

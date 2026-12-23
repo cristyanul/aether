@@ -6,8 +6,8 @@
 // swarm transport are initialized.
 //
 // Pressing BOOT (GPIO9) toggles the maintenance Web UI (SoftAP + HTTP config /
-// OTA) on and off live, WITHOUT rebooting — the decoys keep running underneath
-// it. The page can also close itself. Note: with Wi-Fi up, all three radios share the single RF front-end via
+// OTA) on and off live, WITHOUT rebooting — only the BLE decoys keep running
+// while it is served. The page can also close itself. Note: with Wi-Fi up, all three radios share the single RF front-end via
 // IDF software coexistence; disabling the Wi-Fi decoys stops the probe flood
 // and returns the airtime budget to BLE / 802.15.4.
 

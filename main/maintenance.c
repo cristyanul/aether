@@ -1326,8 +1326,6 @@ bool webui_start(void)
 {
     if (srv != NULL) return true;
     ESP_LOGW(TAG, "Starting Web UI...");
-    walk_store_ui(true);     // the recording ends here, with the walk's last records
-    sentinel_tests_cut();    // their answer cannot be heard any more
     // First: ends an alert session, if one runs, and keeps the radio until sensing is back.
     wifi_uplink_hold(true);
     ble_companion_set_page_open(true);   // paired phones stay; pairing mode ends
@@ -1372,8 +1370,14 @@ bool webui_start(void)
              (int)chk.ap.ssid_len, (const char *)chk.ap.ssid,
              ch, (int)pwr, (int)chk.ap.authmode);
     http_start();
-    if (!srv) back_to_sensing();
-    return srv != NULL;
+    if (!srv) {
+        back_to_sensing();
+        return false;
+    }
+    // Only now that the page is up: after a failed start a recording goes on, and a test still waits.
+    walk_store_ui(true);     // the recording ends here, with the walk's last records
+    sentinel_tests_cut();    // their answer cannot be heard any more
+    return true;
 }
 
 void webui_stop(void)

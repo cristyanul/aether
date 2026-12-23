@@ -113,27 +113,31 @@ function ago(s) {
     return s < 60 ? 'just now' : Math.floor(s / 60) + ' min ago';
 }
 
+let lastTests = {};   // state of the two radio tests, for the waiting time
+
 // A self-test or ping: asked for here, run after the page is closed (web_core.h).
-function testText(t, ping) {
+function testText(t, ping, linkUp) {
     if (!t || t.state === 'none') return '—';
     if (t.state === 'asked') return 'Runs when you close this page';
     if (t.state === 'running') return 'Running…';
     const at = ' at ' + t.rssi + ' dBm';
     let s;
     if (t.blocked) s = 'Not run: transmitting was switched off when its turn came.';
+    else if (t.cut) s = 'Stopped: the page was opened before the test had finished.';
     else if (ping && t.heard) s = 'Good: the C6 heard the ping of the S3' + at + '.';
     else if (t.heard === 3) s = 'Passed: both radios work. The C6 heard both kinds of test frame' + at + '.';
     else if (t.heard) {
         s = 'Partly: the C6 heard only the ' + (t.heard === 1 ? 'pilot' : 'drone ID') +
             ' frames' + at + '. Try again, with nothing between the two antennas.';
-    } else if (t.cut) s = 'Stopped: the page was opened before the test had finished.';
-    else if (t.sent) s = 'Failed: the S3 says it sent, the C6 heard nothing. Check both antennas and try again.';
+    } else if (t.sent) s = 'Failed: the S3 says it sent, the C6 heard nothing. Check both antennas and try again.';
+    else if (linkUp) s = 'Failed: the S3 is connected, but its radio did not start the test. Try again.';
     else s = 'Failed: no answer from the S3. Check the cable and the power of the S3.';
     return s + ' (' + ago(t.age_s) + ')';
 }
 
 // The walk recording, from /api/status.
 let walkArmed = false;
+let walkError = '';   // stays until the next button press: the status poll must not wipe it
 function showWalk(st) {
     walkArmed = !!st.walk_armed;
     const bytes = st.walk_bytes || 0;
@@ -141,6 +145,7 @@ function showWalk(st) {
     document.getElementById('walk-download').style.display = bytes ? '' : 'none';
     document.getElementById('btn-walk-delete').style.display = bytes ? '' : 'none';
     document.getElementById('walk-state').textContent = [
+        walkError,
         walkArmed ? 'Recording starts when you close this page, after any radio test.' : '',
         bytes ? 'Stored: ' + Math.ceil(bytes / 1024) + ' KB of 384 KB.' : 'No recording stored.',
         st.walk_end === 'full' ? 'It ended early: the space was full.' : '',
@@ -150,6 +155,7 @@ function showWalk(st) {
 }
 
 async function walkPost(body) {
+    walkError = '';
     try {
         const res = await fetch('/api/walk', {
             method: 'POST',
@@ -158,8 +164,11 @@ async function walkPost(body) {
         });
         if (!res.ok) throw new Error((await res.json().catch(() => null))?.status || 'Error ' + res.status);
         await fetchStatus();
+        // The delete button is gone now: the focus must not be lost with it.
+        if (body.delete) document.getElementById('btn-walk').focus();
     } catch (e) {
-        document.getElementById('walk-state').textContent = e.message;
+        walkError = e.message;
+        document.getElementById('walk-state').textContent = walkError;
     }
 }
 
@@ -936,10 +945,13 @@ async function sendSentinelCmd(cmd) {
             body: JSON.stringify({ cmd })
         });
         const r = await res.json().catch(() => null);
+        if (r?.status === 'asked') lastTests[cmd] = 'asked';
+        const both = lastTests.SELFTEST === 'asked' && lastTests.BISTATIC === 'asked';
         if (st) {
             st.textContent = !res.ok ? (r?.status || 'Error ' + res.status)
                 : r?.status === 'asked'
-                    ? 'Runs when you close this page. Open it again after about 30 seconds to see the result.'
+                    ? 'Runs when you close this page. Open it again after about ' + (both ? 40 : 30) +
+                      ' seconds to see the result.'
                     : 'Sent ' + cmd + ' to S3';
         }
     } catch (e) {
@@ -1026,8 +1038,9 @@ async function fetchSentinel() {
                 bi.textContent = b.tx > 0 ? ('waiting (' + b.tx + ' sent)') : 'idle';
             }
         }
-        document.getElementById('sent-selftest').textContent = testText(d.selftest, false);
-        document.getElementById('sent-ping').textContent = testText(d.ping, true);
+        document.getElementById('sent-selftest').textContent = testText(d.selftest, false, d.connected);
+        lastTests = { SELFTEST: d.selftest?.state, BISTATIC: d.ping?.state };
+        document.getElementById('sent-ping').textContent = testText(d.ping, true, d.connected);
         document.getElementById('btn-sent-bistatic').disabled = !d.connected;
         document.getElementById('btn-sent-selftest').disabled = !d.connected;
         document.getElementById('sent-test-note').textContent = d.connected

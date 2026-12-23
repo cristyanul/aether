@@ -51,3 +51,7 @@ CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN=y
 # TLS holds its record buffers only while it uses them: one HTTPS request peaked at 33 KB instead of 50 KB on
 # an emulated C3 against four public servers. Not measured on hardware.
 CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+
+# A walk recording writes flash while the S3 is talking: with the UART interrupt in flash, bytes beyond its
+# 128-byte FIFO are lost for as long as a write or erase lasts.
+CONFIG_UART_ISR_IN_IRAM=y
