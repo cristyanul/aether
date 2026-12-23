@@ -9,6 +9,12 @@ _Static_assert(sizeof(lte_baseline_rec_t) == 20, "stored in NVS: older blobs hav
 
 #define LTE_STRONG_MARGIN_X10   150   // +15.0 dB above the strongest reference cell
 #define LTE_FOLLOW_MOVES_MIN    2
+// With few towers in view they are far apart, and one heard across two moves is nothing unusual.
+#define LTE_FOLLOW_MOVES_FEW    4
+// Cells in view besides the one judged: many from 7, few again below 6. In between nothing changes,
+// so one odd scan cannot switch the rule to and fro. Starts as few.
+#define LTE_MANY_FROM           7
+#define LTE_FEW_BELOW           6
 // Scans after a move before rules B and C overlook a follower. Sooner, one tower that is still in
 // reach of a reference only a scan or two old would be credited with a second move.
 #define LTE_TOLERATE_SCANS      4
@@ -339,6 +345,11 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
         recompute_summary(s);
         return 0;
     }
+    if (complete) {
+        s->view = s->view > 0 ? s->view + ((float)nseen - s->view) / 8 : (float)nseen;
+        if (s->view - 1 >= LTE_MANY_FROM)     s->many_in_view = true;
+        else if (s->view - 1 < LTE_FEW_BELOW) s->many_in_view = false;
+    }
 
     // With no reference yet there is nothing to have moved from, or to compare with.
     bool judge = !learning && nref > 0 && !s->settling;
@@ -351,6 +362,8 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
          (both_unknown >= 2 && !base_recent && other_recent <= spare));                        // C: weak towers only
     // While towers are dropping out we may be on the way somewhere: nothing new is strange then.
     bool newcomers = judge && !s->unconfirmed && (gone_weight == 0 || gone_weight < all / 4);
+
+    int need = s->many_in_view ? LTE_FOLLOW_MOVES_MIN : LTE_FOLLOW_MOVES_FEW;
 
     uint8_t newly = 0;
     int top = -1;
@@ -385,7 +398,7 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
         if (judge && !moved && !s->unconfirmed && r->changed) flags |= LTE_ANOM_TAC_MISMATCH;
         if (survived) {
             if (r->moves < 0xFF) r->moves++;
-            if (r->moves >= LTE_FOLLOW_MOVES_MIN) flags |= LTE_ANOM_FOLLOWING_CELL;
+            if (r->moves >= need) flags |= LTE_ANOM_FOLLOWING_CELL;
         }
         uint8_t fresh = raise_flags(r, flags, now_ms);
         if (fresh && (top < 0 || r->sig_x10 > s->cells[top].sig_x10)) top = i;

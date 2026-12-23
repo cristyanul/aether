@@ -20,7 +20,7 @@ extern "C" {
 typedef enum {
     LTE_ANOM_STRONG_UNKNOWN = 0x01, // new cell >= 15 dB over every reference cell
     LTE_ANOM_TAC_MISMATCH   = 0x02, // unknown TAC on a known PLMN, or a known cell changed identity
-    LTE_ANOM_FOLLOWING_CELL = 0x04, // non-baseline cell that survived 2 moves
+    LTE_ANOM_FOLLOWING_CELL = 0x04, // non-baseline cell that survived 2 moves, 4 with few in view
 } lte_anom_flags_t;
 
 // Identity is PLMN + cell_id when decoded, band + mhz_x10 + PCI when not.
@@ -66,6 +66,8 @@ typedef struct {
     uint32_t learn_until_ms;
     float    tac_evidence;       // that a new strongest cell is really new: see the TAC rule
     uint16_t frames;             // CELL frames since the last scan end
+    float    view;               // cells heard per scan, slowly averaged
+    bool     many_in_view;       // set and cleared by view, with a band between: see the follow rule
     uint8_t  settling;           // scans left that only rebuild the reference: the region changed
     uint8_t  since_move;         // scans since the reference was started over, up to 255
     bool     unconfirmed;        // the reference is as loaded: none of it has been heard yet

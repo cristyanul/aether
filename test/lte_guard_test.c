@@ -500,12 +500,12 @@ static void town_scan(lte_state_t *s, town_t *town, double x, double y, uint32_t
 
 typedef struct { int flagged, flag_scans, following, strong_tac; double moves; } trips_t;
 
-// 300 trips: 20 scans parked at home, then 2 hours at 30 km/h with a wandering heading.
-static trips_t drive(town_t *town, bool follower)
+// Trips: 20 scans parked at home, then `hours` at 30 km/h with a wandering heading.
+static trips_t drive(town_t *town, bool follower, int hours, int trips)
 {
     trips_t t = {0};
     double scans = 0;
-    for (int trip = 0; trip < 300; trip++) {
+    for (int trip = 0; trip < trips; trip++) {
         uint32_t seed = rnd();
         lte_state_t s;
         lte_init(&s);
@@ -513,7 +513,7 @@ static trips_t drive(town_t *town, bool follower)
         double x = 0, y = 0, heading = unit() * 6.283;
         int got = 0;
         bool following = false;
-        for (int k = 0; k < 60; k++) {
+        for (int k = 0; k < 20 + 20 * hours; k++) {
             if (k >= 20) {
                 heading += gauss() * 0.3;
                 x += cos(heading) * 1.5;
@@ -543,26 +543,44 @@ static trips_t drive(town_t *town, bool follower)
 static void sim_town(void)
 {
     town_t town = { 2.5, -60, 6, 0 };
-    trips_t with = drive(&town, true);
+    trips_t with = drive(&town, true, 2, 300);
     printf("town, %.1f heard/scan, follower: flagged in %d/300 after %d scans, %.1f moves/trip\n",
            town.heard_per_scan, with.flagged, with.flagged ? with.flag_scans / with.flagged : 0,
            with.moves / 300);
     town.heard_per_scan = 0;
-    trips_t without = drive(&town, false);
-    printf("town, no follower: FOLLOWING in %d/300 trips, %.2f STRONG/TAC alarms per trip\n",
-           without.following, without.strong_tac / 300.0);
+    // The limit is a rate, 2 %. 4,800 trips to measure it: 1,200 scatter from 15 to 28 around 17.
+    trips_t without = drive(&town, false, 2, 4800);
+    printf("town, no follower: FOLLOWING in %d/4800 trips, %.2f STRONG/TAC alarms per trip\n",
+           without.following, without.strong_tac / 4800.0);
     assert(with.flagged >= 285);
-    assert(without.following <= 6);
-    assert(without.strong_tac <= 90);
+    assert(without.following <= 96);    // 2 %
+    assert(without.strong_tac <= 1440); // 0.3 per trip
 }
 
-// Report only: a few towers that reach far.
+// A few towers that reach far: one that is heard across several moves is nothing unusual.
 static void sim_sparse(void)
 {
     town_t sparse = { 8.0, -52, 3, 0 };
-    trips_t t = drive(&sparse, false);
+    trips_t without = drive(&sparse, false, 2, 300);
     printf("sparse area, %.1f heard/scan, no follower: FOLLOWING in %d/300 trips, %.1f moves/trip\n",
-           sparse.heard_per_scan, t.following, t.moves / 300);
+           sparse.heard_per_scan, without.following, without.moves / 300);
+    for (int hours = 2; hours <= 4; hours += 2) {   // report only
+        trips_t with = drive(&sparse, true, hours, 300);
+        printf("sparse area, follower, %d h:          flagged in %d/300 trips\n", hours, with.flagged);
+    }
+    assert(without.following <= 9);
+}
+
+// Report only: about as many towers as where the follow rule changes from 4 moves to 2.
+static void sim_edge(void)
+{
+    town_t edge = { 3.5, -60, 5, 0 };
+    trips_t with = drive(&edge, true, 2, 300);
+    double heard = edge.heard_per_scan;
+    edge.heard_per_scan = 0;
+    trips_t without = drive(&edge, false, 2, 300);
+    printf("edge, %.1f heard/scan: follower flagged in %d/300 trips, without one FOLLOWING in %d/300\n",
+           heard, with.flagged, without.following);
 }
 
 // Boot far from where 1 to 6 cells were saved.
@@ -964,6 +982,43 @@ static void test_late_tac(void)
     }
 }
 
+// Where few towers are in view, one that reaches far outlasts two moves: four are needed.
+static void test_follower_moves_by_view(void)
+{
+    for (int towers = 4; towers <= 10; towers += 6) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        int k = 0, flagged_at = 0;
+        for (int place = 0; place <= 4 && !flagged_at; place++) {
+            for (int j = 0; j < 10; j++, k++) {
+                if (place || j) see(&s, 450, 100, -600, scan_t(k));   // not in the learning window
+                scan_place(&s, k, 1 + place * 30, towers, 100);
+                assert(lte_take_macro_move(&s) == (place && !j));
+                if (flags_of(&s, 450) & LTE_ANOM_FOLLOWING_CELL) flagged_at = place;
+            }
+        }
+        printf("follower, %2d towers in view:        flagged after %d moves\n", towers, flagged_at);
+        assert(flagged_at == (towers < 6 ? 4 : 2));
+    }
+}
+
+// Between "few" and "many" in view the rule stays as it was.
+static void test_view_band(void)
+{
+    lte_state_t s;
+    lte_init(&s);
+    lte_begin_safe(&s, 0, SAFE_MS);
+    static const struct { int towers; bool many; } step[4] = {
+        { 7, false }, { 10, true }, { 7, true }, { 5, false },   // 7 heard: 6 besides the one judged
+    };
+    int k = 0;
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 40; j++, k++) scan_place(&s, k, 1, step[i].towers, 100);
+        assert(s.many_in_view == step[i].many);
+    }
+}
+
 // The S3 goes quiet after an alarm: the flag still ends after its hour.
 static void test_flag_expires_without_scans(void)
 {
@@ -1004,8 +1059,7 @@ int main(void)
     sim_all_replaced();
     sim_corridor(2, 80, 80);
     sim_corridor(1, 160, 40);
-    sim_corridor(4, 160, 80);
-    sim_corridor(4, 80, 80);    // 20 slides
+    sim_corridor(4, 160, 100);
     sim_strong_newcomer();
     sim_weak_other_tac();
     sim_undecoded();
@@ -1022,6 +1076,7 @@ int main(void)
     sim_four_places(14);
     sim_town();
     sim_sparse();
+    sim_edge();
     for (int saved = 1; saved <= 6; saved++) sim_boot_far(saved);
     sim_stand_many(5, false);
     sim_stand_many(12, false);
@@ -1049,6 +1104,8 @@ int main(void)
     test_new_region();
     test_incomplete_scan();
     test_late_tac();
+    test_follower_moves_by_view();
+    test_view_band();
     test_flag_expires_without_scans();
     printf("OK\n");
     return 0;

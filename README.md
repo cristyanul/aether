@@ -54,7 +54,7 @@ flowchart LR
 - **Evil-Twin AP detection** (open spoof matching a known encrypted SSID).
 - **802.15.4 PAN discovery** via promiscuous RX ring buffer with 180 s aging.
 - **Follower & Jam detection** with forensic event timeline, CSV export, and optional webhook / UART relay alerts.
-- **Receive-only LTE / Stingray Guard** (`$CELL` and `$SCAN` telemetry): judges whole scans, so a change of the strongest tower is not movement. Flags strong new cells, TAC mismatches, and cells that survive two moves, plus a zero-GPS macro-move hint when the towers usually heard here fall silent or others replace them.
+- **Receive-only LTE / Stingray Guard** (`$CELL` and `$SCAN` telemetry): judges whole scans, so a change of the strongest tower is not movement. Flags strong new cells, TAC mismatches, and cells that survive two moves (four where few towers are heard), plus a zero-GPS macro-move hint when the towers usually heard here fall silent or others replace them.
 
 ### Operating Postures
 - **Silent Sensor** (default) — 0 decoy TX; full passive sensing across all radios + S3 SDR.
