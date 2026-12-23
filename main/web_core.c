@@ -63,11 +63,11 @@ static bool put(char *buf, size_t n, size_t *o, size_t keep, const char *fmt, ..
 // Room every row leaves for what must still follow: the two array openings (13 each) and "]}".
 #define CLOSE_ROOM 32
 
-int web_radar_json(char *buf, size_t n, const dc_radar_t *dev, int ndev, uint8_t (*trust)[6], int ntrust,
-                   const dc_kind_alert_t *kinds, int nkinds)
+int web_radar_json(char *buf, size_t n, const dc_radar_t *dev, int ndev, uint32_t flagged, uint8_t (*trust)[6],
+                   int ntrust, const dc_kind_alert_t *kinds, int nkinds)
 {
     size_t o = 0;
-    put(buf, n, &o, 0, "{\"kinds\":[");
+    put(buf, n, &o, 0, "{\"flagged\":%lu,\"kinds\":[", (unsigned long)flagged);
     for (int i = 0; i < nkinds; i++) {
         if (!put(buf, n, &o, CLOSE_ROOM, "%s{\"kind\":\"%s\",\"present\":%u,\"baseline\":%u,\"scenes\":%u}",
                  i ? "," : "", evlog_tracker_name(kinds[i].kind), kinds[i].present, kinds[i].baseline,

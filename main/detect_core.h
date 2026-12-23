@@ -25,6 +25,7 @@ typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE
 #define DC_F_LINKED  0x10u   // has taken over an earlier address: it takes over only one
 #define DC_F_INHERITED 0x20u // ALLOW, KEEP or DENY came through that link, not from the user
 #define DC_F_OWN_ALLOW 0x40u // learned trust of its own, read only while DC_F_INHERITED covers it
+#define DC_F_REPORTED 0x80u  // dc_report handed this follower out; cleared when it is no follower any more
 
 // One stored trust-list entry. Also the NVS layout.
 typedef struct { uint8_t id[6]; uint8_t user; } dc_allow_ent_t;   // user 1 = the user tapped Trust
@@ -75,6 +76,7 @@ typedef struct {
     uint16_t minutes;   // observed duration, minutes
     uint8_t  scenes;
     uint16_t fp;        // fingerprint (for kind+fp peer matching across MAC churn)
+    bool     from_peer; // a swarm peer reported this address: no need to tell the swarm
 } dc_threat_t;
 
 typedef enum { DC_CAT_THREAT = 0, DC_CAT_TRUSTED = 1, DC_CAT_PEER = 2 } dc_category_t;
@@ -148,6 +150,10 @@ typedef struct {
     int       npeer;
     uint32_t  peer_ttl_ms;    // how long a peer report stays live (set by dc_init)
 
+    uint8_t   report_left;    // dc_report: how many may go out now
+    uint32_t  report_ms;      // and when one was last given back
+    uint32_t  unreported;     // followers since boot that were gone before their turn came
+
     // External macro-location movement hint (e.g. LTE serving-cell handover from S3).
     bool      macro_move_hint;
 } dc_state_t;
@@ -159,8 +165,15 @@ bool dc_due_scene(const dc_state_t *s, uint32_t now_ms);
 void dc_scene_tick(dc_state_t *s, uint32_t now_ms);
 
 void     dc_score(dc_state_t *s, uint32_t now_ms);
+// Known trackers first, then those that stayed through most scenes: what counts must not be cut off.
 int      dc_threats(const dc_state_t *s, dc_threat_t *out, int max);
 uint32_t dc_threat_count(const dc_state_t *s);
+
+// Followers not reported yet, in the same order. Each is handed out once; the rest waits for a later call when
+// there are more than DC_REPORT_BURST at once or 60000 / DC_REPORT_MS a minute: each costs a few flash writes.
+#define DC_REPORT_BURST 10
+#define DC_REPORT_MS    6000u
+int      dc_report(dc_state_t *s, uint32_t now_ms, dc_threat_t *out, int max);
 
 // NOT_SAVED is never returned by dc_allow; the device glue uses it when the write fails.
 typedef enum { DC_ALLOW_FULL = 0, DC_ALLOW_OK, DC_ALLOW_SESSION, DC_ALLOW_NOT_SAVED } dc_allow_result_t;
@@ -180,8 +193,8 @@ void dc_begin_safe(dc_state_t *s, uint32_t now_ms, uint32_t dur_ms, bool keep);
 void dc_allow_load(dc_state_t *s, const uint8_t *blob, size_t len, size_t stride);
 
 
-// Currently-heard devices flagged THREAT or ALLOW (mutually exclusive), with
-// their category. For the radar blips. Returns count (<= max).
+// Devices for the radar blips, the most important first: flagged ones (as dc_threats), those only a peer
+// reported, trusted ones. Returns count (<= max).
 int dc_radar(const dc_state_t *s, dc_radar_t *out, int max);
 
 // The full allowlist MACs (0..nallow, capped at max), including devices not in

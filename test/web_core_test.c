@@ -129,23 +129,24 @@ static void test_radar_json(void) {
     for (int i = 0; i < 4; i++) ka[i] = (dc_kind_alert_t){ DC_TRK_GOOGLE_FMDN, 255, 255, 255 };
 
     static char buf[4097];
-    int n = web_radar_json(buf, 4096, dev, 20, trust, 32, ka, 4);
+    int n = web_radar_json(buf, 4096, dev, 20, 384, trust, 32, ka, 4);
     const char *end = json_value(buf);
     CHECK(end && *end == 0 && n == (int)strlen(buf));
+    CHECK(strstr(buf, "\"flagged\":384,"));                       // more than the 20 rows
     CHECK(count(buf, "\"present\":") == 4 && count(buf, "\"dist_dm\":") == 20);
     CHECK(count(buf, "\"ffffffffffff\"") == 52);                     // 20 rows and 32 trusted
 
     // Whatever the size: valid, inside the buffer, and no row goes while an alert is missing.
     for (size_t size = 64; size <= 4096; size++) {
         memset(buf, '#', sizeof(buf));
-        n = web_radar_json(buf, size, dev, 20, trust, 32, ka, 4);
+        n = web_radar_json(buf, size, dev, 20, 384, trust, 32, ka, 4);
         CHECK(n >= 0 && (size_t)n < size && buf[size] == '#');
         end = json_value(buf);
         if (!end || *end) { printf("FAIL radar size %zu: %s\n", size, buf); g_fail++; break; }
         if (count(buf, "\"ffffffffffff\"")) CHECK(count(buf, "\"present\":") == 4);
     }
-    web_radar_json(buf, 4096, NULL, 0, NULL, 0, NULL, 0);
-    CHECK(strcmp(buf, "{\"kinds\":[],\"devices\":[],\"trusted\":[]}") == 0);
+    web_radar_json(buf, 4096, NULL, 0, 0, NULL, 0, NULL, 0);
+    CHECK(strcmp(buf, "{\"flagged\":0,\"kinds\":[],\"devices\":[],\"trusted\":[]}") == 0);
 }
 
 static void test_radio_tests(void)

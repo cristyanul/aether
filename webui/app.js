@@ -646,6 +646,11 @@ async function fetchRadar() {
         const data = await res.json();
         const devices = data.devices || [];
         drawRadar(devices);
+        const shown = devices.filter(d => d.cat === 'threat').length;
+        const more = document.getElementById('radar-more');
+        more.hidden = !(data.flagged > shown);
+        more.textContent = more.hidden ? '' : data.flagged + ' devices are flagged. The radar shows ' + shown +
+            ': trackers first, then those that stayed with you longest.';
         const rssiByMac = {};
         devices.forEach(d => { if (d.cat === 'trusted') rssiByMac[d.id] = d.rssi; });
         const trusted = data.trusted || [];
@@ -728,7 +733,7 @@ async function fetchEvents() {
         if (log.length === 0) {
             html += '<tr><td colspan="3" style="color:#a1a1aa;">No events recorded.</td></tr>';
         }
-        [['drone', 'drone sightings'], ['rogue_ap', 'fake access points']].forEach(([kind, what]) => {
+        [['follower', 'followers'], ['drone', 'drone sightings'], ['rogue_ap', 'fake access points']].forEach(([kind, what]) => {
             const n = Number(data.dropped?.[kind]) || 0;
             if (n) html += '<tr><td colspan="3">' + n + ' more ' + what + ' were not logged (too many at once)</td></tr>';
         });

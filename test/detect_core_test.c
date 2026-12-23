@@ -1560,6 +1560,89 @@ static void test_what_a_full_table_keeps(void) {
     CHECK(dc_find(&s, near.id));
 }
 
+// The page has 20 rows: what counts must be in them.
+static void test_radar_shows_what_counts(void) {
+    static dc_state_t s; dc_init(&s);
+    dc_radar_t r[20];
+    dc_begin_safe(&s, 0, 1000, false);
+    for (uint32_t i = 0; i < 40; i++) { dc_sighting_t g = mk_who(100 + i, -50); dc_ingest(&s, &g, 10); }
+    dc_sighting_t f = mk_who(1, -50);
+    dc_ingest(&s, &f, 2000);
+    dc_find(&s, f.id)->scenes_survived = 3;
+    dc_score(&s, 2000);
+    CHECK(dc_radar(&s, r, 20) == 20 && r[0].category == DC_CAT_THREAT && memcmp(r[0].id, f.id, 6) == 0);
+    CHECK(r[1].category == DC_CAT_TRUSTED && r[19].category == DC_CAT_TRUSTED);
+
+    // 30 flagged strangers, one that stayed longer, and a tracker, which goes before all of them
+    dc_init(&s);
+    for (uint32_t i = 0; i < 32; i++) {
+        dc_sighting_t g = mk_who(100 + i, -50);
+        if (i == 31) g.tracker_kind = DC_TRK_TILE;
+        dc_ingest(&s, &g, 10);
+        dc_find(&s, g.id)->scenes_survived = i == 30 ? 9 : 3;
+    }
+    s.kind_flag[DC_TRK_TILE] = 1;
+    dc_score(&s, 20);
+    dc_sighting_t longer = mk_who(130, 0), tag = mk_who(131, 0);
+    CHECK(dc_threat_count(&s) == 32 && dc_radar(&s, r, 20) == 20);
+    CHECK(memcmp(r[0].id, tag.id, 6) == 0 && memcmp(r[1].id, longer.id, 6) == 0);
+    for (int i = 0; i < 20; i++) for (int j = 0; j < i; j++) CHECK(memcmp(r[i].id, r[j].id, 6) != 0);
+    dc_threat_t th[40];
+    CHECK(dc_threats(&s, th, 40) == 32 && memcmp(th[0].id, tag.id, 6) == 0);
+}
+
+// 45 fixed addresses are flagged first, then a follower comes: each is reported once, and it among them.
+static void test_every_follower_is_reported(void) {
+    static dc_state_t s;
+    for (uint32_t seed = 1; seed <= 20; seed++) {
+        dc_init(&s);
+        uint32_t x = seed, who = 1000;
+        int times[46] = {0}, others = 0, minute = 0;
+        uint32_t gone = 0;
+        for (int sec = 1; sec <= 900; sec++) {
+            uint32_t t = (uint32_t)sec * 1000u;
+            for (uint32_t k = 0; k < 45; k++) if (rnd(&x) % 100 < 30) crowd_hears(&s, 100 + k, -50, t);
+            for (int k = 0; k < 4; k++) crowd_hears(&s, who++, -50, t + 100);       // passers-by
+            if (sec > 300 && rnd(&x) % 100 < 30) crowd_hears(&s, CROWD_FOLLOWER, -55, t + 200);
+            dc_score(&s, t + 300);
+            dc_threat_t out[DC_REPORT_BURST];
+            int n = dc_report(&s, t + 300, out, DC_REPORT_BURST);
+            for (int i = 0; i < n; i++) {
+                uint32_t id;
+                memcpy(&id, out[i].id, 4);
+                if (id == CROWD_FOLLOWER) times[45]++;
+                else if (id >= 100 && id < 145) times[id - 100]++;
+                else others++;
+            }
+            minute = sec % 60 ? minute + n : n;
+            CHECK(minute <= DC_REPORT_BURST + 10);
+            gone = s.unreported;
+        }
+        for (int i = 0; i < 46; i++) CHECK(times[i] == 1);
+        CHECK(!others && !gone);
+    }
+
+    // Gone before its turn: counted. Reported again when it comes back as a follower.
+    dc_init(&s);
+    dc_threat_t out[40];
+    for (uint32_t i = 0; i < 12; i++) {
+        dc_sighting_t g = mk_who(100 + i, -50);
+        dc_ingest(&s, &g, 10);
+        dc_find(&s, g.id)->scenes_survived = 3;
+    }
+    dc_ingest_peer(&s, s.dev[0].id, 0, 0, -50, 10);
+    dc_score(&s, 20);
+    CHECK(dc_report(&s, 20, out, 40) == DC_REPORT_BURST && out[0].from_peer && !out[1].from_peer);
+    CHECK(dc_report(&s, 30, out, 40) == 0 && s.unreported == 0);
+    for (int i = 0; i < 12; i++) s.dev[i].scenes_survived = 0;
+    s.npeer = 0;
+    dc_score(&s, 40);
+    CHECK(s.unreported == 2);
+    s.dev[3].scenes_survived = 3;
+    dc_score(&s, 70000);
+    CHECK(dc_report(&s, 70000, out, 40) == 1 && dc_report(&s, 70001, out, 40) == 0);
+}
+
 int main(void) {
     test_a_learning_window_stands_still();
     test_full_table_across_the_wrap();
@@ -1610,6 +1693,8 @@ int main(void) {
     test_cfo_shift_on_recalibration();
     test_link_monte_carlo();
     test_what_a_full_table_keeps();
+    test_radar_shows_what_counts();
+    test_every_follower_is_reported();
     test_flood_does_not_hide_a_follower();
     test_follower_in_a_crowd();
     if (g_fail) { printf("%d CHECK(s) FAILED\n", g_fail); return 1; }

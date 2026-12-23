@@ -754,7 +754,7 @@ static esp_err_t api_radar_get(httpd_req_t *req) {
     // stayed close across scene changes (rotation-proof).
     dc_kind_alert_t ka[DC_TRK_COUNT];
     int nk = detector_kind_alerts(ka, DC_TRK_COUNT);
-    web_radar_json(s_resp, sizeof(s_resp), dev, nd, trust, nt, ka, nk);
+    web_radar_json(s_resp, sizeof(s_resp), dev, nd, detector_threat_count(), trust, nt, ka, nk);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, s_resp);
 }
@@ -864,6 +864,7 @@ static esp_err_t api_events_get(httpd_req_t *req) {
     events_dropped(&drone_dropped, &rogue_dropped);
     cJSON *dropped = cJSON_AddObjectToObject(root, "dropped");
     if (dropped) {
+        cJSON_AddNumberToObject(dropped, "follower", detector_unreported());
         cJSON_AddNumberToObject(dropped, "drone", drone_dropped);
         cJSON_AddNumberToObject(dropped, "rogue_ap", rogue_dropped);
     }

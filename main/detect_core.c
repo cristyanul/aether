@@ -25,6 +25,7 @@ void dc_init(dc_state_t *s)
     s->persist_scenes = 3;        // scene changes a device must survive to flag
     s->jaccard_pct    = 50;
     s->peer_ttl_ms    = 60000;    // a swarm peer's threat report stays live 60s
+    s->report_left    = DC_REPORT_BURST;
 }
 
 // Drop peer reports older than the TTL (compact in place).
@@ -207,6 +208,12 @@ static void unlink_heirs(dc_state_t *s, dc_dev_t *o)
     o->superseded = false;
 }
 
+static void end_threat(dc_state_t *s, dc_dev_t *d)
+{
+    if ((d->flags & (DC_F_THREAT | DC_F_REPORTED)) == DC_F_THREAT) s->unreported++;
+    d->flags &= (uint8_t)~(DC_F_THREAT | DC_F_REPORTED);
+}
+
 void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
 {
     dc_dev_t *d = dc_find(s, sg->id);
@@ -215,6 +222,7 @@ void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
             d = &s->dev[s->ndev++];
         } else {
             d = evict_one(s, now_ms);
+            end_threat(s, d);
         }
         memset(d, 0, sizeof(*d));
         memcpy(d->id, sg->id, 6);
@@ -461,7 +469,7 @@ void dc_score(dc_state_t *s, uint32_t now_ms)
                 if (same) { threat = true; pp->matched = 1; }
             }
         }
-        if (threat) d->flags |= DC_F_THREAT; else d->flags &= ~DC_F_THREAT;
+        if (threat) d->flags |= DC_F_THREAT; else end_threat(s, d);
     }
 }
 
@@ -472,43 +480,79 @@ uint32_t dc_threat_count(const dc_state_t *s)
     return n;
 }
 
+// Is a more important than b? A total order, the slot decides between equals.
+static bool matters_more(const dc_dev_t *a, const dc_dev_t *b)
+{
+    bool ta = a->tracker_kind != DC_TRK_NONE, tb = b->tracker_kind != DC_TRK_NONE;
+    if (ta != tb) return ta;
+    if (a->scenes_survived != b->scenes_survived) return a->scenes_survived > b->scenes_survived;
+    return a < b;
+}
+
+// The most important follower after `last` (NULL: of all), with none of the `skip` flags. NULL: no more.
+static const dc_dev_t *next_threat(const dc_state_t *s, const dc_dev_t *last, uint8_t skip)
+{
+    const dc_dev_t *best = NULL;
+    for (int i = 0; i < s->ndev; i++) {
+        const dc_dev_t *d = &s->dev[i];
+        if (!(d->flags & DC_F_THREAT) || (d->flags & skip) || (last && !matters_more(last, d))) continue;
+        if (!best || matters_more(d, best)) best = d;
+    }
+    return best;
+}
+
+static uint16_t minutes_of(const dc_dev_t *d)
+{
+    return (uint16_t)((d->last_seen_ms - d->first_seen_ms) / 60000u);
+}
+
+static dc_threat_t threat_of(const dc_state_t *s, const dc_dev_t *d)
+{
+    dc_threat_t t = { .radio = d->radio, .tracker_kind = d->tracker_kind, .rssi = d->rssi_ewma,
+                      .minutes = minutes_of(d), .scenes = d->scenes_survived, .fp = d->fp };
+    memcpy(t.id, d->id, 6);
+    for (int i = 0; i < s->npeer; i++) t.from_peer |= memcmp(s->peer[i].id, d->id, 6) == 0;
+    return t;
+}
+
 int dc_threats(const dc_state_t *s, dc_threat_t *out, int max)
 {
     int n = 0;
-    for (int i = 0; i < s->ndev && n < max; i++) {
-        const dc_dev_t *d = &s->dev[i];
-        if (!(d->flags & DC_F_THREAT)) continue;
-        memcpy(out[n].id, d->id, 6);
-        out[n].radio        = d->radio;
-        out[n].tracker_kind = d->tracker_kind;
-        out[n].rssi         = d->rssi_ewma;
-        out[n].minutes      = (uint16_t)((d->last_seen_ms - d->first_seen_ms) / 60000u);
-        out[n].scenes       = d->scenes_survived;
-        out[n].fp           = d->fp;
-        n++;
+    for (const dc_dev_t *d = NULL; n < max && (d = next_threat(s, d, 0)); ) out[n++] = threat_of(s, d);
+    return n;
+}
+
+int dc_report(dc_state_t *s, uint32_t now_ms, dc_threat_t *out, int max)
+{
+    uint32_t back = (now_ms - s->report_ms) / DC_REPORT_MS;
+    if (back >= (uint32_t)(DC_REPORT_BURST - s->report_left)) {
+        s->report_left = DC_REPORT_BURST;
+        s->report_ms = now_ms;
+    } else {
+        s->report_left += (uint8_t)back;
+        s->report_ms += back * DC_REPORT_MS;
+    }
+    int n = 0;
+    for (const dc_dev_t *d; n < max && s->report_left && (d = next_threat(s, NULL, DC_F_REPORTED)); n++) {
+        out[n] = threat_of(s, d);
+        s->dev[d - s->dev].flags |= DC_F_REPORTED;
+        s->report_left--;
     }
     return n;
+}
+
+static dc_radar_t radar_of(const dc_dev_t *d, uint8_t category)
+{
+    dc_radar_t r = { .radio = d->radio, .tracker_kind = d->tracker_kind, .rssi = d->rssi_ewma,
+                     .minutes = minutes_of(d), .scenes = d->scenes_survived, .category = category };
+    memcpy(r.id, d->id, 6);
+    return r;
 }
 
 int dc_radar(const dc_state_t *s, dc_radar_t *out, int max)
 {
     int n = 0;
-    for (int i = 0; i < s->ndev && n < max; i++) {
-        const dc_dev_t *d = &s->dev[i];
-        uint8_t cat;
-        if (d->superseded) continue;       // keeps its trust, but is not around
-        if (d->flags & DC_F_THREAT)     cat = DC_CAT_THREAT;
-        else if (d->flags & DC_F_ALLOW) cat = DC_CAT_TRUSTED;
-        else continue;
-        memcpy(out[n].id, d->id, 6);
-        out[n].radio        = d->radio;
-        out[n].tracker_kind = d->tracker_kind;
-        out[n].rssi         = d->rssi_ewma;
-        out[n].minutes      = (uint16_t)((d->last_seen_ms - d->first_seen_ms) / 60000u);
-        out[n].scenes       = d->scenes_survived;
-        out[n].category     = cat;
-        n++;
-    }
+    for (const dc_dev_t *d = NULL; n < max && (d = next_threat(s, d, 0)); ) out[n++] = radar_of(d, DC_CAT_THREAT);
     // Peer-reported threats not matched to a local device: show as their own
     // category so the user sees "another node flagged this nearby".
     for (int i = 0; i < s->npeer && n < max; i++) {
@@ -521,6 +565,11 @@ int dc_radar(const dc_state_t *s, dc_radar_t *out, int max)
         out[n].scenes       = 0;
         out[n].category     = DC_CAT_PEER;
         n++;
+    }
+    for (int i = 0; i < s->ndev && n < max; i++) {
+        const dc_dev_t *d = &s->dev[i];
+        // A superseded one keeps its trust, but is not around.
+        if (!d->superseded && (d->flags & (DC_F_THREAT | DC_F_ALLOW)) == DC_F_ALLOW) out[n++] = radar_of(d, DC_CAT_TRUSTED);
     }
     return n;
 }
@@ -594,7 +643,7 @@ static void take_over(dc_state_t *s, dc_dev_t *d, dc_dev_t *o)
     d->in_curr_scene |= o->in_curr_scene & IN_SCENE;
 
     // o keeps all it had, out of sight: its own again if it is heard after all.
-    o->flags &= (uint8_t)~DC_F_THREAT;
+    o->flags &= (uint8_t)~(DC_F_THREAT | DC_F_REPORTED);   // d is reported in its place
     o->superseded = true;
     o->heir = (uint16_t)(d - s->dev + 1);
 }

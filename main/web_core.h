@@ -30,9 +30,10 @@ typedef enum { WEB_AP_RETRY, WEB_AP_OPEN, WEB_AP_GIVE_UP } web_ap_next_t;
 web_ap_next_t web_ap_after_error(bool password_refused, bool is_open, bool retried);
 
 // The /api/radar reply. Tracker alerts come first: in a short buffer only rows are cut, and the result is
-// still valid JSON. Returns the length. n must be at least 64.
-int web_radar_json(char *buf, size_t n, const dc_radar_t *dev, int ndev, uint8_t (*trust)[6], int ntrust,
-                   const dc_kind_alert_t *kinds, int nkinds);
+// still valid JSON. `flagged`: all followers there are, also those `dev` has no room for. Returns the length.
+// n must be at least 64.
+int web_radar_json(char *buf, size_t n, const dc_radar_t *dev, int ndev, uint32_t flagged, uint8_t (*trust)[6],
+                   int ntrust, const dc_kind_alert_t *kinds, int nkinds);
 
 // A radio test asked for on the page. It runs once the page is closed, because the C6 hears the answer with
 // its Bluetooth scan. The result stays in RAM.

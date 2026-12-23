@@ -78,8 +78,10 @@ In quiet air the page's "CFO listening" share should be about 25 % (39 % of 67 %
 - A wrong link can also delay an alarm: by one step, or in a chain of wrong links by up to 2 changes of surroundings. In rare cases a tap on "Trust" on an old entry stops the correction.
 - A wrong link can be undone only until the old entry is pushed out of the full table.
 - Trust learned just after a start can be lost in a crowd: half of the 384 places are for trusted devices and for those that stayed with you, and the trusted ones not heard for longest go first.
-- Among 250 devices around, a follower was found in 95 to 100 % of runs, with strangers who stay 25, 40 or 60 s (simulation, `test/detect_core_test.c`, 20 runs each). If it is heard in only 5 of 100 seconds, in about 90 % (one-time simulation). If 250 or more are around and nearly all of them close, it can be missed.
+- Among 250 devices around, a follower was found in 95 to 100 % of runs, with strangers who stay 25, 40 or 60 s (simulation, `test/detect_core_test.c`, 20 runs each). If it is heard in only 5 of 100 seconds, in about 90 % (one-time simulation). If about 200 or more are around and nearly all of them close, it can be missed.
 - A stranger who stays close to you through 3 changes of surroundings is flagged like a follower. In a crowd this now happens more often, because Aether no longer forgets these people: with 80 around, of whom 15 % stay 2 to 5 minutes, up to 23 in 10 minutes instead of up to 12 (one-time simulation).
+- Somebody can make the surroundings look unchanged by sending fixed addresses nearby. A follower is then not found. What you can notice is only silence: no follower and no trace of one, although you moved through busy, different places. With the S3, a move that changes the cell towers still counts as a change of surroundings.
+- When many devices are flagged at once, the page shows the 20 most important and says how many there are. The log and the alerts take the most important first: 10 at once, then one every 6 s. Followers that were gone before their turn are counted under "Event timeline".
 - Somebody who sends many made-up addresses (50 new ones a second) does not hide a follower that was already near you in two scenes of 45 s (same test). One that comes during such a flood can be missed.
 - Tapping "Trust" on a device that has already left the table stores it as a fixed address, even if it changes.
 - After a restart of the C6, one decoy of its own S3 may be counted once.
@@ -144,7 +146,7 @@ False alarms are possible:
 
 The S3's levels are not calibrated in dBm, and the thresholds for them are guesses until tried.
 
-The Wi-Fi receiver hears one channel at a time. It changes the channel all the time, also with Wi-Fi decoys switched off, and is on 1, 6 and 11 most of the time. A short flood on another channel can be missed (simulation of the channel changes, `test/decoys_wifi_test.c`).
+The Wi-Fi receiver hears one channel at a time. It changes the channel all the time, also with Wi-Fi decoys switched off, and is on 1, 6 and 11 most of the time. A short flood on another channel can be missed (simulation of the channel changes, `test/decoys_wifi_test.c`). Two units in swarm mode share a channel only part of the time, now also with decoys off, so a follower report from one can miss the other.
 
 Switching jam detection off during an alarm sends no "ended" alert.
 

@@ -14,7 +14,7 @@ const api = {
         { kind: 'drone', boot: 1, uptime_min: 2, src: LABEL, rssi: -40, freq: 2437 },
         { kind: LABEL, boot: 1, uptime_min: 2 },
         { kind: 'follower', boot: 1, uptime_min: 2, radio: 0, tracker: LABEL, rssi: -40, minutes: 3 },
-    ], dropped: { drone: 7, rogue_ap: 2 } },
+    ], dropped: { follower: 4, drone: 7, rogue_ap: 2 } },
     '/api/threatlog': { log: [
         { boot: 1, uptime_min: 2, kind: LABEL, id: 'aabbccddeeff', rssi: -50, minutes: 3, scenes: 2 },
         { boot: 1, uptime_min: 3, kind: '=1+1', id: 'aabbccddeeff', rssi: -50, minutes: 3, scenes: 2 },
@@ -56,6 +56,7 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../webui/app.js'), 'utf8')
         assert(!/<img/i.test(html), id + ' has raw markup');
     }
     const events = els['event-log-table'].innerHTML;
+    assert(events.includes('4 more followers were not logged (too many at once)'));
     assert(events.includes('7 more drone sightings were not logged (too many at once)'));
     assert(events.includes('2 more fake access points were not logged (too many at once)'));
 
