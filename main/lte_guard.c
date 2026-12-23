@@ -214,6 +214,13 @@ void lte_ingest_cell(lte_state_t *s, const sentinel_cell_t *c, uint32_t now_ms)
         r->sig_x10 = (int16_t)(r->sig_x10 + (c->sig_db_x10 - r->sig_x10) / 4);
     }
 
+    // Same identity on another PCI or frequency: the tower changed, or this is a copy. The
+    // average so far was the other one's.
+    if (idx >= 0 && r->mhz_x10 && (r->pci != c->pci || r->mhz_x10 != c->mhz_x10)) {
+        r->hopped  = true;
+        r->sig_x10 = c->sig_db_x10;
+    }
+
     // 0 = the S3 found the cell without its system information.
     if (c->plmn) r->plmn = c->plmn;
     if (c->tac) {
@@ -293,7 +300,7 @@ void lte_new_region(lte_state_t *s)
             continue;
         }
         r->in_ref = r->sighted = r->seen = r->seen_prev = r->owed = false;
-        r->tac_pending = r->is_new = r->changed = r->named = r->decoded = false;
+        r->tac_pending = r->is_new = r->changed = r->named = r->decoded = r->hopped = false;
         r->held = 0;
         r->m = 0;
         i++;
@@ -352,7 +359,7 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
             // Lately: it was not yet gone that many scans ago.
             if (missed <= LTE_RECENT_SCANS || !is_gone(missed - LTE_RECENT_SCANS, w)) fresh_gone += w;
         }
-        if (r->sig_x10 > ref_sig) ref_sig = r->sig_x10;
+        if (!r->hopped && r->sig_x10 > ref_sig) ref_sig = r->sig_x10;
     }
     if (nseen == 0) {   // an empty scan says nothing about where we are
         recompute_summary(s);
@@ -391,10 +398,10 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
         bool survived = r->owed && r->seen;
         if (survived) r->sighted = true;   // it has proved itself: into the new reference at once
         if (complete || r->seen) r->owed = false;
-        // Driving brings cells into reach all the time: a first sighting counts once it is still
-        // there, at the same place, one scan later.
+        // Driving brings cells into reach all the time: a first sighting counts once it is heard
+        // again at the same place, whichever scan that is.
         if (!moved && r->seen) flags |= r->held;
-        if (r->seen || complete) r->held = 0;
+        if (r->seen) r->held = 0;
         if (moved) {
             r->anom_flags &= (uint8_t)~LTE_ONE_PLACE_FLAGS;
             r->tac_pending = false;
@@ -409,6 +416,10 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
                 if (!r->returned && s->tac_evidence >= LTE_TAC_EVIDENCE && r->sig_x10 > ref_sig) {
                     r->tac_pending = true;
                 }
+            }
+            // Changed, it is judged for strength as a new one is, if others are left to compare.
+            if (r->hopped && ref_sig > INT16_MIN && r->sig_x10 >= ref_sig + LTE_STRONG_MARGIN_X10) {
+                r->held |= LTE_ANOM_STRONG_UNKNOWN;
             }
             if (r->tac_pending && r->plmn && r->tac) {
                 r->tac_pending = false;
@@ -496,7 +507,7 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
         }
         r->seen_prev = r->seen || (!complete && r->seen_prev);
         r->named = r->named || r->decoded;
-        r->seen = r->decoded = r->is_new = r->changed = false;
+        r->seen = r->decoded = r->is_new = r->changed = r->hopped = false;
         i++;
     }
     recompute_summary(s);

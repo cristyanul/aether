@@ -1218,6 +1218,81 @@ static void test_import_without_frequency(void)
     assert(!lte_take_macro_move(&s));
 }
 
+// A fake at home, 25 dB stronger with an unknown TAC, that the scans do not always catch.
+// heard_pct 0 = strictly every other scan.
+static void sim_fake_misses_scans(int heard_pct)
+{
+    int flagged = 0;
+    for (int run = 0; run < 500; run++) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        int k = 0;
+        for (; k < 20; k++) scan_place(&s, k, 1, 10, 100);
+        bool told = false;
+        for (int j = 0; j < 100; j++, k++) {
+            if (heard_pct ? chance(heard_pct) : j % 2 == 0) see(&s, 300, 999, -300 + noise_x10(), scan_t(k));
+            told = (scan_place(&s, k, 1, 10, 100) & (LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH)) || told;
+        }
+        flagged += told;
+    }
+    printf("fake heard in %3d%% of scans:        flagged %d of 500\n", heard_pct ? heard_pct : 50, flagged);
+    assert(flagged >= 495);
+}
+
+// Away from home, a copy of the strongest tower here, 25 dB stronger, on another PCI and
+// frequency. A lower frequency is scanned before the original, a higher one after it.
+static void sim_copy_away(bool lower, bool turns)
+{
+    int strong = 0;
+    for (int run = 0; run < 200; run++) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        int k = 0;
+        for (; k < 10; k++) scan_place(&s, k, 1, 10, 100);
+        for (; k < 30; k++) scan_place(&s, k, 31, 10, 100);
+        assert(lte_take_macro_move(&s));   // what follows is not baseline
+        sentinel_cell_t copy = mk_cell(31, 100, -300);
+        copy.pci = 450;
+        copy.mhz_x10 = lower ? 18100 : 18700;
+        bool told = false;
+        for (int j = 0; j < 40; j++, k++) {
+            bool now = !turns || j % 2 == 0;
+            copy.sig_db_x10 = (int16_t)(-300 + noise_x10());
+            if (now && lower) lte_ingest_cell(&s, &copy, scan_t(k));
+            for (int i = turns && now ? 1 : 0; i < 10; i++) see(&s, 31 + i, 100, -550 - 30 * i + noise_x10(), scan_t(k));
+            if (now && !lower) lte_ingest_cell(&s, &copy, scan_t(k));
+            told = (lte_on_scan_end(&s, 0, scan_t(k) + 1000u) & LTE_ANOM_STRONG_UNKNOWN) || told;
+        }
+        strong += told;
+    }
+    printf("copy away, %s frequency, %-9s strong %d of 200\n",
+           lower ? "lower " : "higher", turns ? "in turns:" : "both:", strong);
+    assert(strong >= 198);
+}
+
+// A tower that changes its frequency once, with the same signal, is no news.
+static void test_tower_changes_frequency(void)
+{
+    for (int moving = 0; moving < 10; moving++) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        int k = 0;
+        for (; k < 10; k++) scan_place(&s, k, 1, 10, 100);
+        for (; k < 30; k++) scan_place(&s, k, 31, 10, 100);
+        for (int j = 0; j < 40; j++, k++) {
+            for (int i = 0; i < 10; i++) {
+                sentinel_cell_t c = mk_cell(31 + i, 100, -550 - 30 * i + noise_x10());
+                if (i == moving && j >= 5) c.mhz_x10 = 18100;
+                lte_ingest_cell(&s, &c, scan_t(k));
+            }
+            assert(lte_on_scan_end(&s, 0, scan_t(k) + 1000u) == 0);
+        }
+    }
+}
+
 int main(void)
 {
     sim_standing("standing still, 6 cells", 0);
@@ -1282,6 +1357,12 @@ int main(void)
     test_new_region_after_import();
     test_confirmed_without_decoding();
     test_flag_expires_without_scans();
+    test_tower_changes_frequency();
+    sim_fake_misses_scans(95);
+    sim_fake_misses_scans(80);
+    sim_fake_misses_scans(60);
+    sim_fake_misses_scans(0);
+    for (int i = 0; i < 4; i++) sim_copy_away(i & 1, i & 2);
     printf("OK\n");
     return 0;
 }
