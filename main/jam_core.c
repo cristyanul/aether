@@ -40,10 +40,11 @@
 #define JAM_WIFI_DEAUTH_MIN  8    // deauth+disassoc/s above this = attack
 #define JAM_WIFI_FLOOD_MIN  80    // MGMT good-frames/s floor for a flood (absolute guard)
 #define JAM_WIFI_FLOOD_MULT  4    // ...and must exceed the learned normal ceiling by this factor
-// The SDR is judged on the sweep's floor (the 25th percentile of its 16 bins), not its peak: one
-// transmitter covers few bins, so only a signal across most of the band raises the floor.
+// The SDR is judged on the sweep's floor (the 25th percentile of its 16 bins), and only when the band
+// is flat: the skirts of a strong transmitter nearby lift the floor too, far below its peak.
 #define JAM_SDR_MARGIN_DB   20    // floor rise over the quietest floor learned
 #define JAM_SDR_MIN_DBM    (-65)  // ... and at least this loud
+#define JAM_SDR_FLAT_DB     15    // ... with the peak no further than this above it
 #define JAM_SDR_NO_DATA    (-98)  // what the S3 reports for bins it could not capture
 // One loud sweep is ordinary Wi-Fi, so only a run of them counts.
 #define JAM_SDR_RUN_ISM     3     // loud sweeps in a row, with decoding collapsed
@@ -254,10 +255,10 @@ static bool ed_trip(const jam_state_t *s, uint32_t now_ms)
                       : s->ed_hot >= JAM_ED_HOT_ALONE;
 }
 
-// The whole band loud, and far above how quiet it has been.
+// The whole band loud, about evenly, and far above how quiet it has been.
 static bool sdr_is_loud(const jam_state_t *s, const jam_sdr_sample_t *r)
 {
-    if (r->floor_dbm < JAM_SDR_MIN_DBM) return false;
+    if (r->floor_dbm < JAM_SDR_MIN_DBM || r->peak_dbm - r->floor_dbm > JAM_SDR_FLAT_DB) return false;
     return !s->sdr_floor_set || (int)r->floor_dbm - (int)s->sdr_floor >= JAM_SDR_MARGIN_DB;
 }
 
@@ -287,9 +288,9 @@ void jam_feed_sdr(jam_state_t *s, const jam_sdr_sample_t *r, uint32_t now_ms)
 static bool sdr_trip(const jam_state_t *s, uint32_t now_ms)
 {
     if (!s->sdr_held) return false;
-    // A wide router close by lifts the floor too. Believe the sweep only while Wi-Fi is being
-    // listened to and no measured 802.15.4 channel says otherwise. With 802.15.4 off such a router
-    // can still alarm: a known limit.
+    // Believe the sweep only while Wi-Fi is being listened to and no measured 802.15.4 channel says
+    // otherwise. Known limits: busy routers on channels 1, 6 and 11 together look flat and, with 802.15.4
+    // off, can still alarm; a weak jammer beside a strong router is hidden.
     if (s->wifi_held && !s->wifi.sniffing) return false;
     if (s->ed_held && s->ed_hot < JAM_ED_HOT_MIN) return false;
     if (!decodes(s)) return s->sdr_loud_quiet >= JAM_SDR_RUN_ALONE;
