@@ -5,7 +5,8 @@
 // Core signature, per band: ENERGY UP *AND* DECODE DOWN. That separates a jammer
 // (lots of RF energy, nothing decodes / TX never completes) from a quiet channel
 // (no energy) and a busy-but-healthy channel (energy + decodes fine). A hysteresis
-// state machine rides out brief blips and avoids flapping.
+// state machine rides out brief blips and avoids flapping: it asserts on new tripping
+// samples, and a sample merely still held neither adds to that nor counts as quiet.
 
 #include "jam_core.h"
 #include <string.h>
@@ -27,6 +28,12 @@
 // confirms" — cheap to satisfy under a real jam, while the strong ED margin above is the
 // specific gate that keeps normal contention from tripping.
 #define JAM_CCA_BUSY_MIN    2     // min CCA-busy events in an interval to consider TX contended
+// With nothing transmitted (Silent posture, or the pause a jam alarm causes) there is no TX to
+// block: lasting energy while Wi-Fi decoding collapses takes its place. Where too little is
+// decoded to collapse, only far longer energy counts.
+#define JAM_ED_HOT_MIN      8     // consecutive hot ED samples, with decoding collapsed
+#define JAM_ED_HOT_ALONE   60     // ... and where decoding says nothing
+#define JAM_DECODE_MEAN_MIN 2     // learned frames/s below which decoding says nothing
 // Wi-Fi attack detection (ESP32-C6 noise_floor is a constant, HIL-confirmed; see jam_core.h).
 // HIL: normal received MGMT is ~6-20 frames/s; a flood reads 60-518/s. A deauth/disassoc
 // storm is unambiguous (normal networks emit ~0/s).
@@ -36,6 +43,10 @@
 #define JAM_SDR_MARGIN_DB   20    // SDR peak rise over learned band baseline
 #define JAM_SDR_MIN_DBM    (-65)  // absolute SDR peak floor for jamming
 #define JAM_SDR_SPAN_DB     25    // peak-over-floor trip when baseline not yet learned
+// How long a sample stands for its source: two SDR report periods and a margin, etc.
+#define JAM_SDR_HOLD_MS   7000u
+#define JAM_ED_HOLD_MS    3500u
+#define JAM_WIFI_HOLD_MS  1500u
 
 static int8_t ed_idx(uint8_t ch) { return (ch >= 11 && ch <= 26) ? (int8_t)(ch - 11) : -1; }
 static int8_t wifi_idx(uint8_t ch) { return (ch >= 1 && ch <= JAM_WIFI_CHANS) ? (int8_t)(ch - 1) : -1; }
@@ -96,9 +107,10 @@ void jam_reset(jam_state_t *s)
     s->assert_secs = 0;
     s->clear_secs = 0;
     s->wifi_trip_now = false;
-    s->wifi_fresh = false;
-    s->ed_fresh = false;
-    s->sdr_fresh = false;
+    s->wifi_held = s->ed_held = s->sdr_held = false;
+    s->wifi_fresh = s->ed_fresh = s->sdr_fresh = false;
+    s->recent_n = s->recent_i = 0;
+    s->ed_hot = 0;
 }
 
 bool jam_active(const jam_state_t *s)    { return s->jammed; }
@@ -116,7 +128,17 @@ void jam_get_status(const jam_state_t *s, jam_status_t *out)
 
 void jam_feed_wifi(jam_state_t *s, const jam_wifi_sample_t *w, uint32_t now_ms)
 {
-    if (s->learning && (int32_t)(now_ms - s->learn_until_ms) < 0) {
+    bool learning = s->learning && (int32_t)(now_ms - s->learn_until_ms) < 0;
+    // A radio that was not sniffing decoded nothing, which says nothing about the air.
+    if (w->sniffing) {
+        s->recent[s->recent_i] = w->good_frames;
+        s->recent_i = (uint8_t)((s->recent_i + 1) % JAM_DECODE_SECS);
+        if (s->recent_n < JAM_DECODE_SECS) s->recent_n++;
+    }
+    if (learning) {
+        if (!w->sniffing) return;
+        s->base_frames += w->good_frames;
+        s->base_secs++;
         // Learn the normal MGMT-frame ceiling PER CHANNEL so a flood can be measured
         // against that channel's own normal, not a global max inherited from the
         // busiest channel. A sample with an out-of-range channel is ignored (it can't
@@ -128,7 +150,19 @@ void jam_feed_wifi(jam_state_t *s, const jam_wifi_sample_t *w, uint32_t now_ms)
         return;
     }
     s->wifi = *w;
-    s->wifi_fresh = true;
+    s->wifi_at = now_ms;
+    s->wifi_held = s->wifi_fresh = true;
+}
+
+// Energy far above what this 802.15.4 channel was learned at.
+static bool ed_up(const jam_state_t *s, const jam_ed_sample_t *e)
+{
+    int8_t i = ed_idx(e->channel);
+    if (i < 0 || !s->ed_base_set[i]) return false;
+    // Same sane-floor clamp as wifi_trip so a jammer present during the learning
+    // window can't teach a loud per-channel baseline that hides the ongoing jam.
+    int8_t base = (s->ed_base[i] > JAM_ED_SANE_DBM) ? JAM_ED_SANE_DBM : s->ed_base[i];
+    return e->energy - base >= JAM_ED_MARGIN_DB;
 }
 
 void jam_feed_ed(jam_state_t *s, const jam_ed_sample_t *e, uint32_t now_ms)
@@ -142,13 +176,21 @@ void jam_feed_ed(jam_state_t *s, const jam_ed_sample_t *e, uint32_t now_ms)
         }
         return;
     }
+    if (!e->ed_valid) return;   // no result this second: the held one stands
+    if (!s->ed_held || now_ms - s->ed_at > JAM_ED_HOLD_MS) s->ed_hot = 0;   // a gap ends the run
+    if (ed_up(s, e) && !e->cca_busy && !e->tx_done) {
+        if (s->ed_hot < 255) s->ed_hot++;
+    } else {
+        s->ed_hot = 0;
+    }
     s->ed = *e;
-    s->ed_fresh = true;
+    s->ed_at = now_ms;
+    s->ed_held = s->ed_fresh = true;
 }
 
 static bool wifi_trip(const jam_state_t *s)
 {
-    if (!s->wifi_fresh) return false;
+    if (!s->wifi_held) return false;
     // A deauth/disassoc storm is an unambiguous Wi-Fi attack — normal networks emit
     // ~0/s, so any sustained rate is hostile.
     if (s->wifi.deauth_frames >= JAM_WIFI_DEAUTH_MIN) return true;
@@ -163,19 +205,27 @@ static bool wifi_trip(const jam_state_t *s)
     return false;
 }
 
+// The last JAM_DECODE_SECS sniffing seconds hold at most a quarter of the learned mean.
+static bool decode_collapsed(const jam_state_t *s)
+{
+    if (s->recent_n < JAM_DECODE_SECS) return false;
+    uint32_t sum = 0;
+    for (int i = 0; i < JAM_DECODE_SECS; i++) sum += s->recent[i];
+    return (uint64_t)sum * s->base_secs * 4u <= (uint64_t)s->base_frames * JAM_DECODE_SECS;
+}
+
 static bool ed_trip(const jam_state_t *s)
 {
-    if (!s->ed_fresh || !s->ed.ed_valid) return false;
-    int8_t i = ed_idx(s->ed.channel);
-    if (i < 0 || !s->ed_base_set[i]) return false;
-    // Same sane-floor clamp as wifi_trip so a jammer present during the learning
-    // window can't teach a loud per-channel baseline that hides the ongoing jam.
-    int8_t base = (s->ed_base[i] > JAM_ED_SANE_DBM) ? JAM_ED_SANE_DBM : s->ed_base[i];
-    bool energy_up = (s->ed.energy - base >= JAM_ED_MARGIN_DB);
+    if (!s->ed_held) return false;
+    if (!s->ed.cca_busy && !s->ed.tx_done) {
+        bool decodes = s->base_secs && s->base_frames >= JAM_DECODE_MEAN_MIN * s->base_secs;
+        return decodes ? s->ed_hot >= JAM_ED_HOT_MIN && decode_collapsed(s)
+                       : s->ed_hot >= JAM_ED_HOT_ALONE;
+    }
     // TX impaired = CCA-busy dominates confirmed TX (skips >= confirms), at the device's
-    // low 15.4 TX rate. Paired with the specific energy_up gate above.
-    bool tx_down   = (s->ed.cca_busy >= JAM_CCA_BUSY_MIN) && (s->ed.cca_busy >= s->ed.tx_done);
-    return energy_up && tx_down;
+    // low 15.4 TX rate. Paired with the specific energy gate.
+    bool tx_down = (s->ed.cca_busy >= JAM_CCA_BUSY_MIN) && (s->ed.cca_busy >= s->ed.tx_done);
+    return tx_down && ed_up(s, &s->ed);
 }
 
 void jam_feed_sdr(jam_state_t *s, const jam_sdr_sample_t *r, uint32_t now_ms)
@@ -190,12 +240,13 @@ void jam_feed_sdr(jam_state_t *s, const jam_sdr_sample_t *r, uint32_t now_ms)
         return;
     }
     s->sdr = *r;
-    s->sdr_fresh = true;
+    s->sdr_at = now_ms;
+    s->sdr_held = s->sdr_fresh = true;
 }
 
 static bool sdr_trip(const jam_state_t *s)
 {
-    if (!s->sdr_fresh || !s->sdr.valid) return false;
+    if (!s->sdr_held) return false;
     int8_t i = sdr_idx(s->sdr.center_mhz);
     if (i >= 0 && s->sdr_base_set[i]) {
         return (s->sdr.peak_dbm >= JAM_SDR_MIN_DBM) &&
@@ -209,12 +260,16 @@ void jam_tick(jam_state_t *s, uint32_t now_ms)
 {
     maybe_end_learning(s, now_ms);
     if (s->learning) { s->wifi_fresh = s->ed_fresh = s->sdr_fresh = false; return; }
+    if (now_ms - s->wifi_at > JAM_WIFI_HOLD_MS) s->wifi_held = false;
+    if (now_ms - s->ed_at > JAM_ED_HOLD_MS) s->ed_held = false;
+    if (now_ms - s->sdr_at > JAM_SDR_HOLD_MS) s->sdr_held = false;
 
     bool wt = wifi_trip(s);
     bool et = ed_trip(s);
     bool st = sdr_trip(s);
     s->wifi_trip_now = wt;
     bool trip = wt || et || st;
+    bool new_trip = (wt && s->wifi_fresh) || (et && s->ed_fresh) || (st && s->sdr_fresh);
 
     if (trip) {
         // Start of a fresh trip ramp (not already mid-episode): reset the per-episode
@@ -223,7 +278,7 @@ void jam_tick(jam_state_t *s, uint32_t now_ms)
             s->band = JAM_BAND_NONE; s->peak_energy = -128; s->peak_rate = 0; s->duration_s = 0;
         }
         s->clear_secs = 0;
-        if (s->assert_secs < 255) s->assert_secs++;
+        if (new_trip && s->assert_secs < 255) s->assert_secs++;
         // Accumulate band + peaks on EVERY tripping second, including the ramp-up
         // seconds before the assert threshold, so an episode that changes bands
         // mid-ramp (e.g. a 15.4 jam that gives way to a Wi-Fi flood) is still
@@ -247,5 +302,5 @@ void jam_tick(jam_state_t *s, uint32_t now_ms)
     // Count every second of an active episode exactly once, regardless of which
     // branch ran (a transient quiet second mid-episode still counts toward duration).
     if (s->jammed && s->duration_s < 0xFFFF) s->duration_s++;
-    s->wifi_fresh = s->ed_fresh = s->sdr_fresh = false;   // consume the samples
+    s->wifi_fresh = s->ed_fresh = s->sdr_fresh = false;
 }

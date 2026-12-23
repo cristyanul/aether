@@ -97,6 +97,8 @@ void sniff_wifi_drain_health(jam_wifi_sample_t *out)
     out->good_frames   = (good   > 0xFFFF) ? 0xFFFF : (uint16_t)good;
     out->deauth_frames = (deauth > 0xFFFF) ? 0xFFFF : (uint16_t)deauth;
     out->channel       = ch;
+    bool on = false;   // off while the web page is served or a scan runs
+    out->sniffing      = esp_wifi_get_promiscuous(&on) == ESP_OK && on;
 }
 
 void sniff_wifi_start(void)

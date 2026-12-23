@@ -10,6 +10,7 @@ static int g_fail;
 static jam_wifi_sample_t wsamp_ch(uint16_t good, uint16_t deauth, uint8_t ch) {
     jam_wifi_sample_t w = {0};
     w.good_frames = good; w.deauth_frames = deauth; w.channel = ch;
+    w.sniffing = true;
     return w;
 }
 static jam_wifi_sample_t wsamp(uint16_t good, uint16_t deauth) {
@@ -345,7 +346,171 @@ static void test_sdr_cellular_jam_asserts(void) {
     CHECK(st.peak_energy == -42);
 }
 
+// ---- real sample rates, and nothing transmitted ----
+
+// Learn a place for 180 s: `tenths`/10 MGMT frames/s, quiet 15.4, quiet SDR. No own transmissions.
+static uint32_t learn_place(jam_state_t *s, int tenths) {
+    jam_init(s);
+    jam_begin_safe(s, 0, 180000);
+    uint32_t t = 0;
+    for (int i = 0; i < 180; i++) {
+        jam_wifi_sample_t w = wsamp((uint16_t)((i + 1) * tenths / 10 - i * tenths / 10), 0);
+        jam_ed_sample_t   e = esamp(15, -90, 1, 0, 0);
+        jam_sdr_sample_t  r = { .center_mhz = 2440, .peak_dbm = -88, .floor_dbm = -98, .valid = true };
+        jam_feed_wifi(s, &w, t); jam_feed_ed(s, &e, t); jam_feed_sdr(s, &r, t);
+        jam_tick(s, t); t += 1000;
+    }
+    return t;
+}
+
+// One second with nothing transmitted.
+static void silent_sec(jam_state_t *s, uint32_t *t, uint16_t frames, bool sniffing, int8_t energy) {
+    jam_wifi_sample_t w = wsamp(frames, 0); w.sniffing = sniffing;
+    jam_ed_sample_t   e = esamp(15, energy, 1, 0, 0);
+    jam_feed_wifi(s, &w, *t); jam_feed_ed(s, &e, *t); jam_tick(s, *t); *t += 1000;
+}
+
+// The second (1-based) in which the alarm rose, 0 if it never did.
+static int silent_run(jam_state_t *s, uint32_t *t, int secs, uint16_t frames, bool sniffing, int8_t energy) {
+    int at = 0;
+    for (int i = 1; i <= secs; i++) {
+        silent_sec(s, t, frames, sniffing, energy);
+        if (!at && jam_active(s)) at = i;
+    }
+    return at;
+}
+
+// A tripping sample fed at time t: is it still what the tick `age` ms later sees?
+static bool held_at(int source, uint32_t age) {
+    jam_state_t s;
+    uint32_t t = learn_place(&s, 120);
+    jam_wifi_sample_t w = wsamp(300, 0);
+    jam_ed_sample_t   e = esamp(15, -30, 1, 30, 0), none = esamp(15, -90, 0, 0, 0);
+    jam_sdr_sample_t  r = { .center_mhz = 2440, .peak_dbm = -25, .floor_dbm = -95, .valid = true };
+    if (source == 0) jam_feed_sdr(&s, &r, t);
+    if (source == 1) jam_feed_ed(&s, &e, t);
+    if (source == 2) jam_feed_wifi(&s, &w, t);
+    jam_tick(&s, t);
+    jam_feed_ed(&s, &none, t + age);                      // no ED result is not a newer sample
+    jam_tick(&s, t + age);
+    CHECK(s.assert_secs == 0 || s.assert_secs == 1);      // a held sample never counts again
+    return s.clear_secs == 0;
+}
+
+static void test_held_samples_expire(void) {
+    CHECK(held_at(0, 7000) && !held_at(0, 7001));         // SDR
+    CHECK(held_at(1, 3500) && !held_at(1, 3501));         // ED
+    CHECK(held_at(2, 1500) && !held_at(2, 1501));         // Wi-Fi
+}
+
+static void test_sdr_every_third_tick_jams(void) {
+    jam_state_t s;
+    uint32_t t = learn_place(&s, 120);
+    int at = 0;
+    for (int i = 1; i <= 10; i++, t += 1000) {
+        jam_wifi_sample_t w = wsamp(12, 0);
+        jam_ed_sample_t   e = esamp(15, -90, 1, 0, 0);
+        jam_sdr_sample_t  r = { .center_mhz = 2440, .peak_dbm = -25, .floor_dbm = -95, .valid = true };
+        jam_feed_wifi(&s, &w, t); jam_feed_ed(&s, &e, t);
+        if (i % 3 == 1) jam_feed_sdr(&s, &r, t);
+        jam_tick(&s, t);
+        if (!at && jam_active(&s)) at = i;
+    }
+    CHECK(at >= 7 && at <= 10);                           // the third sample, not before
+    CHECK(s.band == JAM_BAND_SDR);
+}
+
+static void test_one_loud_sdr_sample_never_jams(void) {
+    jam_state_t s;
+    uint32_t t = learn_place(&s, 120);
+    for (int i = 0; i < 60; i++, t += 1000) {
+        jam_sdr_sample_t r = { .center_mhz = 2440, .peak_dbm = i ? -88 : -25, .floor_dbm = -98, .valid = true };
+        if (i % 3 == 0) jam_feed_sdr(&s, &r, t);
+        jam_tick(&s, t);
+        CHECK(!jam_active(&s));
+    }
+}
+
+static void test_silent_jam_with_decoding_collapsed(void) {
+    jam_state_t s;
+    uint32_t t = learn_place(&s, 120);
+    int at = silent_run(&s, &t, 30, 0, true, -30);
+    CHECK(at >= 8 && at <= 15);
+    CHECK(s.band == JAM_BAND_154);
+
+    t = learn_place(&s, 120);
+    CHECK(!silent_run(&s, &t, 600, 12, true, -30));       // loud, but still decoding
+}
+
+static void test_silent_hot_but_decoding_never_jams(void) {
+    for (uint32_t seed = 1; seed <= 20; seed++) {
+        jam_state_t s;
+        uint32_t t = learn_place(&s, 120), x = seed * 2654435761u;
+        int jammed = 0;
+        for (int i = 0; i < 3600; i++) {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            silent_sec(&s, &t, (uint16_t)(8 + (x >> 8) % 9), true, x % 10 < 6 ? -30 : -90);
+            jammed += jam_active(&s);
+        }
+        CHECK(!jammed);
+    }
+}
+
+static void test_silent_quiet_place_needs_a_minute(void) {
+    jam_state_t s;
+    uint32_t t = learn_place(&s, 2);                      // 0.2 frames/s
+    int at = silent_run(&s, &t, 90, 0, true, -30);
+    CHECK(at >= 60 && at <= 75);
+}
+
+static void test_busy_place_going_quiet_at_night_never_jams(void) {
+    jam_state_t s;
+    uint32_t t = learn_place(&s, 120);
+    CHECK(!silent_run(&s, &t, 3600, 1, true, -90));
+}
+
+static void test_not_sniffing_is_not_silence(void) {
+    jam_state_t s;
+    uint32_t t = learn_place(&s, 120);
+    CHECK(!silent_run(&s, &t, 30, 0, false, -90));
+    t = learn_place(&s, 120);
+    CHECK(!silent_run(&s, &t, 30, 0, false, -30));
+
+    jam_init(&s);                                         // nor does it lower the learned mean
+    jam_begin_safe(&s, 0, 180000);
+    for (t = 0; t < 180000; ) {
+        bool on = (t / 1000) % 2;
+        silent_sec(&s, &t, on ? 12 : 0, on, -90);
+    }
+    CHECK(silent_run(&s, &t, 30, 2, true, -30));          // 2 of 12 frames/s is a collapse, 2 of 6 is not
+}
+
+// A jam found through blocked transmissions makes Aether stop transmitting: the alarm must hold.
+static void test_alarm_holds_when_transmissions_stop(void) {
+    jam_state_t s;
+    uint32_t t = learn_place(&s, 120);
+    for (int i = 0; i < 12; i++, t += 1000) {
+        jam_wifi_sample_t w = wsamp(0, 0);
+        jam_ed_sample_t   e = esamp(15, -30, 1, 30, 0);
+        jam_feed_wifi(&s, &w, t); jam_feed_ed(&s, &e, t); jam_tick(&s, t);
+    }
+    CHECK(jam_active(&s));
+    for (int i = 0; i < 60; i++) {
+        silent_sec(&s, &t, 0, true, -30);
+        CHECK(jam_active(&s));
+    }
+}
+
 int main(void) {
+    test_held_samples_expire();
+    test_sdr_every_third_tick_jams();
+    test_one_loud_sdr_sample_never_jams();
+    test_silent_jam_with_decoding_collapsed();
+    test_silent_hot_but_decoding_never_jams();
+    test_silent_quiet_place_needs_a_minute();
+    test_busy_place_going_quiet_at_night_never_jams();
+    test_not_sniffing_is_not_silence();
+    test_alarm_holds_when_transmissions_stop();
     test_quiet_never_alerts();
     test_baseline_learns();
     test_abnormal_boot_flagged();

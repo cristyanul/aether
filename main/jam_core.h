@@ -9,6 +9,10 @@ extern "C" {
 #define JAM_ED_CHANS 16   // 802.15.4 channels 11..26 -> index 0..15
 #define JAM_WIFI_CHANS 14 // 2.4 GHz Wi-Fi channels 1..14 -> index 0..13
 #define JAM_SDR_BANDS  4  // coarse SDR bands: 0=B3(1800), 1=B1(2100), 2=ISM(2400), 3=B7(2600)
+#define JAM_DECODE_SECS 8 // sniffing seconds that show whether Wi-Fi decoding has collapsed
+
+// Samples arrive at their own rates (SDR about every 3 s), so the latest of each source is
+// held until a newer one arrives or it grows too old (jam_core.c).
 
 // One 1-second Wi-Fi health sample, drained from sniff_wifi each analyzer tick.
 // NOTE: ESP32-C6 rx_ctrl.noise_floor is a hardcoded constant (HIL-confirmed: stays
@@ -20,6 +24,7 @@ typedef struct {
     uint16_t good_frames;   // all MGMT frames seen this interval (flood signal)
     uint16_t deauth_frames; // deauth (0xC0) + disassoc (0xA0) frames this interval
     uint8_t  channel;       // channel the sniffer was on (for logging only)
+    bool     sniffing;      // promiscuous mode was on: no frames means nothing was decoded
 } jam_wifi_sample_t;
 
 // One 802.15.4 energy + TX-health sample, drained from task_154 each tick.
@@ -62,13 +67,23 @@ typedef struct {
     bool     sdr_base_set[JAM_SDR_BANDS];
     bool     abnormal_boot;      // baseline looked already-jammed at startup
 
-    // latest fed samples (the current second)
+    // latest sample of each source: held = still valid, fresh = not seen by a tick yet
     jam_wifi_sample_t wifi;
-    bool              wifi_fresh;
+    uint32_t          wifi_at;
+    bool              wifi_held, wifi_fresh;
     jam_ed_sample_t   ed;
-    bool              ed_fresh;
+    uint32_t          ed_at;
+    bool              ed_held, ed_fresh;
     jam_sdr_sample_t  sdr;
-    bool              sdr_fresh;
+    uint32_t          sdr_at;
+    bool              sdr_held, sdr_fresh;
+
+    // Wi-Fi decoding: the learned mean is base_frames / base_secs; recent[] is a ring
+    uint32_t base_frames;
+    uint32_t base_secs;
+    uint16_t recent[JAM_DECODE_SECS];
+    uint8_t  recent_n, recent_i;
+    uint8_t  ed_hot;             // consecutive ED samples with energy up and nothing transmitted
 
     // verdict state machine
     uint8_t  assert_secs;
