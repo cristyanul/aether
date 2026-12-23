@@ -138,12 +138,14 @@ void app_main(void)
     status_led_set(LED_STATE_RUNNING);
 
     ota_confirm_healthy(); // keep this image (or let the bootloader roll back)
+    storage_remove_old_page();   // only now: a rolled-back firmware still serves it from there
 
     button_init();
     bool ui_active = false;
     bool ps_active = false;
     uint32_t last_maint_log = 0;
-    uint32_t ui_failed_at = 0;   // nonzero while the LED shows that the web UI did not start
+    bool ui_failed = false;      // the LED shows for a moment that the web UI did not start
+    uint32_t ui_failed_at = 0;
     for (;;) {
         // The page's close button does exactly what the BOOT button does.
         if ((ui_active && webui_close_requested()) || button_pressed()) {
@@ -152,7 +154,8 @@ void app_main(void)
                 if (ps_active) { esp_wifi_set_ps(WIFI_PS_NONE); ps_active = false; }
                 ui_active = webui_start();
                 status_led_set(ui_active ? LED_STATE_MAINTENANCE : LED_STATE_RUNNING);
-                ui_failed_at = ui_active ? 0 : esp_log_timestamp() | 1;
+                ui_failed = !ui_active;
+                ui_failed_at = esp_log_timestamp();
                 last_maint_log = 0;
             } else {
                 webui_stop();
@@ -194,8 +197,8 @@ void app_main(void)
             // Jam (active spectrum attack) takes visual priority over a follower alert.
             if (jam)        st = LED_STATE_JAM;
             else if (alert) st = LED_STATE_ALERT;
-            if (ui_failed_at && esp_log_timestamp() - ui_failed_at >= 2000) ui_failed_at = 0;
-            if (ui_failed_at) st = LED_STATE_ERROR;
+            if (ui_failed && esp_log_timestamp() - ui_failed_at >= 2000) ui_failed = false;
+            if (ui_failed) st = LED_STATE_ERROR;
             status_led_set(st);
 
             bool want_ps = c.sentry_mode && !jam && !alert;

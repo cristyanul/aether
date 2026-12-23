@@ -15,7 +15,7 @@
         </header>
 
         <div class="paused-notice" role="status">
-            <span id="paused-text">Aether is not sensing while this page is open, and cannot see jamming. The S3 keeps scanning.</span>
+            <span id="paused-text" tabindex="-1">Aether is not sensing while this page is open, and cannot see jamming. The S3 keeps scanning.</span>
             <button type="button" class="btn" id="btn-close">Close and resume sensing</button>
         </div>
 
@@ -305,9 +305,10 @@
                     <button id="btn-sent-scan" class="btn" type="button">Scan LTE Now</button>
                     <button id="btn-sent-spec" class="btn" type="button">Sweep RF</button>
                     <button id="btn-sent-safe" class="btn" type="button">Mark Safe</button>
-                    <button id="btn-sent-bistatic" class="btn" type="button">Bistatic Ping</button>
-                    <button id="btn-sent-selftest" class="btn" type="button">RF Self-Test</button>
+                    <button id="btn-sent-bistatic" class="btn" type="button" disabled aria-describedby="sent-test-note">Bistatic Ping</button>
+                    <button id="btn-sent-selftest" class="btn" type="button" disabled aria-describedby="sent-test-note">RF Self-Test</button>
                 </div>
+                <p id="sent-test-note" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;">Bistatic Ping and RF Self-Test: Not possible while this page is open. Their reply is heard by the Bluetooth scan, which is off here.</p>
                 <p id="sent-cmd-status" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;min-height:1em;"></p>
                 <details class="trusted-box" open style="margin-top:0.5rem;">
                     <summary>LTE Cells / Stingray Guard (<span id="sent-cell-count">0</span>)</summary>

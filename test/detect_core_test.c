@@ -1,4 +1,5 @@
 #include "detect_core.h"
+#include "window_hold.h"
 #include "sentinel_proto.h"
 #include <stdio.h>
 #include <assert.h>
@@ -1342,7 +1343,16 @@ static void test_link_monte_carlo(void) {
     }
 }
 
+// The web page holds learning windows (window_hold.h).
+static void test_a_learning_window_stands_still(void) {
+    CHECK(window_held(180000, 10000, 70000) == 240000);    // open: moves by the time that passed
+    CHECK(window_held(180000, 10000, 600000) == 770000);   // also by more than what was left
+    CHECK(window_held(5000, 10000, 70000) == 5000);        // ended: stays ended
+    CHECK(window_held(0x100, 0xFFFFFF00u, 0x80u) == 0x280);   // across the counter wrap
+}
+
 int main(void) {
+    test_a_learning_window_stands_still();
     test_undo_keeps_flag_down_a_chain();
     test_two_undos_do_not_subtract_twice();
     test_ingest_adds_and_updates();

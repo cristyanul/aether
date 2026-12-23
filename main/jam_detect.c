@@ -1,4 +1,5 @@
 #include "jam_detect.h"
+#include "window_hold.h"
 #include "config.h"
 #include "sniff_wifi.h"
 #include "decoys_154.h"
@@ -65,6 +66,14 @@ static void journal_append(const jam_status_t *st, uint32_t uptime_ms)
 bool jam_detect_wifi_trip(void) { return s_wifi_trip; }
 void jam_detect_set_paused(bool paused) { s_paused = paused; }
 
+bool jam_detect_learning(void)
+{
+    if (!s_lock || xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) != pdTRUE) return false;
+    bool learning = s_state.learning;
+    xSemaphoreGive(s_lock);
+    return learning;
+}
+
 void jam_detect_feed_sdr(const jam_sdr_sample_t *sample)
 {
     if (!s_lock || !sample || !sample->valid) return;
@@ -126,6 +135,7 @@ static void jam_task(void *arg)
     static jam_log_t log;
     jam_status_t episode_st = {0};   // latest status of the in-progress episode
     int resume_secs = 0;
+    uint32_t last_ms = now_ms();
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
         // Drained even while off, so nothing counted then reaches the first tick after it.
@@ -133,8 +143,14 @@ static void jam_task(void *arg)
         sniff_wifi_drain_health(&w);
         decoys_154_drain_ed(&e);
 
+        uint32_t since_ms = last_ms;
+        last_ms = now_ms();
         // Nothing is measured while paused: ten silent seconds would read, and be logged, as a jam that ended.
         if (s_paused) {
+            if (xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) {
+                if (s_state.learning) s_state.learn_until_ms = window_held(s_state.learn_until_ms, since_ms, last_ms);
+                xSemaphoreGive(s_lock);
+            }
             s_wifi_trip = false;
             resume_secs = JAM_RESUME_SECS;
             continue;

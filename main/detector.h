@@ -29,7 +29,9 @@ bool     detector_alert(void);   // local threat OR live peer report (drives the
 // DC_ALLOW_NOT_SAVED: applied until restart, but not written to flash.
 dc_allow_result_t detector_allow(const uint8_t id[6], bool on);
 void     detector_begin_safe(void);
-uint32_t detector_learn_left_s(void);   // seconds left of the learning window, 0 when it is closed
+// Seconds left of the learning window, 0 when it is closed; `keep`: it also stores what it trusts.
+uint32_t detector_learn_left_s(bool *keep);
+void     detector_set_paused(bool paused);   // while the web page is open: the window stands still
 void     detector_hint_macro_move(void);
 void     detector_report_cfo(dc_radio_t radio, const uint8_t id[6], int32_t cfo_hz, uint16_t sigma_hz);
 void     detector_shift_cfo(int32_t delta_ppb);   // the S3 changed its crystal correction

@@ -212,6 +212,8 @@ void swarm_init(void)
 void swarm_transport_stop(void)
 {
     (void)esp_now_deinit();   // fails only when it is not up
+    // Personas heard before the pause are stale by the time it ends.
+    if (s_swarm_queue) xQueueReset(s_swarm_queue);
 }
 
 // Every broadcast leaves through here: Silent posture transmits nothing on its own.

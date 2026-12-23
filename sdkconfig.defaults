@@ -33,6 +33,7 @@ CONFIG_HTTPD_WS_SUPPORT=y
 # The web page is part of the app image (main/CMakeLists.txt), and each OTA slot is 0x1B0000 bytes.
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 
-# The event files are written from the first boot, also by app_main (events_start): a LittleFS write under
-# formatted output does not fit the default 3584 bytes with any margin. Not measured on hardware.
+# The event files are written from the first boot, also by app_main (events_start) and by the NimBLE host
+# task (drones): a LittleFS write leaves too little of their default stacks. Not measured on hardware.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=5120

@@ -26,7 +26,8 @@ static void jsonl_append(const evlog_entry_t *e)
     }
     FILE *f = fopen(path, mode);
     if (!f) return;
-    fprintf(f, "%s\n", line);
+    fputs(line, f);   // not fprintf: the tasks that log have little stack to spare
+    fputc('\n', f);
     fclose(f);
 }
 

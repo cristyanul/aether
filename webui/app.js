@@ -86,8 +86,6 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn-sent-scan')?.addEventListener('click', () => sendSentinelCmd('SCAN_LTE'));
     document.getElementById('btn-sent-spec')?.addEventListener('click', () => sendSentinelCmd('SCAN_SPEC'));
     document.getElementById('btn-sent-safe')?.addEventListener('click', () => sendSentinelCmd('SAFE'));
-    document.getElementById('btn-sent-bistatic')?.addEventListener('click', () => sendSentinelCmd('BISTATIC'));
-    document.getElementById('btn-sent-selftest')?.addEventListener('click', () => sendSentinelCmd('SELFTEST'));
     document.getElementById('btn-log-csv')?.addEventListener('click', downloadLogCsv);
     document.getElementById('btn-events-csv')?.addEventListener('click', downloadEventsCsv);
     document.getElementById('btn-export-geojson')?.addEventListener('click', exportGeoJson);
@@ -175,6 +173,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!confirm('Flash ' + file.name + ' and reboot into it?')) return;
         const btn = document.getElementById('btn-ota');
         btn.disabled = true;
+        holdClose(true);   // closing would cut the upload
 
         // XMLHttpRequest (not fetch) so we get real upload-progress events.
         const xhr = new XMLHttpRequest();
@@ -190,6 +189,7 @@ document.addEventListener('DOMContentLoaded', () => {
             try { text = JSON.parse(text).status || text; } catch (e) { /* plain text */ }
             status.innerText = text || (xhr.status === 200 ? 'Done.' : 'Error ' + xhr.status);
             btn.disabled = false;
+            holdClose(false);
         };
         const started = Date.now();
         let sent = false;
@@ -201,16 +201,24 @@ document.addEventListener('DOMContentLoaded', () => {
                 ? 'The upload was too slow. Move closer to Aether and try again; the old version is still installed.'
                 : 'Connection lost before the device answered. Wait a minute, press BOOT on Aether to open this page again, reconnect, and check the version below.';
             btn.disabled = false;
+            holdClose(false);
         };
         status.innerText = 'Uploading ' + file.name + ' (' + (file.size / 1024).toFixed(0) + ' KB)...';
         xhr.send(file);
     });
 });
 
+function holdClose(on) {
+    const btn = document.getElementById('btn-close');
+    btn.disabled = on;
+    btn.textContent = on ? 'Wait for the update to finish' : 'Close and resume sensing';
+}
+
 async function closePage() {
     const btn = document.getElementById('btn-close');
     const text = document.getElementById('paused-text');
     btn.disabled = true;
+    text.textContent = 'Closing...';
     try {
         const res = await fetch('/api/close', { method: 'POST' });
         if (!res.ok) throw new Error(res.status);
@@ -220,22 +228,26 @@ async function closePage() {
         return;
     }
     closed = true;
-    text.textContent = 'Closed. Press BOOT on the device to open this page again.';
+    text.textContent = 'Closed. Press BOOT on the device to open this page again, then reload it.';
+    text.focus();   // the focused button is about to go
     btn.style.display = 'none';
     document.getElementById('conn-status').className = 'status-badge offline';
     document.getElementById('conn-status').innerText = 'Closed';
 }
 
-// Learning as the device reports it: devices for a fixed time, towers until a full scan.
+// Learning as the device reports it. Devices and the radio level are learned only while Aether senses, so
+// their windows stand still here; towers come from the S3, which keeps scanning.
 function showLearning(st) {
     const left = st.learn_s || 0;
-    // Without the S3 the tower window cannot close, and "I'm safe" opens none.
-    const towers = st.learn_towers && st.sentinel_connected;
-    document.getElementById('btn-safe').textContent = left
-        ? 'Learning devices, ' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') + ' left'
-        : towers ? 'Learning towers, waiting for the first full scan' : "I'm safe — learn surroundings";
+    const time = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
     document.getElementById('safe-note').textContent = [
-        left ? 'Aether hears no devices while this page is open: close it before the time runs out.' : '',
+        !left ? '' : (st.learn_keep
+            ? 'Learning devices after "I\'m safe", ' + time + ' left: they are stored.'
+            : 'Learning devices after start-up, ' + time + ' left: trusted for this session only.') +
+            ' Device learning continues when you close this page.',
+        // Without the S3 the tower window cannot close, and "I'm safe" opens none.
+        st.learn_towers && st.sentinel_connected ? 'Learning towers, waiting for the first full scan.' : '',
+        st.learn_jam ? 'The normal radio level is still being learned; this continues when you close this page.' : '',
         st.sentinel_connected ? '' : 'S3 not connected: "I\'m safe" learns no towers.'
     ].filter(Boolean).join(' ');
 }
@@ -336,7 +348,8 @@ async function fetchStatus() {
         badge.className = n > 0 ? 'badge-alert' : 'badge-zero';
         // Nothing is judged while the page is served: only what was up when it opened.
         const jamEl = document.getElementById('jam-status');
-        jamEl.textContent = st.jam_at_open ? 'Jamming was detected when this page was opened' : 'Paused';
+        jamEl.textContent = st.jam_at_open ? 'Jamming was detected when this page was opened'
+            : st.jam_on ? 'Paused' : 'Off';
         jamEl.className = st.jam_at_open ? 'jam-status-alert' : '';
         showLearning(st);
         const warn = document.getElementById('swarm-key-warning');

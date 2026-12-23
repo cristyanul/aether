@@ -1215,8 +1215,8 @@ static void test_only_a_flat_band_is_loud(void) {
     }
 }
 
-// The web page pauses sensing (jam_detect.c): nothing is fed or ticked meanwhile, and after it a standing
-// alarm is fed for 60 s before it is judged again. A jam that goes on must not read as ended, also where
+// The web page pauses sensing (jam_detect.c): the C6 measures nothing and no tick runs (samples from the S3
+// still arrive, and are left out here), and after it a standing alarm is fed for 60 s before it is judged again. A jam that goes on must not read as ended, also where
 // decoding says nothing and only 60 hot seconds in a row show it.
 static void test_alarm_outlasts_the_web_page(void) {
     jam_state_t s; jam_init(&s);

@@ -79,6 +79,8 @@ docker run --rm -v "$PWD":/project -w /project espressif/idf:release-v5.4 \
   bash -lc 'idf.py set-target esp32c6 && idf.py build'
 ```
 
+A local `sdkconfig` keeps the settings it was made with: one from before the web page moved into the app image needs `idf.py set-target esp32c6` once.
+
 Flash:
 ```bash
 python3 -m esptool --chip esp32c6 -p /dev/cu.usbmodem2101 -b 460800 \

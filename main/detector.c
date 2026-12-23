@@ -1,4 +1,5 @@
 #include "detector.h"
+#include "window_hold.h"
 #include "config.h"
 #include "swarm.h"
 #include "events.h"
@@ -14,6 +15,7 @@
 #include <string.h>
 
 static const char *TAG = "aether-detect";
+static volatile bool s_paused;   // the web page is open
 
 #define SAFE_WINDOW_MS   180000u   // 3 min learning window (boot + on demand)
 
@@ -252,10 +254,14 @@ void detector_begin_safe(void)
     }
 }
 
-uint32_t detector_learn_left_s(void)
+void detector_set_paused(bool paused) { s_paused = paused; }
+
+uint32_t detector_learn_left_s(bool *keep)
 {
+    *keep = false;
     if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return 0;
     int32_t left = (int32_t)(s_state.safe_until_ms - now_ms());
+    *keep = s_state.safe_keep;
     xSemaphoreGive(s_lock);
     return left > 0 ? ((uint32_t)left + 999u) / 1000u : 0;
 }
@@ -266,11 +272,14 @@ static void detector_task(void *arg)
     static uint8_t rep[16][6];   // threat ids already broadcast (rising-edge guard)
     static int nrep = 0;
     static uint8_t kind_reported[DC_TRK_COUNT] = {0};   // kind-alert rising-edge guard
+    uint32_t last_ms = now_ms();
     for (;;) {
         // Wait up to 1s for a sighting; either way fall through to scene/score.
         bool got = (xQueueReceive(s_queue, &sg, pdMS_TO_TICKS(1000)) == pdTRUE);
         if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) continue;
         uint32_t t = now_ms();
+        if (s_paused) s_state.safe_until_ms = window_held(s_state.safe_until_ms, last_ms, t);
+        last_ms = t;
         if (got) dc_ingest(&s_state, &sg, t);
 
         // Swarm: ingest peer threat reports so they corroborate local sightings.
@@ -357,7 +366,7 @@ void detector_start(void)
     if (!s_lock || !s_queue) { ESP_LOGE(TAG, "alloc failed"); return; }
     s_state.scene_started_ms = now_ms();
     dc_begin_safe(&s_state, now_ms(), SAFE_WINDOW_MS, false); // learn at boot, for this session only
-    xTaskCreate(detector_task, "aether_det", 4096, NULL, 4, NULL);
+    xTaskCreate(detector_task, "aether_det", 5120, NULL, 4, NULL);
     ESP_LOGW(TAG, "follower detection started (learning %lus)",
              (unsigned long)(SAFE_WINDOW_MS / 1000));
 }

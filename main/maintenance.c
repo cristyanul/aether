@@ -372,7 +372,7 @@ static esp_err_t api_config_post(httpd_req_t *req) {
 }
 
 static esp_err_t api_status_get(httpd_req_t *req) {
-    char buf[768];
+    char buf[896];
     uint32_t uptime = esp_log_timestamp() / 1000;
     int64_t epoch_s = s_epoch_offset_s > 0 ? (s_epoch_offset_s + (int64_t)uptime) : 0;
     uint32_t heap = esp_get_free_heap_size();
@@ -387,6 +387,8 @@ static esp_err_t api_status_get(httpd_req_t *req) {
                                                   cfg.airtime_adaptive,
                                                   js.jammed, detector_alert() != 0,
                                                   ss.lte_anomaly, drone_act);
+    bool learn_keep;
+    uint32_t learn_s = detector_learn_left_s(&learn_keep);
     snprintf(buf, sizeof(buf),
         "{\"uptime\":%lu,\"epoch_s\":%lld,\"free_heap\":%lu,"
         "\"ble_rate\":%lu,\"ieee154_rate\":%lu,\"wifi_rate\":%lu,"
@@ -395,7 +397,7 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         "\"jam_active\":%u,\"jam_band\":%u,\"jam_peak\":%d,\"jam_rate\":%u,\"jam_dur\":%u,"
         "\"sentinel_connected\":%u,\"lte_anomaly\":%u,\"airtime_mode\":\"%s\","
         "\"posture\":%u,\"drones\":%u,\"swarm_intel\":%lu,\"ap_open\":%u,\"version\":\"%s\","
-        "\"jam_at_open\":%u,\"learn_s\":%lu,\"learn_towers\":%u}",
+        "\"jam_at_open\":%u,\"jam_on\":%u,\"learn_jam\":%u,\"learn_s\":%lu,\"learn_keep\":%u,\"learn_towers\":%u}",
         (unsigned long)uptime, (long long)epoch_s, (unsigned long)heap,
         (unsigned long)decoys_ble_rate(),
         (unsigned long)decoys_154_rate(),
@@ -410,7 +412,9 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         (unsigned)cfg.posture, (unsigned)drone_act,
         (unsigned long)swarm_peer_intel_count(), (unsigned)ap_is_open(),
         esp_app_get_description()->version,
-        (unsigned)s_jam_at_open, (unsigned long)detector_learn_left_s(), (unsigned)sentinel_lte_learning());
+        (unsigned)s_jam_at_open, (unsigned)cfg.jam_detect_enabled,
+        (unsigned)(cfg.jam_detect_enabled && jam_detect_learning()),
+        (unsigned long)learn_s, (unsigned)learn_keep, (unsigned)sentinel_lte_learning());
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
 }
@@ -1180,6 +1184,7 @@ static void back_to_sensing(void)
     sniff_ble_start();
     world_sensor_set_frozen(false);
     jam_detect_set_paused(false);
+    detector_set_paused(false);
 }
 
 bool webui_start(void)
@@ -1190,6 +1195,7 @@ bool webui_start(void)
     // Before anything stops: the page shows it, since no verdict is made while it is served.
     s_jam_at_open = config_get()->jam_detect_enabled && jam_detect_alert();
     jam_detect_set_paused(true);
+    detector_set_paused(true);
     s_close_requested = false;   // one that came in as BOOT closed the page must not close this one
 
     // Give the SoftAP uncontested RF on the C6's single 2.4 GHz radio.

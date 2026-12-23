@@ -54,8 +54,8 @@ typedef struct {
     uint8_t  auth[8];      // truncated HMAC-SHA256 over the preceding fields
 } __attribute__((packed)) swarm_threat_t;
 
-// Bring the ESP-NOW transport up (requires Wi-Fi started): at boot, and again after every
-// swarm_transport_stop. Safe to call unconditionally; broadcast/receive no-op until swarm is enabled.
+// Bring the ESP-NOW transport up (requires Wi-Fi started): once at boot, and once after every
+// swarm_transport_stop. Broadcast/receive no-op until swarm is enabled, so call it whether it is or not.
 // When ESP-NOW cannot start, the swarm stays off.
 void swarm_init(void);
 
