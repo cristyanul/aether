@@ -79,7 +79,7 @@ This step needs temporary log lines, so it is for somebody who can build the fir
 
 ## 8. Followers
 
-- **Do:** take a second Bluetooth device (an old phone or a tag of your own). Switch it off, or leave it far away. Press "I'm safe", close the page and stay at home for at least 5 minutes. Open the page: the note under the button must no longer say "Learning devices". Press "Record next walk" and close the page. Only now switch the second device on, take it along, and walk for 30 minutes through changing places. Do not restart Aether during the test: after every start it trusts close devices for 3 minutes.
+- **Do:** take a second Bluetooth device (an old phone or a tag of your own). Switch it off, or leave it far away. If it is listed under "Trusted devices", remove it there. Then restart Aether once, with the device still off. Press "I'm safe", close the page and stay at home for at least 5 minutes. Open the page: the note under the button must no longer say "Learning devices". Press "Record next walk" and close the page. Only now switch the second device on, take it along, and walk for 30 minutes through changing places. Do not restart Aether during the test: after every start it trusts close devices for 3 minutes.
 - **Look:** "Threat Radar" and the replay: `tools/replay.sh aether-walk.bin`.
 - **Normal:** the second device is flagged after a few minutes of walking. Your own learned devices and fixed devices you pass are not.
 - **If not:** try `--persist`, `--close` and `--scene` on the recording until it fits. Then set `persist_scenes`, `rssi_close` and `scene_ms` in `dc_init()` in `main/detect_core.c`.
@@ -96,7 +96,7 @@ This step needs temporary log lines, so it is for somebody who can build the fir
   - a router on channel 13, if your country allows it (the code for channels above 11 is in `main/wifi_uplink.c`)
   - the router's device list: Aether should show an address that is not the chip's own, the same each time
   - pressing BOOT while an alert is being sent: the page should start in about a second
-  - the free memory while an alert is sent: nothing prints it, so add a temporary log of `esp_get_free_heap_size()` before `esp_http_client_perform` in `main/remote_alert.c`
+  - the free memory while an alert is sent: nothing prints it, so add a temporary log of `esp_get_minimum_free_heap_size()` before and after `esp_http_client_perform` in `main/remote_alert.c`. If it drops, the second value is the lowest point while sending
   - with a Wi-Fi monitor, if you have one: what Aether calls out before it joins, and on which channels
   - that Aether senses normally afterwards
 
@@ -107,13 +107,13 @@ Its pairing security has had no independent review.
 - **Do:** switch it on, save, "Pair a phone", close the page, pair with nRF Connect within 5 minutes, subscribe to the characteristic ending in `0004`.
 - **Normal:** the phone asks for the PIN. A wrong PIN fails. Without "Pair a phone" no new phone can pair.
 - **Then check:** reconnecting after the phone was away and after a restart, on Android and on iPhone; that "Send test alert" reaches the phone; that your own phone is not flagged as a follower; that devices are still seen after pairing and after "Remove all phones".
-- **If pairing fails:** check that the companion is switched on and saved. Remove Aether from the phone's Bluetooth list, press "Pair a phone" again (it makes a new PIN) and close the page. Pairing mode ends after 5 failed tries. At most 4 phones can be paired; "Remove all phones" frees the places.
+- **If pairing fails:** check that the companion is switched on and saved. Remove Aether from the phone's Bluetooth list, press "Pair a phone" again (it makes a new PIN) and close the page. Pairing mode ends after 5 failed tries. Aether remembers 4 phones. A fifth replaces the oldest.
 - **If alerts do not arrive:** check that the app is subscribed to `0004`. If messages are cut short, set the app to ask for larger messages (MTU). Note what the C6 serial log says and report it.
 - **If a phone can pair without typing the PIN, switch the companion off and report it.**
 
 ## 11. Recording, storage and update
 
-- **Do:** record a long walk, download it, replay it. Then update the C6 from its web page with `build/aether.bin`.
+- **Do:** note "Free Heap" before the first recording. Record a long walk, download it, replay it. Then update the C6 from its web page with `build/aether.bin`.
 - **Look:** the recording line on the page; "Rx / CRC Err"; serial log.
 - **Normal:** no "records were lost while the flash was busy", CRC errors stay near 0. The update restarts into the new firmware (`new OTA image booted cleanly`).
 - **If records are lost:** note how many, and time the block writes with a temporary log in `main/walk_store.c`. **If CRC errors grow during a recording:** check that your `sdkconfig` has `CONFIG_UART_ISR_IN_IRAM=y`. The space for a recording is `WALK_LIMIT` in `main/walk_store.h`.

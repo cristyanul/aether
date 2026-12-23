@@ -72,7 +72,7 @@ What it misses:
 - At a new place, a restart accepts a false tower that is on the air.
 - A home with only one stored tower can be confused with another place.
 - If an attacker blocks every real tower after a first false one was reported, a second false tower whose identity cannot be read and that is not clearly stronger is usually not reported until the real towers are heard again.
-- Away from home, a false tower that stays on the air for more than an hour after its alarm can hide a second one that is not clearly stronger.
+- Away from home, a false tower that stays on the air for more than 6 hours after its alarm can hide a second one that is not clearly stronger. If it was flagged in the same scan as a stronger one, the alarm named only the stronger one, and it can do so after 1 hour.
 
 When it raises a false alarm:
 
@@ -137,7 +137,8 @@ Off by default. **Its pairing security has had no independent review.**
 
 - With the companion on and a phone paired, Aether sends a connectable Bluetooth advertisement once a second. It has no name and its address changes every 10 to 15 minutes, but it is still noticeable: an advertisement holding only flags is unusual, its interval is exactly regular, and it comes from the same place as the decoys.
 - During the 5 minutes of pairing mode it carries the name "Aether" and the service ID.
-- A newly paired phone also gets the last alerts (up to 4) from before.
+- A newly paired phone also gets the kept alerts (up to 4) from before.
+- Aether keeps 4 alerts for the phones. When more come, the oldest of the kind with the most entries is dropped, so a phone that was away can miss some.
 - An alert counts as delivered when the radio accepted it. It can be lost if the link dies at that moment. The newest one can still be read.
 - A notification is cut short unless the app asks for larger messages.
 - Reconnecting without the name, above all on iPhone, was not tried.
@@ -156,6 +157,7 @@ Off by default. **Its pairing security has had no independent review.**
 
 - The event list holds 32 entries, of which drones and false access points at most 8 each. For those two, more than 4 in a short time are dropped (then one per 2 minutes) and counted.
 - There is no clock. Times come from your phone when you open the page. A jam that starts within a minute of an earlier one gets the later time of writing.
+- Without a restart, the uptime and the clock on the page jump back after 45 to 50 days (event times after 45, the uptime after 49.7).
 - A walk recording starts without the device's history, and repeated sightings are thinned. A replay can judge a borderline case differently from the device.
 - A replay shows only the links between changing addresses that the device made on the walk. Other link thresholds cannot be tried in a replay.
 - Follower detection holds 96 devices. With more than that on the air within a few seconds, those that have just left included, it forgets some, and may miss a follower. `tools/replay.sh` says when a recording had such a moment. From there on the replay and the device can differ: the replay can also raise a follower that the device had lost.

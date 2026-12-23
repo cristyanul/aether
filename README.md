@@ -125,7 +125,7 @@ Lights: breathing green is normal, blue is the web page, pulsing red and purple 
 
 ## What it does
 
-- **Followers.** A Bluetooth device, or a phone searching for Wi-Fi, that stays close while your surroundings change. Aether notices that your surroundings change, not that you move. While the devices around you stay the same, nothing is flagged. In a busy place (café, station), people passing by look like movement, and a device that stays near you can be flagged. Even in a quiet place, a few devices that come and go can be enough.
+- **Followers.** A Bluetooth device, or a phone searching for Wi-Fi, that stays close while your surroundings change. Aether notices that your surroundings change, not that you move. While the devices and cell towers around you stay the same, nothing is flagged. In a busy place (café, station), people passing by look like movement, and a device that stays near you can be flagged. Even in a quiet place, a few devices that come and go can be enough.
 - **Tracking tags.** AirTag and other Find My tags, Samsung SmartTag, Tile and Google Find My Device tags are counted by kind, against the number you usually have around you.
 - **Cell towers** (needs S3). Flags an unusually strong new tower, a tower whose area code does not fit, and a tower that stays with you across several moves. A fake tower (also called "IMSI catcher" or "Stingray") can look like this. So can an ordinary new tower.
 - **Drones.** Remote ID (the identification that many drones broadcast) over Bluetooth and Wi-Fi, DJI DroneID, known drone network names, and with the S3, strong video or remote control signals on 2.4 GHz.

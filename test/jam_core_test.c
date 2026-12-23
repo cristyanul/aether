@@ -241,7 +241,7 @@ static void test_energy_without_tx_block_is_quiet(void) {
     CHECK(!jam_active(&s));
 }
 
-// HIL-derived: the 15.4 radio transmits only a few frames/sec. A real jam blocks most
+// Claimed for an earlier version, not measured for this one: the 15.4 radio transmits only a few frames/sec. A real jam blocks most
 // of them (skips dominate confirms) but tx_done rarely hits exactly 0. With strong ED
 // energy this must still assert.
 static void test_154_low_txrate_jam_asserts(void) {

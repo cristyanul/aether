@@ -1,5 +1,5 @@
-# Target: ESP32-WROVER-E (classic ESP32, dual-core, PSRAM).
-# The target is selected with `idf.py set-target esp32` rather than pinned here,
+# Settings for every target; Aether's main board is the ESP32-C6. What differs per chip is in
+# sdkconfig.defaults.<target>. The target is selected with `idf.py set-target esp32c6` rather than pinned here,
 # which is the canonical approach and avoids IDF_TARGET-mismatch build errors.
 
 # Bluetooth: enable controller + NimBLE host (lighter than Bluedroid, ideal for
