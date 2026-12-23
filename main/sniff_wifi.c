@@ -10,6 +10,8 @@
 #include "esp_log.h"
 #include <string.h>
 
+_Static_assert(sizeof(wifi_pkt_rx_ctrl_t) + WIFI_FRAME_MAX <= 1600, "drone parsers would read past the buffer");
+
 static const char *TAG = "aether-snwifi";
 
 // Wi-Fi jam sensing counts MGMT frames per interval (a flood = an attack). The

@@ -55,7 +55,7 @@ bool drone_ingest_ble(drone_state_t *s, const uint8_t mac[6], int8_t rssi,
 
 // Bytes of a received management frame behind its first `head` bytes, without the FCS: what the two functions
 // below may read. sig_len is the driver's length of the frame; more than one receive buffer is not believed.
-#define WIFI_FRAME_MAX 1600     // a static receive buffer of the Wi-Fi driver
+#define WIFI_FRAME_MAX 1500     // the driver's static receive buffer is 1600, with its own header in front
 size_t drone_wifi_body_len(uint16_t sig_len, size_t head);
 
 bool drone_ingest_wifi(drone_state_t *s, const uint8_t mac[6], int8_t rssi,
