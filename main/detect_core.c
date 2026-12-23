@@ -67,39 +67,64 @@ void dc_ingest_peer(dc_state_t *s, const uint8_t id[6], uint8_t kind,
 dc_dev_t *dc_find(dc_state_t *s, const uint8_t id[6])
 {
     for (int i = 0; i < s->ndev; i++) {
-        if (memcmp(s->dev[i].id, id, 6) == 0) return &s->dev[i];
+        // The one byte first: this loop runs for every sighting, and a call for each record is its whole cost.
+        if (s->dev[i].id[5] == id[5] && memcmp(s->dev[i].id, id, 6) == 0) return &s->dev[i];
     }
     return NULL;
 }
 
-// A record that alone holds the user's session trust. A spent one ages like any
-// other, so that a wrong link stays undoable as long as possible.
-static bool evict_last(const dc_dev_t *d)
+// How long ago a time was. One up to a minute after `now_ms` (another task, a replay) counts as just now.
+static uint32_t age_ms(uint32_t then_ms, uint32_t now_ms)
 {
-    return (d->flags & DC_F_KEEP) && !d->superseded;
+    return then_ms - now_ms <= 60000u ? 0 : now_ms - then_ms;
 }
 
-// How long ago a record was heard. One stamped up to a minute after `now_ms` (another task, a replay) counts
-// as heard just now.
-static uint32_t age_ms(const dc_dev_t *d, uint32_t now_ms)
+// Changes of surroundings a record has survived, with the one it will have when this scene ends.
+static int scenes_seen(const dc_dev_t *d)
 {
-    return d->last_seen_ms - now_ms <= 60000u ? 0 : now_ms - d->last_seen_ms;
+    return d->scenes_survived + (d->in_prev_scene & d->in_curr_scene & IN_SCENE);
 }
 
-// Evict the stalest record (oldest last_seen) to make room. A DC_F_KEEP record
-// goes only when nothing else is left.
+// What would be lost with a record; the lowest goes first.
+enum { WORTH_NOTHING, WORTH_SCENE, WORTH_KEEPING, WORTH_TAP };
+
+static int worth(const dc_dev_t *d)
+{
+    uint8_t flags = d->superseded ? 0 : d->flags;    // the trust of a spent record pins nothing
+    if (flags & DC_F_KEEP) return WORTH_TAP;         // the user's session trust is in this record alone
+    if (scenes_seen(d) || (flags & (DC_F_ALLOW | DC_F_THREAT))) return WORTH_KEEPING;
+    // Close in this scene or the last: without the record the next one would not count as survived.
+    if ((d->in_prev_scene | d->in_curr_scene) & IN_SCENE) return WORTH_SCENE;
+    return WORTH_NOTHING;
+}
+
+// Among equals the one heard longest ago goes. Not among those that have come through scenes: whoever sends many
+// addresses makes all of them fresh. There it is the one with the fewest scenes, then the one that came last, so
+// that a device that was here before a flood outlasts it.
+static bool goes_before(const dc_dev_t *a, const dc_dev_t *b, int worth, uint32_t now_ms)
+{
+    int sa = scenes_seen(a), sb = scenes_seen(b);
+    if (worth == WORTH_KEEPING && sa != sb) return sa < sb;
+    if (worth == WORTH_KEEPING && sa) return age_ms(a->first_seen_ms, now_ms) < age_ms(b->first_seen_ms, now_ms);
+    return age_ms(a->last_seen_ms, now_ms) > age_ms(b->last_seen_ms, now_ms);
+}
+
+// Evict one record to make room: the least worth, but one worth keeping as soon as there are more than
+// DC_KEEP_MAX of them, so that newcomers always have slots to stay in.
 static dc_dev_t *evict_one(dc_state_t *s, uint32_t now_ms)
 {
-    int oldest = 0;
-    for (int i = 1; i < s->ndev; i++) {
-        bool keep = evict_last(&s->dev[i]), okeep = evict_last(&s->dev[oldest]);
-        if (keep < okeep ||
-            (keep == okeep && age_ms(&s->dev[i], now_ms) > age_ms(&s->dev[oldest], now_ms))) oldest = i;
+    int first[WORTH_TAP + 1] = { -1, -1, -1, -1 }, nkeep = 0;   // per worth, the one to go first
+    for (int i = 0; i < s->ndev; i++) {
+        int w = worth(&s->dev[i]);
+        nkeep += w == WORTH_KEEPING;
+        if (first[w] < 0 || goes_before(&s->dev[i], &s->dev[first[w]], w, now_ms)) first[w] = i;
     }
+    int out = nkeep > DC_KEEP_MAX ? first[WORTH_KEEPING] : -1;
+    for (int w = 0; out < 0; w++) out = first[w];
     for (int i = 0; i < s->ndev; i++) {                 // the slot gets another device
-        if (s->dev[i].heir == oldest + 1) s->dev[i].heir = 0;
+        if (s->dev[i].heir == out + 1) s->dev[i].heir = 0;
     }
-    return &s->dev[oldest];
+    return &s->dev[out];
 }
 
 static int allow_index(const dc_state_t *s, const uint8_t id[6])
@@ -571,7 +596,7 @@ static void take_over(dc_state_t *s, dc_dev_t *d, dc_dev_t *o)
     // o keeps all it had, out of sight: its own again if it is heard after all.
     o->flags &= (uint8_t)~DC_F_THREAT;
     o->superseded = true;
-    o->heir = (uint8_t)(d - s->dev + 1);
+    o->heir = (uint16_t)(d - s->dev + 1);
 }
 
 // An offset good enough to link by, on a record that is not spent.

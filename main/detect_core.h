@@ -7,7 +7,10 @@
 extern "C" {
 #endif
 
-#define DC_MAX_DEVICES 96
+// 44 bytes each, all of it static RAM on the C6. 256 already find a follower among 250 devices; the rest is
+// room for a place where most of them are close, and for a flood of made-up addresses.
+#define DC_MAX_DEVICES 384
+#define DC_KEEP_MAX    (DC_MAX_DEVICES / 2)   // records worth keeping that may push newcomers out
 #define DC_ALLOW_MAX   32
 
 typedef enum { DC_RADIO_BLE = 0, DC_RADIO_WIFI = 1 } dc_radio_t;
@@ -40,10 +43,9 @@ typedef struct {
 typedef struct {
     uint8_t  id[6];
     uint8_t  radio;
-    uint8_t  heir;            // superseded only: 1 + the slot that took over, 0 if none
-    uint16_t fp;
     uint8_t  tracker_kind;
-    int8_t   rssi_ewma;
+    uint16_t fp;
+    uint16_t heir;            // superseded only: 1 + the slot that took over, 0 if none
     uint32_t first_seen_ms;
     uint32_t last_seen_ms;    // heard by the C6 or the S3
     uint16_t sightings;
@@ -57,6 +59,7 @@ typedef struct {
     uint16_t cfo_sigma_hz;    // one sigma of cfo_hz, at least 40
     bool     has_cfo;
     bool     superseded;      // the device moved to a new address: this record is spent
+    int8_t   rssi_ewma;
     // What scenes_survived and first_seen_ms would be had this record not taken
     // over another: a wrong link is undone by going back to them.
     uint8_t  own_scenes;

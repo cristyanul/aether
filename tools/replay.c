@@ -79,22 +79,27 @@ static void judge(replay_t *p, uint32_t t)
 #define PACK_SILENT_MS 10000
 #define STAYS_MS       (PACK_THIN_MS + PACK_SILENT_MS)
 
-// A full detector forgets the address heard longest ago. Thinning makes one that is still around look up to
-// 9 s older than on the device, while one that has left keeps its exact last time, and would outlast it.
+// A full detector forgets what is worth least, and mostly the one heard longest ago among equals. Thinning
+// makes one that is still around look up to 9 s older than on the device, while one that has left keeps its
+// exact last time, and would outlast it.
 // So an address that is heard again soon counts as heard just now: a thousandth of its age, which puts it
 // after every one that has left and keeps the order among those around, as the core needs to choose.
 static void take_in(replay_t *p, const dc_sighting_t *s, uint32_t t)
 {
     dc_state_t *det = &p->det;
     uint32_t was[DC_MAX_DEVICES];
+    bool near[DC_MAX_DEVICES];
     for (int i = 0; i < det->ndev; i++) {
-        was[i] = det->dev[i].last_seen_ms;
+        const dc_dev_t *d = &det->dev[i];
+        was[i] = d->last_seen_ms;
+        near[i] = d->in_prev_scene || d->in_curr_scene || d->scenes_survived;
         if (p->stays[i]) det->dev[i].last_seen_ms = t - (t - was[i]) / 1000u;
     }
     dc_ingest(det, s, t);
     int slot = (int)(dc_find(det, s->id) - det->dev);
-    // One heard this recently had to go: the device may have forgotten one that is still around in its place.
-    if (!p->crowded && t - was[slot] <= STAYS_MS) {
+    // One that was close and heard this recently had to go: the device may have forgotten one that is still around
+    // in its place. One that was not close is no loss: nothing about it counts towards a follower.
+    if (!p->crowded && near[slot] && t - was[slot] <= STAYS_MS) {
         p->crowded = true;
         p->crowded_ms = t;
     }
@@ -526,9 +531,9 @@ int main(int argc, char **argv)
     }
     if (sum.crowded) {
         uint32_t s = (sum.crowded_ms - s_first) / 1000u;
-        printf("More than %d addresses were around within a few seconds, first at %u:%02u: the detector holds no more, "
-               "so it forgot some of them. Device and replay can differ from there on: the replay can also raise a "
-               "follower that the device had lost.\n", DC_MAX_DEVICES, (unsigned)(s / 60), (unsigned)(s % 60));
+        printf("Too many close addresses were around within a few seconds, first at %u:%02u: the detector holds %d "
+               "addresses, so it forgot some of them. Device and replay can differ from there on: the replay can also "
+               "raise a follower that the device had lost.\n", (unsigned)(s / 60), (unsigned)(s % 60), DC_MAX_DEVICES);
     }
     if (!s_any) printf("No records.\n");
     printf("\n%u addresses (a device that changes its address counts more than once), %.1f min, "

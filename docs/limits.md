@@ -50,7 +50,10 @@ In quiet air the page's "CFO listening" share should be about 25 % (39 % of 67 %
 - Trust for a device with a changing address lasts until the change or a restart, unless Aether follows it. A wrong link can give the trust to a stranger (see the table).
 - A wrong link can also delay an alarm: by one step, or in a chain of wrong links by up to 2 changes of surroundings. In rare cases a tap on "Trust" on an old entry stops the correction.
 - A wrong link can be undone only until the old entry is pushed out of the full table.
-- Trust learned just after a start can be lost in a crowd, when the table of 96 devices is full.
+- Trust learned just after a start can be lost in a crowd: half of the 384 places are for trusted devices and for those that stayed with you, and the trusted ones not heard for longest go first.
+- Among 250 devices around, a follower was found in 95 to 100 % of runs, with strangers who stay 25, 40 or 60 s (simulation, `test/detect_core_test.c`, 20 runs each). If it is heard in only 5 of 100 seconds, in about 90 % (one-time simulation). If 250 or more are around and nearly all of them close, it can be missed.
+- A stranger who stays close to you through 3 changes of surroundings is flagged like a follower. In a crowd this now happens more often, because Aether no longer forgets these people: with 80 around, of whom 15 % stay 2 to 5 minutes, up to 23 in 10 minutes instead of up to 12 (one-time simulation).
+- Somebody who sends many made-up addresses (50 new ones a second) does not hide a follower that was already near you in two scenes of 45 s (same test). One that comes during such a flood can be missed.
 - Tapping "Trust" on a device that has already left the table stores it as a fixed address, even if it changes.
 - After a restart of the C6, one decoy of its own S3 may be counted once.
 - Other Aether devices count your decoys as devices. Only your own C6 ignores them.
@@ -160,7 +163,7 @@ Off by default. **Its pairing security has had no independent review.**
 - Without a restart, the uptime and the clock on the page jump back after 45 to 50 days (event times after 45, the uptime after 49.7).
 - A walk recording starts without the device's history, and repeated sightings are thinned. A replay can judge a borderline case differently from the device.
 - A replay shows only the links between changing addresses that the device made on the walk. Other link thresholds cannot be tried in a replay.
-- Follower detection holds 96 devices. With more than that on the air within a few seconds, those that have just left included, it forgets some, and may miss a follower. `tools/replay.sh` says when a recording had such a moment. From there on the replay and the device can differ: the replay can also raise a follower that the device had lost.
+- Follower detection holds 384 devices. When it is full it first forgets those that were never close, then those heard longest ago. When too many close ones are around within a few seconds, those that have just left included, it may miss a follower. `tools/replay.sh` says when a recording had such a moment. From there on the replay and the device can differ: the replay can also raise a follower that the device had lost.
 - A recording holds scrambled device addresses and **real cell tower numbers**, also the towers of the place where you last pressed I'm safe, usually your home. Crystal offsets are stored in clear and can partly identify a device across recordings. Event files and packet captures hold network names and addresses. Keep them private.
 
 ## What makes you recognisable

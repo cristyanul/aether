@@ -806,8 +806,10 @@ static void test_superseded_record(void) {
     dc_ingest(&s, &first, 500);
     heard(&s, 1, -1000, 1000);
     heard(&s, 2, -1000, 20000);
-    for (uint8_t i = 0; s.ndev < DC_MAX_DEVICES; i++) {
-        dc_sighting_t c = mk(i, -50, DC_RADIO_WIFI); c.id[1] = 0x77; dc_ingest(&s, &c, 30000);
+    for (int i = 0; s.ndev < DC_MAX_DEVICES; i++) {
+        dc_sighting_t c = mk((uint8_t)i, -50, DC_RADIO_WIFI);
+        c.id[1] = 0x77; c.id[2] = (uint8_t)(i >> 8);
+        dc_ingest(&s, &c, 30000);
     }
     dc_sighting_t more = mk(101, -55, DC_RADIO_WIFI);
     dc_ingest(&s, &more, 31000);
@@ -990,10 +992,12 @@ static void test_revival_takes_the_link_back(void) {
     heard(&s, 1, -1000, 1000);
     dc_allow(&s, a.id, true);
     CHECK(heard(&s, 2, -1000, 20000));
-    for (uint8_t i = 0; s.ndev < DC_MAX_DEVICES; i++) {
-        dc_sighting_t c = mk(i, -50, DC_RADIO_WIFI); c.id[1] = 0x77; dc_ingest(&s, &c, 30000);
+    for (int i = 0; s.ndev < DC_MAX_DEVICES; i++) {
+        dc_sighting_t c = mk((uint8_t)i, -50, DC_RADIO_WIFI);
+        c.id[1] = 0x77; c.id[2] = (uint8_t)(i >> 8);
+        dc_ingest(&s, &c, 30000);
     }
-    dev(&s, 2)->flags &= (uint8_t)~DC_F_KEEP;
+    dev(&s, 2)->flags &= (uint8_t)~(DC_F_KEEP | DC_F_ALLOW);
     dev(&s, 2)->last_seen_ms = 100;                       // the successor is the one to go
     dc_dev_t *slot = dev(&s, 2);
     dc_sighting_t more = mk(101, -55, DC_RADIO_WIFI);
@@ -1014,12 +1018,12 @@ static void fill(dc_state_t *s, int from, int n, uint32_t t) {
 static void test_undo_in_a_full_table(void) {
     static dc_state_t s; dc_init(&s);
     dc_sighting_t a = mk(1, -55, DC_RADIO_BLE); a.rotating = 1;
-    fill(&s, 0, 94, 100);
+    fill(&s, 0, DC_MAX_DEVICES - 2, 100);
     heard(&s, 1, -1000, 1000000);
     dc_allow(&s, a.id, true);
     CHECK(heard(&s, 2, -1000, 1011000));
     CHECK(s.ndev == DC_MAX_DEVICES);
-    fill(&s, 100, 50, 1012000);
+    fill(&s, DC_MAX_DEVICES, 50, 1012000);
     dc_ingest(&s, &a, 1100000);
     CHECK(trusted(&s, a.id) && !trusted(&s, b_id(2)));
 
@@ -1029,6 +1033,7 @@ static void test_undo_in_a_full_table(void) {
     dc_allow(&s, a.id, true);
     CHECK(heard(&s, 2, -1000, 20000));
     dc_allow(&s, b_id(2), true);
+    dc_scene_tick(&s, 25000); dc_scene_tick(&s, 29000);   // two scenes on, neither counts as close any more
     fill(&s, 0, 2 * DC_MAX_DEVICES, 30000);
     CHECK(!dc_find(&s, a.id) && trusted(&s, b_id(2)));
 }
@@ -1390,7 +1395,7 @@ static void test_full_table_after_a_month(void) {
     dc_init(&s);
     for (int i = 0; i < DC_MAX_DEVICES; i++) {
         dc_sighting_t o = mk((uint8_t)i, -65, DC_RADIO_BLE);
-        o.id[3] = 0xEE;
+        o.id[2] = (uint8_t)(i >> 8); o.id[3] = 0xEE;
         dc_ingest(&s, &o, 1000);
     }
     const uint32_t start = 1000u + 30u * 86400000u;
@@ -1414,10 +1419,11 @@ static void test_full_table_after_a_month(void) {
     // A record another task stamped a moment after `now` is the newest, not the oldest.
     dc_init(&s);
     for (int i = 0; i < DC_MAX_DEVICES; i++) {
-        dc_sighting_t o = mk((uint8_t)i, -65, DC_RADIO_BLE);
+        dc_sighting_t o = mk((uint8_t)i, -65, DC_RADIO_BLE); o.id[2] = (uint8_t)(0x22 + (i >> 8));
         dc_ingest(&s, &o, i == 40 ? 5003 : i == 50 ? 4000 : 4500);
     }
     dc_sighting_t late = mk(40, 0, DC_RADIO_BLE), old = mk(50, 0, DC_RADIO_BLE), add = mk(200, -65, DC_RADIO_BLE);
+    add.id[3] = 0xAD;
     dc_ingest(&s, &add, 5000);
     CHECK(dc_find(&s, late.id) && !dc_find(&s, old.id) && dc_find(&s, add.id));
 }
@@ -1428,6 +1434,130 @@ static void test_a_learning_window_stands_still(void) {
     CHECK(window_held(180000, 10000, 600000) == 770000);   // also by more than what was left
     CHECK(window_held(5000, 10000, 70000) == 5000);        // ended: stays ended
     CHECK(window_held(0x100, 0xFFFFFF00u, 0x80u) == 0x280);   // across the counter wrap
+}
+
+// ---- a crowd: `n` strangers around, each for `stay` seconds, a third of them close. A follower comes after the
+// learning window of the start and stays. `often`, `f_often`: in how many of a hundred seconds one is heard.
+// `flood`: from that second on, 50 made-up close addresses a second, each sent again one scene later.
+typedef struct { int n, stay, often, f_often, flood; } crowd_t;
+#define CROWD_FOLLOWER 1u
+
+static dc_sighting_t mk_who(uint32_t who, int rssi) {
+    dc_sighting_t g = {0};
+    g.radio = DC_RADIO_BLE; g.rssi = (int8_t)rssi; g.rotating = 1;
+    memcpy(g.id, &who, 4); g.id[4] = 0x5A; g.id[5] = (uint8_t)(who * 31);
+    return g;
+}
+
+static void crowd_hears(dc_state_t *s, uint32_t who, int rssi, uint32_t t) {
+    dc_sighting_t g = mk_who(who, rssi);
+    dc_ingest(s, &g, t);
+    if (dc_due_scene(s, t)) dc_scene_tick(s, t);
+}
+
+// Was the follower flagged? *wrong: strangers flagged, counted once a second.
+static bool crowd_run(const crowd_t *c, uint32_t seed, int *wrong) {
+    static dc_state_t s;
+    static dc_threat_t th[DC_MAX_DEVICES];
+    uint32_t x = seed * 7919u + (uint32_t)(c->n * 31 + c->stay), made_up = 0x40000000u;
+    dc_sighting_t f = mk_who(CROWD_FOLLOWER, 0);
+    bool found = false;
+    dc_init(&s);
+    dc_begin_safe(&s, 0, 90000, false);
+    for (int sec = 1; sec <= 400; sec++) {
+        uint32_t t = (uint32_t)sec * 1000u;
+        for (int k = 0; k < c->n; k++) {
+            uint32_t who = 3000u + (uint32_t)((sec + k * c->stay / c->n) / c->stay * c->n + k);
+            int level = -60 - (int)(who * 7 % 30) + (int)(rnd(&x) % 7) - 3;
+            if ((int)(rnd(&x) % 100) < c->often) crowd_hears(&s, who, level, t + (uint32_t)(k * 700 / c->n));
+        }
+        for (int j = 0; c->flood && sec >= c->flood && j < 50; j++) {
+            crowd_hears(&s, made_up, -50, t + 750 + (uint32_t)j * 4);
+            if (made_up - 0x40000000u >= 50 * 45) crowd_hears(&s, made_up - 50 * 45, -50, t + 752 + (uint32_t)j * 4);
+            made_up++;
+        }
+        if (sec > 100 && (int)(rnd(&x) % 100) < c->f_often) {
+            crowd_hears(&s, CROWD_FOLLOWER, -58 + (int)(rnd(&x) % 7) - 3, t + 960);
+        }
+        dc_score(&s, t + 990);
+        int n = dc_threats(&s, th, DC_MAX_DEVICES);
+        for (int i = 0; i < n; i++) {
+            if (memcmp(th[i].id, f.id, 6) == 0) found = true; else (*wrong)++;
+        }
+    }
+    return found;
+}
+
+static void crowd_seeds(const crowd_t *c, int seeds) {
+    int found = 0, wrong = 0;
+    for (int i = 1; i <= seeds; i++) found += crowd_run(c, (uint32_t)i, &wrong);
+    printf("%3d around, %2d s each, heard %3d %%, follower %3d %%%s: found %d of %d, wrong %d\n", c->n, c->stay,
+           c->often, c->f_often, c->flood ? ", flood" : "", found, seeds, wrong);
+    CHECK(found * 100 >= seeds * 95);
+    // Nobody but the follower stays through 3 changes. With a table of 96: none wrong at 40 and 80 either.
+    if (!c->flood) CHECK(wrong == 0);
+}
+
+static void test_follower_in_a_crowd(void) {
+    static const int around[] = {40, 80, 250}, stay[] = {25, 40, 60}, often[][2] = {{100, 100}, {10, 10}};
+    for (int a = 0; a < 3; a++) {
+        for (int b = 0; b < 3; b++) {
+            for (int o = 0; o < 2; o++) {
+                crowd_seeds(&(crowd_t){around[a], stay[b], often[o][0], often[o][1], 0}, 20);
+            }
+        }
+    }
+}
+
+// The follower was there in two scenes when the flood begins (they end at about 136 and 181 s).
+static void test_flood_does_not_hide_a_follower(void) {
+    for (int stay = 25; stay <= 60; stay += stay == 25 ? 15 : 20) {
+        crowd_seeds(&(crowd_t){40, stay, 100, 100, 185}, 20);
+        crowd_seeds(&(crowd_t){40, stay, 20, 30, 185}, 20);
+    }
+}
+
+// What is worth keeping stays through a crowd, but never fills the table.
+static void test_what_a_full_table_keeps(void) {
+    static dc_state_t s; dc_init(&s);
+    s.scene_ms = 1000;
+    dc_begin_safe(&s, 0, 5000, false);
+    dc_sighting_t own = mk_who(1, -50), heard_twice = mk_who(2, -50);
+    for (uint32_t i = 0; i < 3000; i++) {                // a flood in the learning window: all of it is trusted
+        dc_sighting_t g = mk_who(1000 + i, -50);
+        dc_ingest(&s, &g, 200 + i);
+        if (i % 100 == 0) dc_ingest(&s, &own, 200 + i);  // still around, so its trust stays
+        CHECK(trusted(&s, own.id));
+    }
+
+    // Newcomers have the other half: as many as fit there are all still in the table.
+    for (uint32_t i = 0; i < DC_MAX_DEVICES; i++) {
+        dc_sighting_t g = mk_who(10000 + i, -50);
+        dc_ingest(&s, &g, 6000 + i);
+    }
+    int kept = 0, fresh = 0;
+    for (int i = 0; i < s.ndev; i++) {
+        kept += (s.dev[i].flags & DC_F_ALLOW) != 0;
+        fresh += s.dev[i].first_seen_ms >= 6000;
+    }
+    CHECK(trusted(&s, own.id) && kept == DC_KEEP_MAX && fresh == DC_MAX_DEVICES - DC_KEEP_MAX);
+
+    // Heard in two scenes, it takes the place of a trusted one that was never heard again, and stays.
+    dc_ingest(&s, &heard_twice, 7000);
+    dc_scene_tick(&s, 7100);
+    dc_ingest(&s, &heard_twice, 7200);
+    for (uint32_t i = 0; i < 3000; i++) {
+        dc_sighting_t g = mk_who(20000 + i, -50);
+        dc_ingest(&s, &g, 7300 + i);
+    }
+    CHECK(dc_find(&s, heard_twice.id) && trusted(&s, own.id));   // `own` unheard since the flood
+
+    // One that was never close goes before one that was, however late it was heard.
+    dc_init(&s);
+    dc_sighting_t near = mk_who(1, -50);
+    dc_ingest(&s, &near, 100);
+    fill(&s, 0, 2 * DC_MAX_DEVICES, 200);
+    CHECK(dc_find(&s, near.id));
 }
 
 int main(void) {
@@ -1479,6 +1609,9 @@ int main(void) {
     test_trusted_phone_rotating_never_flagged();
     test_cfo_shift_on_recalibration();
     test_link_monte_carlo();
+    test_what_a_full_table_keeps();
+    test_flood_does_not_hide_a_follower();
+    test_follower_in_a_crowd();
     if (g_fail) { printf("%d CHECK(s) FAILED\n", g_fail); return 1; }
     printf("OK\n"); return 0;
 }

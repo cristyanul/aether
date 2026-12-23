@@ -816,7 +816,7 @@ static void crowd(uint32_t n, uint32_t stay, uint32_t minutes, uint32_t seed, ui
         for (uint32_t k = 0; k < n; k++) {
             uint32_t who = 3000 + (sec + k * stay / n) / stay * n + k;
             int level = -60 - (int)(who * 7 % 30) + (int)(rnd() % 7) - 3;
-            if (rnd() % 100 < often) sight(t + 1 + k * 8, who, level, DC_TRK_NONE, 1);
+            if (rnd() % 100 < often) sight(t + 1 + k * (n > 120 ? 960 / n : 8), who, level, DC_TRK_NONE, 1);
         }
         if (sec > 90 && rnd() % 100 < f_often) sight(t + 999, FOLLOWER, -58 + (int)(rnd() % 7) - 3, DC_TRK_NONE, 1);
     }
@@ -834,8 +834,8 @@ static uint32_t raised_at(const replay_ev_t *e, int n, uint32_t who)
 
 static void test_crowd(void)
 {
-    // Near the detector's 96 it forgets addresses all the time: the follower must not be one of them.
-    for (uint32_t n = 80; n <= 90; n += 10) {
+    // Near the detector's 384 it forgets addresses all the time: the follower must not be one of them.
+    for (uint32_t n = 80; n <= 320; n += 240) {
         for (uint32_t stay = 25; stay <= 60; stay += stay == 25 ? 15 : 20) {
             for (uint32_t seed = 1; seed <= 5; seed++) {
                 crowd(n, stay, 5, seed, 100, 100);
@@ -851,18 +851,18 @@ static void test_crowd(void)
     // misses none the device raised. The device itself loses it on some seeds, to addresses that just left.
     int both = 0;
     for (uint32_t seed = 1; seed <= 10; seed++) {
-        crowd(90, 40, 5, seed, 20, 30);
+        crowd(360, 40, 5, seed, 20, 30);
         replay_sum_t s = replay(file_len, &(replay_opt_t){ 0 });
         bool d = raised_at(direct, ndirect, FOLLOWER), r = raised_at(replayed, nreplayed, FOLLOWER);
-        if ((d && !r) || (d != r && !s.crowded)) fprintf(stderr, "90 sparse, seed %u: device %d replay %d\n", seed, d, r);
+        if ((d && !r) || (d != r && !s.crowded)) fprintf(stderr, "360 sparse, seed %u: device %d replay %d\n", seed, d, r);
         assert((!d || r) && (d == r || s.crowded) && !s.damaged);
         both += d;
     }
     assert(both >= 5);
 
     // More than the detector holds: the two may differ, but never without the warning. With the addresses that
-    // have just left, 90 around are already more.
-    for (uint32_t n = 90; n <= 120; n += 10) {
+    // have just left, 360 around are already more.
+    for (uint32_t n = 360; n <= 480; n += 40) {
         for (uint32_t seed = 1; seed <= 6; seed++) {
             crowd(n, seed & 1 ? 25 : 40, 5, seed, 20, 30);
             replay_sum_t s = replay(file_len, &(replay_opt_t){ 0 });
@@ -872,13 +872,13 @@ static void test_crowd(void)
         }
     }
 
-    // Far above its 96 the detector must still choose whom to forget by who was heard longest ago. Given one time
-    // for all who are around, they push each other out and a follower comes up that the device never raised.
-    for (uint32_t seed = 1; seed <= 4; seed++) {
-        crowd(120, 100, 5, seed, 20, 30);
+    // Far above its 384 the detector must still choose whom to forget by who was heard longest ago. Given one time
+    // for all who are around, they push each other out and a follower that the device raised is missing.
+    for (uint32_t seed = 1; seed <= 6; seed++) {
+        crowd(480, 60, 5, seed, 20, 30);
         replay_sum_t s = replay(file_len, &(replay_opt_t){ 0 });
         bool d = raised_at(direct, ndirect, FOLLOWER), r = raised_at(replayed, nreplayed, FOLLOWER);
-        if (d != r) fprintf(stderr, "120 around, seed %u: device %d replay %d\n", seed, d, r);
+        if (d != r) fprintf(stderr, "480 around, seed %u: device %d replay %d\n", seed, d, r);
         assert(d == r && s.crowded);
     }
 
@@ -902,9 +902,19 @@ static void test_crowd(void)
     sum = replay(file_len, &(replay_opt_t){ 0 });
     assert(!sum.crowded && sum.addresses > DC_MAX_DEVICES);
 
-    crowd(250, 60, 3, 5, 100, 100);                  // more than the detector's 96: size and reading only
+    crowd(480, 60, 1, 5, 100, 100);                  // more than the detector's 384
     sum = replay(file_len, &(replay_opt_t){ 0 });
     assert(sum.crowded && sum.crowded_ms - T0 < 5000);   // told when it was so first
+
+    // 250 around: both hold everyone who matters, and there is nothing to warn of.
+    for (uint32_t seed = 1; seed <= 3; seed++) {
+        crowd(250, 25, 5, seed, 20, 30);
+        sum = replay(file_len, &(replay_opt_t){ 0 });
+        assert(raised_at(direct, ndirect, FOLLOWER) && raised_at(replayed, nreplayed, FOLLOWER) && !sum.crowded);
+    }
+
+    crowd(250, 60, 3, 5, 100, 100);                  // size and reading only
+    sum = replay(file_len, &(replay_opt_t){ 0 });
     assert(!sum.damaged && !sum.skipped && sum.used == file_len && !pack.dropped);
     printf("250 around: %.0f B/s\n", (double)file_len / (3 * 60));
 }
