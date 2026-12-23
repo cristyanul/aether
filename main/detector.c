@@ -320,9 +320,10 @@ static void detector_task(void *arg)
         memcpy(kind_reported, kflag, sizeof(kind_reported));
 
         // "I'm safe" grows the allowlist in RAM; persist it so the learned home
-        // baseline survives a reboot or reflash. Growth only happens during that
-        // window, so this is not a hot-path write.
-        if (s_state.allow_learned) {
+        // baseline survives a reboot or reflash. Only on the scene tick: in a crowd
+        // the list changes on almost every sighting, and each save is a flash write
+        // under the lock. The tick after the window closes catches the rest.
+        if (scene_due && s_state.allow_learned) {
             s_state.allow_learned = false;
             allow_save();
         }
