@@ -391,6 +391,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             if (!bond_of(&desc.peer_id_addr, &sec) || !sec.authenticated) {
                 ESP_LOGW(TAG, "pairing failed: the bond was not saved");
                 comp_unsaved(&s_comp);
+                ble_store_util_delete_peer(&desc.peer_id_addr);   // half a bond must not count as a phone
                 drop(event->enc_change.conn_handle);
                 break;
             }

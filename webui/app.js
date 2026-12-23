@@ -37,7 +37,7 @@ const COMPANION_STATES = {
 
 // Pairing happens while the page is closed, so the page tells afterwards how it went.
 const PAIR_ENDS = {
-    paired: 'a phone was paired', timeout: 'the time was over', pins: 'too many wrong PINs',
+    paired: 'a phone was paired', timeout: 'the time was over', pins: 'too many failed attempts',
     unsaved: 'failed, the phone could not be saved', stopped: 'stopped before a phone paired'
 };
 
@@ -50,11 +50,11 @@ function pairEnd(st) {
 // What the test alert does on each path.
 const TEST_WEBHOOK = {
     queued: 'Webhook: queued, sent after this page is closed.',
-    off: 'Webhook: not set up.'
+    off: 'Webhook: off or not set up.'
 };
 const TEST_PHONE = {
     connected: 'Phone: connected, it gets the alert if it is subscribed.',
-    away: 'Phone: paired but not connected. It gets the alert when it is back, unless Aether restarts first.',
+    away: 'Phone: paired but not connected. It gets the alert when it is back, unless Aether restarts or four newer alerts come first.',
     none: 'Phone: none paired.',
     off: 'Phone companion: off.'
 };
@@ -75,7 +75,9 @@ async function companionPost(path) {
 async function pairPhone() {
     const r = await companionPost('pair');
     if (!r) return;
-    document.getElementById('companion-note').textContent =
+    document.getElementById('companion-note').textContent = '';
+    // A line of its own: no other note may overwrite the PIN while pairing is armed.
+    document.getElementById('companion-pin').textContent =
         'PIN: ' + r.companion_pin + '. Close this page, then pair within 5 minutes.';
 }
 

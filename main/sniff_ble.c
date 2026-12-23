@@ -25,7 +25,11 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     uint8_t len;
     // A change of the bonds (a phone pairs or is removed) makes NimBLE stop the scan, and it stays stopped.
     if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) {
-        if (event->disc_complete.reason == BLE_HS_EPREEMPTED && !s_stopped) sniff_ble_start();
+        // start_scan, not sniff_ble_start: that would undo a stop that just came in from another task.
+        if (event->disc_complete.reason == BLE_HS_EPREEMPTED && !s_stopped) {
+            start_scan(true);
+            if (s_stopped) ble_gap_disc_cancel();
+        }
         return 0;
     }
 #if defined(CONFIG_BT_NIMBLE_EXT_ADV)

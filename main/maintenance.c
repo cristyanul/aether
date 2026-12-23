@@ -250,7 +250,6 @@ static esp_err_t api_config_get(httpd_req_t *req) {
     cJSON_AddBoolToObject(root, "s3_ism_tx_enabled", c.s3_ism_tx_enabled);
     cJSON_AddBoolToObject(root, "airtime_adaptive", c.airtime_adaptive);
     cJSON_AddBoolToObject(root, "companion_ble_enabled", c.companion_ble_enabled);
-    cJSON_AddNumberToObject(root, "companion_pin", c.companion_pin);
     cJSON_AddBoolToObject(root, "sentry_mode", c.sentry_mode);
     cJSON_AddNumberToObject(root, "posture", c.posture);
     cJSON_AddNumberToObject(root, "lte_region", c.lte_region);
@@ -462,8 +461,10 @@ static esp_err_t api_alert_test_post(httpd_req_t *req) {
     unsigned phones = ble_companion_phones();
     if (!web && !(on && phones)) {
         httpd_resp_set_status(req, "409 Conflict");
-        return httpd_resp_sendstr(req, "{\"status\":\"Nobody can receive alerts yet: set up a webhook or pair a "
-                                       "phone.\"}");
+        // Phones are paired but the companion is off: pairing another one would not help.
+        return httpd_resp_sendstr(req, phones
+            ? "{\"status\":\"Nobody can receive alerts yet: switch on the phone companion or set up a webhook.\"}"
+            : "{\"status\":\"Nobody can receive alerts yet: set up a webhook or pair a phone.\"}");
     }
     remote_alert_test();
     char reply[64];
