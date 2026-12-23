@@ -1121,6 +1121,26 @@ static void test_undo_keeps_flag_down_a_chain(void) {
     CHECK(dev(&s, 4)->scenes_survived == 4 && (dev(&s, 4)->flags & DC_F_THREAT));
 }
 
+// Two wrong links, o to w to x, then a real change to y. Undone one after the other, each takes
+// its own share from y once.
+static void test_two_undos_do_not_subtract_twice(void) {
+    static dc_state_t s; dc_init(&s);
+    dc_sighting_t o = mk(1, -55, DC_RADIO_BLE), w = mk(2, -55, DC_RADIO_BLE);
+    o.rotating = w.rotating = 1;
+    heard(&s, 1, -1000, 1000);
+    stays(&s, 1, 3);
+    CHECK(heard(&s, 2, -1000, 20000));
+    stays(&s, 2, 2);
+    CHECK(heard(&s, 3, -1000, 40000));
+    stays(&s, 3, 2);
+    CHECK(heard(&s, 4, -1000, 60000));
+    stays(&s, 4, 1);
+    dc_ingest(&s, &o, 70000);
+    CHECK(dev(&s, 4)->scenes_survived == 5);              // 2 + 2 + 1
+    dc_ingest(&s, &w, 71000);
+    CHECK(dev(&s, 4)->scenes_survived == 3);              // 2 + 1
+}
+
 // Removed trust on an address that has moved on reaches the successors. Trust never does.
 static void test_decision_follows_the_successor(void) {
     static dc_state_t s; dc_init(&s);
@@ -1324,6 +1344,7 @@ static void test_link_monte_carlo(void) {
 
 int main(void) {
     test_undo_keeps_flag_down_a_chain();
+    test_two_undos_do_not_subtract_twice();
     test_ingest_adds_and_updates();
     test_scene_survival();
     test_scoring();

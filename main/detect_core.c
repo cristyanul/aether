@@ -164,6 +164,8 @@ static void unlink_heirs(dc_state_t *s, dc_dev_t *o)
             if (inherited) drop_inherited_trust(s, n);
             // What w held on top of its own came from o: the chain got it through w's successor.
             if (p == w) excess = n->excess;
+            // o's share is gone now: an undo further down must not take it again.
+            n->excess = n->excess > excess ? (uint8_t)(n->excess - excess) : 0;
             uint8_t less = n->scenes_survived > excess ? (uint8_t)(n->scenes_survived - excess) : 0;
             n->scenes_survived = less > n->own_scenes ? less : n->own_scenes;
             n->first_seen_ms = w->first_seen_ms;
