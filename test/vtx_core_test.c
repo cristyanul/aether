@@ -139,11 +139,37 @@ static void test_bursts(void)
     assert(!fhss_found(&f));
 }
 
+// A phone's upload on LTE band 7 (or anything else that is loud from `from` to `to` s): reports in 11 minutes.
+static int spot_reports(double from, double to)
+{
+    uint8_t run = 0;
+    int reports = 0;
+    double phase = unit() * SWEEP_S;
+    for (int s = 0; s < SWEEPS; s++) {
+        double t = phase + s * SWEEP_S;
+        reports += spot_steady(&run, t >= from && t < to);
+    }
+    return reports;
+}
+
+static void test_spots(void)
+{
+    for (int i = 0; i < 1000; i++) {
+        double from = unit() * 600;
+        assert(spot_reports(from, from + 6.5) == 0);                    // short: two sweeps at most
+        assert(spot_reports(from, from + 3 * SWEEP_S + 0.1) > 0);       // video, found at the third sweep
+    }
+    assert(spot_reports(0, 1e9) == SWEEPS - 2);                         // and reported as long as it lasts
+    uint8_t run = 0;
+    for (int s = 0; s < 300; s++) assert(!spot_steady(&run, s % 3));    // on and off
+}
+
 int main(void)
 {
     test_control_links();
     test_bluetooth();
     test_bursts();
+    test_spots();
     printf("OK\n");
     return 0;
 }

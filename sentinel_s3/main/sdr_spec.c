@@ -59,6 +59,7 @@ static float   s_thr_last;       // lowest busy threshold of the last sweep's ce
 static float   s_thr_lo;         // lowest ever seen at low gain, where the ADC's own noise sets it; 0 unknown
 static uint8_t s_lost[3];        // sweeps in a row without a capture at each centre
 static fhss_t  s_fhss;
+static uint8_t s_spot[2];        // sweeps in a row that found each out-of-band spot loud
 
 static int8_t pwr_to_dbm(float pwr)
 {
@@ -401,7 +402,10 @@ static int sweep(sentinel_spec_t *spec, sentinel_vtx_t *vtx_out, int vtx_max, in
     // What earlier sweeps showed counts only while the sweeps follow each other, about every 3 s.
     static int64_t looked_us;
     int64_t now_us = esp_timer_get_time();
-    if (now_us - looked_us > LOOKS_GAP_US) memset(&s_fhss, 0, sizeof(s_fhss));
+    if (now_us - looked_us > LOOKS_GAP_US) {
+        memset(&s_fhss, 0, sizeof(s_fhss));
+        memset(s_spot, 0, sizeof(s_spot));
+    }
     looked_us = now_us;
 
     // Detect time-spaced narrowband-hop ELRS / FHSS (12 bursts in 48 ms).
@@ -411,10 +415,14 @@ static int sweep(sentinel_spec_t *spec, sentinel_vtx_t *vtx_out, int vtx_max, in
         }
     }
 
-    // Out-of-band FPV spot checks: 2375 MHz (2.3 GHz) and 2505 MHz (2.5 GHz)
+    // Out-of-band FPV spot checks: 2375 MHz (2.3 GHz) and 2505 MHz (2.5 GHz). Phones on LTE band 7 send from
+    // 2500 MHz up, in bursts: only a spot that stays loud is video.
     static const uint32_t oob[2] = { 2375, 2505 };
-    for (int k = 0; k < 2 && vtx_out && found < vtx_max; k++) {
-        if (capture_center(OOB_STAGE + k, oob[k], OOB_N, 1, NULL) != 0) continue;
+    for (int k = 0; k < 2 && vtx_out; k++) {
+        if (capture_center(OOB_STAGE + k, oob[k], OOB_N, 1, NULL) != 0) {
+            (void)spot_steady(&s_spot[k], false);
+            continue;
+        }
         float psum = 0.0f;
         int pcnt = 0;
         for (int i = SPEC_FFT_N / 4; i < (3 * SPEC_FFT_N) / 4; i++) {
@@ -422,7 +430,8 @@ static int sweep(sentinel_spec_t *spec, sentinel_vtx_t *vtx_out, int vtx_max, in
             pcnt++;
         }
         int8_t dbm = pwr_to_dbm(pcnt ? psum / (float)pcnt : 0.0f);
-        if (dbm >= spec->floor_dbm + 20 && dbm >= -65) {
+        bool loud = dbm >= spec->floor_dbm + 20 && dbm >= -65;
+        if (spot_steady(&s_spot[k], loud) && found < vtx_max) {
             vtx_out[found].mhz      = (uint16_t)oob[k];
             vtx_out[found].bw_mhz   = 20;
             vtx_out[found].peak_dbm = dbm;
