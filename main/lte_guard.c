@@ -24,6 +24,7 @@ _Static_assert(sizeof(lte_baseline_rec_t) == 20, "stored in NVS: older blobs hav
 #define LTE_SHORT_SCANS         3        // incomplete in a row: a report that just never arrives
 #define LTE_LEARN_MAX_MS        3600000u // a learning window that no SCAN ended
 #define LTE_SUSPECT_SAVE_MS     600000u  // the suspects are written at most this often
+#define LTE_REPEAT_MS           (6u * 60u * 60u * 1000u)   // before one cell alarms again
 // A first cell on a frequency where none was heard here is a first look at a carrier, not a new
 // tower, until the S3 has been once over the raster since the place began. In sixteenths: whole ones are
 // reported, so 16 more may be a little less than one circle. Without that report: after this many scans.
@@ -106,14 +107,17 @@ static lte_baseline_rec_t stored_form(const lte_cell_rec_t *r)
 
 static bool differs(uint32_t a, uint32_t b) { return a && b && a != b; }
 
+// Carrier and PCI, and identity where both know it.
+static bool same_cell(const lte_baseline_rec_t *x, const lte_cell_rec_t *r)
+{
+    return x->band == r->band && x->pci == r->pci && x->mhz_x10 == r->mhz_x10 &&
+           !differs(x->cell_id, r->cell_id) && !differs(x->tac, r->tac) && !differs(x->plmn, r->plmn);
+}
+
 static bool is_suspect(const lte_state_t *s, const lte_cell_rec_t *r)
 {
     for (int i = 0; i < s->nsuspects; i++) {
-        const lte_baseline_rec_t *x = &s->suspect[i];
-        if (x->band == r->band && x->pci == r->pci && x->mhz_x10 == r->mhz_x10 &&
-            !differs(x->cell_id, r->cell_id) && !differs(x->tac, r->tac) && !differs(x->plmn, r->plmn)) {
-            return true;
-        }
+        if (same_cell(&s->suspect[i], r)) return true;
     }
     return false;
 }
@@ -125,6 +129,22 @@ static void add_suspect(lte_state_t *s, const lte_cell_rec_t *r)
     else memmove(&s->suspect[0], &s->suspect[1], (LTE_MAX_SUSPECTS - 1) * sizeof(s->suspect[0]));
     s->suspect[s->nsuspects - 1] = stored_form(r);
     s->suspects_dirty = true;
+}
+
+// What of `fresh` is news. A tower heard now and then is forgotten in between and judged anew each time:
+// its flags show again, but for STRONG and TAC it alarms once per LTE_REPEAT_MS.
+static uint8_t not_told(lte_state_t *s, const lte_cell_rec_t *r, uint8_t fresh, uint32_t now_ms)
+{
+    if (!(fresh & LTE_ONE_PLACE_FLAGS)) return fresh;
+    for (int i = 0; i < s->ntold; i++) {
+        lte_told_t *t = &s->told[i];
+        if ((uint32_t)(now_ms - t->ms) >= LTE_REPEAT_MS || !same_cell(&t->cell, r)) continue;
+        return fresh & (uint8_t)~LTE_ONE_PLACE_FLAGS;
+    }
+    if (s->ntold < LTE_MAX_TOLD) s->ntold++;
+    else memmove(&s->told[0], &s->told[1], (LTE_MAX_TOLD - 1) * sizeof(s->told[0]));
+    s->told[s->ntold - 1] = (lte_told_t){ stored_form(r), now_ms };
+    return fresh;
 }
 
 static int baseline_count(const lte_state_t *s)
@@ -182,7 +202,7 @@ void lte_begin_safe(lte_state_t *s, uint32_t now_ms, uint32_t dur_ms)
     // Pressed before the stored baseline was found here: it is another place's, as far as is known.
     if (!s->at_home) s->stored = false;
     if (s->nsuspects) s->suspects_dirty = true;
-    s->nsuspects = 0;
+    s->nsuspects = s->ntold = 0;
     for (int i = 0; i < s->ncells; i++) {
         if (s->cells[i].removed) continue;
         s->cells[i].baseline = true;
@@ -394,6 +414,7 @@ void lte_new_region(lte_state_t *s)
     s->settling = 2;
     s->unconfirmed = false;   // stored cells on the old bands cannot confirm anything about these
     s->stored = s->at_home = false;
+    s->ntold = 0;
     s->circle = 0;
     s->tac_evidence = 0;
     s->macro_moved_pending = false;
@@ -542,7 +563,9 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
             if (r->moves >= need) flags |= LTE_ANOM_FOLLOWING_CELL;
         }
         uint8_t fresh = raise_flags(r, flags, now_ms);
-        if ((fresh & LTE_ONE_PLACE_FLAGS) && s->at_home) add_suspect(s, r);
+        // Two stored cells in this scan say we are where the baseline was stored.
+        if ((fresh & LTE_ONE_PLACE_FLAGS) && base_seen >= 2) add_suspect(s, r);
+        fresh = not_told(s, r, fresh, now_ms);
         if (fresh && (top < 0 || r->sig_x10 > s->cells[top].sig_x10)) top = i;
         newly |= fresh;
     }
@@ -550,6 +573,7 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
         s->macro_moved_pending = true;
         s->unconfirmed = false;
         s->stored = s->at_home = false;
+        s->ntold = 0;
         s->quiet = LTE_QUIET_SCANS;
     }
 

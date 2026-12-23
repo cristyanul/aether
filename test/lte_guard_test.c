@@ -1498,6 +1498,41 @@ static void test_suspects(void)
     assert(lte_export_suspects(&s, sus, LTE_MAX_SUSPECTS) == 0 && lte_suspects_due(&s, scan_t(2)));
 }
 
+// The same cell flagged again within 6 hours says nothing new: the flag is up, no alarm goes out.
+static uint8_t flag_again(lte_state_t *s, int *k, int id, int sig)
+{
+    for (int j = 0; j < 5; j++, (*k)++) assert(scan_place(s, *k, 1, 6, 100) == 0);   // forgotten: 15 min
+    uint8_t got = 0;
+    for (int j = 0; j < 2; j++, (*k)++) {
+        see(s, id, 100, sig, scan_t(*k));
+        got |= scan_place(s, *k, 1, 6, 100);
+    }
+    assert(flags_of(s, id) == LTE_ANOM_STRONG_UNKNOWN);
+    return got;
+}
+
+static void test_told_once(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    assert(flag_again(&s, &k, 50, -300) == LTE_ANOM_STRONG_UNKNOWN);
+    assert(flag_again(&s, &k, 50, -300) == 0);
+    assert(flag_again(&s, &k, 51, -300) == LTE_ANOM_STRONG_UNKNOWN);   // another cell
+    assert(flag_again(&s, &k, 50, -300) == 0);
+    for (int j = 0; j < 120; j++, k++) assert(scan_place(&s, k, 1, 6, 100) == 0);   // 6 hours
+    assert(flag_again(&s, &k, 50, -300) == LTE_ANOM_STRONG_UNKNOWN);
+    lte_begin_safe(&s, scan_t(k), 1);
+    for (int i = 0; i < s.ncells; i++) if (s.cells[i].pci == 50) s.cells[i].baseline = false;
+    k++;
+    assert(scan_place(&s, k++, 1, 6, 100) == 0);
+    assert(s.ntold == 0);
+    // A move clears it too.
+    k = settle(&s);
+    assert(flag_again(&s, &k, 50, -300) == LTE_ANOM_STRONG_UNKNOWN && s.ntold == 1);
+    assert(scan_place(&s, k++, 101, 6, 200) == 0);
+    assert(lte_take_macro_move(&s) && s.ntold == 0);
+}
+
 // More cells than the baseline holds: the weakest go, not the first ones found.
 static void test_trim_keeps_strong(void)
 {
@@ -1676,6 +1711,7 @@ int main(void)
     test_one_cell_left();
     test_learning_ignores_empty_scan();
     test_suspects();
+    test_told_once();
     sim_fake_misses_scans(95);
     sim_fake_misses_scans(80);
     sim_fake_misses_scans(60);

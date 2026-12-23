@@ -16,6 +16,7 @@ extern "C" {
 #define LTE_MAX_CELLS    96   // 3 bands x 32 cells; the rest of them remembers where we were
 #define LTE_MAX_BASELINE 16   // also the size of a buffer for stored records
 #define LTE_MAX_SUSPECTS 4    // towers flagged at home that the next boot still doubts
+#define LTE_MAX_TOLD     8    // cells the user was told about lately: they do not alarm again yet
 
 // Anomaly bitmask flags raised on suspicious LTE cells.
 typedef enum {
@@ -72,6 +73,11 @@ typedef struct {
 } lte_baseline_rec_t;
 
 typedef struct {
+    lte_baseline_rec_t cell;
+    uint32_t ms;            // when
+} lte_told_t;
+
+typedef struct {
     lte_cell_rec_t cells[LTE_MAX_CELLS];
     int            ncells;
 
@@ -97,6 +103,8 @@ typedef struct {
     bool     suspects_dirty;     // changed since it was last handed out to be written
     bool     suspects_written;
     uint32_t suspects_ms;        // when
+    lte_told_t told[LTE_MAX_TOLD];                  // oldest first
+    uint8_t  ntold;
     bool     unconfirmed;        // the reference is as loaded: none of it has been heard yet
     uint8_t  quiet;              // scans left after a move in which no cell is called strange
     uint8_t  short_scans;        // incomplete scans in a row
