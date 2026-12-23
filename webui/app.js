@@ -493,7 +493,7 @@ async function fetchEvents() {
                 const intensity = [];
                 if (e.band & 6) intensity.push(e.peak + ' dBm');
                 if (e.band & 1) intensity.push((e.rate ?? 0) + '/s');
-                detail = band + (intensity.length ? ' · ' + intensity.join(' · ') : '') + ' · ' + e.dur + 's';
+                detail = band + (intensity.length ? ' · ' + intensity.join(' · ') : '') + ' · ' + (e.dur ? e.dur + 's' : 'started');
             } else if (e.kind === 'follower') {
                 label = 'Follower';
                 detail = (e.radio === 1 ? 'Wi-Fi' : 'BLE') + ' · ' + e.tracker +

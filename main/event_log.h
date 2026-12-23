@@ -10,7 +10,7 @@ extern "C" {
 
 typedef enum {
     EVLOG_NONE = 0,
-    EVLOG_JAM,          // an RF-jam episode ended
+    EVLOG_JAM,          // an RF-jam episode started (duration 0) or ended
     EVLOG_FOLLOWER,     // a device was confirmed a follower
     EVLOG_KIND_ALERT,   // a kind-level tracker alert first raised
     EVLOG_BOOT,         // device booted

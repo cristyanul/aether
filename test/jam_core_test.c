@@ -43,10 +43,10 @@ static uint32_t feed_wifi_flood(jam_state_t *s, uint32_t t, int secs) {
     return t;
 }
 
-// 802.15.4 jam: ED energy spike + CCA blocking TX; Wi-Fi healthy.
+// 802.15.4 jam: ED energy spike + CCA blocking TX; nothing decoded.
 static uint32_t feed_154_jam(jam_state_t *s, uint32_t t, int secs) {
     for (int i = 0; i < secs; i++) {
-        jam_wifi_sample_t w = wsamp(10, 0);
+        jam_wifi_sample_t w = wsamp(0, 0);
         jam_ed_sample_t   e = esamp(15, -60, 1, 30, 0);
         jam_feed_wifi(s, &w, t); jam_feed_ed(s, &e, t); jam_tick(s, t); t += 1000;
     }
@@ -218,7 +218,13 @@ static void test_154_jam_asserts(void) {
     jam_state_t s; jam_init(&s);
     jam_begin_safe(&s, 0, 5000);
     uint32_t t = feed_healthy(&s, 0, 5);
-    t = feed_154_jam(&s, t, 3);
+    for (int i = 0; i < 120; i++, t += 1000) {     // TX blocked, Wi-Fi decodes: a busy neighbour
+        jam_wifi_sample_t w = wsamp(10, 0);
+        jam_ed_sample_t   e = esamp(15, -60, 1, 30, 0);
+        jam_feed_wifi(&s, &w, t); jam_feed_ed(&s, &e, t); jam_tick(&s, t);
+    }
+    CHECK(!jam_active(&s));
+    t = feed_154_jam(&s, t, 40);
     CHECK(jam_active(&s));
     CHECK(s.band & JAM_BAND_154);
 }
@@ -227,8 +233,8 @@ static void test_energy_without_tx_block_is_quiet(void) {
     jam_state_t s; jam_init(&s);
     jam_begin_safe(&s, 0, 5000);
     uint32_t t = feed_healthy(&s, 0, 5);
-    for (int i = 0; i < 6; i++) {
-        jam_wifi_sample_t w = wsamp(10, 0);
+    for (int i = 0; i < 90; i++) {
+        jam_wifi_sample_t w = wsamp(0, 0);
         jam_ed_sample_t   e = esamp(15, -55, 1, 2, 5);   // loud but TX completing fine
         jam_feed_wifi(&s, &w, t); jam_feed_ed(&s, &e, t); jam_tick(&s, t); t += 1000;
     }
@@ -242,8 +248,8 @@ static void test_154_low_txrate_jam_asserts(void) {
     jam_state_t s; jam_init(&s);
     jam_begin_safe(&s, 0, 5000);
     uint32_t t = feed_healthy(&s, 0, 5);
-    for (int i = 0; i < 4; i++) {
-        jam_wifi_sample_t w = wsamp(10, 0);
+    for (int i = 0; i < 30; i++) {
+        jam_wifi_sample_t w = wsamp(0, 0);
         jam_ed_sample_t   e = esamp(15, -58, 1, 4, 1);   // loud, 4 skips vs 1 confirm
         jam_feed_wifi(&s, &w, t); jam_feed_ed(&s, &e, t); jam_tick(&s, t); t += 1000;
     }
@@ -262,7 +268,7 @@ static void test_jammer_at_boot_154_still_detected(void) {
         jam_feed_ed(&s, &e, t); jam_tick(&s, t); t += 1000;
     }
     jam_tick(&s, t); t += 1000;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 70; i++) {
         jam_ed_sample_t e = esamp(15, -60, 1, 30, 0);
         jam_feed_ed(&s, &e, t); jam_tick(&s, t); t += 1000;
     }
@@ -280,7 +286,7 @@ static void test_mixed_band_ramp_records_both(void) {
     jam_state_t s; jam_init(&s);
     jam_begin_safe(&s, 0, 5000);
     uint32_t t = feed_healthy(&s, 0, 5);        // learn baselines
-    t = feed_154_jam(&s, t, 2);                 // et only; assert_secs -> 2, not yet jammed
+    while (s.assert_secs < 2) t = feed_154_jam(&s, t, 1);   // et only; not yet jammed
     CHECK(!jam_active(&s));
     // 3rd trip-second: 15.4 jam stops, a Wi-Fi flood starts -> asserts now.
     jam_wifi_sample_t w = wsamp(300, 0);
@@ -319,7 +325,7 @@ static void test_status_reports_band_peak_and_duration(void) {
     jam_state_t s; jam_init(&s);
     jam_begin_safe(&s, 0, 5000);
     uint32_t t = feed_healthy(&s, 0, 5);
-    t = feed_154_jam(&s, t, 5);
+    t = feed_154_jam(&s, t, 30);
     jam_status_t st; jam_get_status(&s, &st);
     CHECK(st.jammed);
     CHECK(st.band & JAM_BAND_154);
@@ -327,28 +333,15 @@ static void test_status_reports_band_peak_and_duration(void) {
     CHECK(st.peak_energy >= -60);
 }
 
-static void test_sdr_cellular_jam_asserts(void) {
+static void test_only_2g4_sweeps_count(void) {
     jam_state_t s; jam_init(&s);
     jam_begin_safe(&s, 0, 5000);
-    uint32_t t = 0;
-    for (int i = 0; i < 5; i++) {                  // Band 3, towers from -88 to -62 dBm
-        jam_sdr_sample_t r = { .center_mhz = 1860, .peak_dbm = (int8_t)(i == 2 ? -62 : -88),
+    for (uint32_t t = 0; t < 120000; t += 1000) {
+        jam_sdr_sample_t r = { .center_mhz = 1860, .peak_dbm = (int8_t)(t < 5000 ? -88 : -30),
                                .floor_dbm = -98, .valid = true };
-        jam_feed_sdr(&s, &r, t); jam_tick(&s, t); t += 1000;
-    }
-    for (int i = 0; i < 30; i++, t += 1000) {      // 17 dB above the loudest: not a jam
-        jam_sdr_sample_t r = { .center_mhz = 1860, .peak_dbm = -45, .floor_dbm = -95, .valid = true };
         jam_feed_sdr(&s, &r, t); jam_tick(&s, t);
     }
-    CHECK(!jam_active(&s));
-    for (int i = 1; i <= 12; i++, t += 1000) {
-        jam_sdr_sample_t r = { .center_mhz = 1860, .peak_dbm = -40, .floor_dbm = -95, .valid = true };
-        jam_feed_sdr(&s, &r, t); jam_tick(&s, t);
-        CHECK(jam_active(&s) == (i >= 12));        // the 10th sweep trips, two more assert
-    }
-    jam_status_t st; jam_get_status(&s, &st);
-    CHECK(st.band & JAM_BAND_SDR);
-    CHECK(st.peak_energy == -40);
+    CHECK(!jam_active(&s) && !s.sdr_base_set);
 }
 
 // ---- real sample rates, and nothing transmitted ----
@@ -390,23 +383,25 @@ static bool held_at(int source, uint32_t age) {
     jam_state_t s;
     uint32_t t = learn_place(&s, 120);
     jam_wifi_sample_t w = wsamp(300, 0);
-    jam_ed_sample_t   e = esamp(15, -30, 1, 30, 0), none = esamp(15, -90, 0, 0, 0);
+    jam_ed_sample_t   e = esamp(15, -30, 1, 0, 0), none = esamp(15, -90, 0, 0, 0);
     jam_sdr_sample_t  r = { .center_mhz = 2440, .peak_dbm = -25, .floor_dbm = -95, .valid = true };
-    if (source == 0) {                                    // nothing decoded, two loud sweeps before
-        for (int i = 0; i < 24; i++, t += 1000) {
+    if (source < 2) {                                     // nothing decoded, the run built up
+        for (int i = 0; i < 30; i++, t += 1000) {
             jam_wifi_sample_t lost = wsamp(0, 0);
             jam_feed_wifi(&s, &lost, t);
-            if (i >= 18 && i % 3 == 0) jam_feed_sdr(&s, &r, t);
+            if (source == 1) jam_feed_ed(&s, &e, t);
+            if (source == 0 && i >= 21 && i % 3 == 0) jam_feed_sdr(&s, &r, t);
             jam_tick(&s, t);
         }
-        jam_feed_sdr(&s, &r, t);
     }
+    if (source == 0) jam_feed_sdr(&s, &r, t);
     if (source == 1) jam_feed_ed(&s, &e, t);
     if (source == 2) jam_feed_wifi(&s, &w, t);
     jam_tick(&s, t);
+    uint8_t counted = s.assert_secs;
     jam_feed_ed(&s, &none, t + age);                      // no ED result is not a newer sample
     jam_tick(&s, t + age);
-    CHECK(s.assert_secs <= 1);                            // a held sample never counts again
+    CHECK(counted > 0 && s.assert_secs <= counted);       // a held sample never counts again
     return s.clear_secs == 0;
 }
 
@@ -417,20 +412,23 @@ static void test_held_samples_expire(void) {
 }
 
 static void test_sdr_every_third_tick_jams(void) {
-    jam_state_t s;
-    uint32_t t = learn_place(&s, 120);
-    int at = 0;
-    for (int i = 1; i <= 40; i++, t += 1000) {
-        jam_wifi_sample_t w = wsamp(0, 0);
-        jam_ed_sample_t   e = esamp(15, -90, 1, 0, 0);
-        jam_sdr_sample_t  r = { .center_mhz = 2440, .peak_dbm = -25, .floor_dbm = -95, .valid = true };
-        jam_feed_wifi(&s, &w, t); jam_feed_ed(&s, &e, t);
-        if (i % 3 == 1) jam_feed_sdr(&s, &r, t);
-        jam_tick(&s, t);
-        if (!at && jam_active(&s)) at = i;
+    for (int ed_on = 0; ed_on < 2; ed_on++) {
+        jam_state_t s;
+        uint32_t t = learn_place(&s, 120);
+        int at = 0;
+        for (int i = 1; i <= 120; i++, t += 1000) {
+            jam_wifi_sample_t w = wsamp(0, 0);
+            jam_ed_sample_t   e = esamp(15, -90, 1, 0, 0);
+            jam_sdr_sample_t  r = { .center_mhz = 2440, .peak_dbm = -25, .floor_dbm = -95, .valid = true };
+            jam_feed_wifi(&s, &w, t);
+            if (ed_on) jam_feed_ed(&s, &e, t);
+            if (i % 3 == 1) jam_feed_sdr(&s, &r, t);
+            jam_tick(&s, t);
+            if (!at && jam_active(&s)) at = i;
+        }
+        if (ed_on) CHECK(!at);                             // quiet 802.15.4 channels: no jammer
+        else CHECK(at >= 20 && at <= 40 && s.band == JAM_BAND_SDR);
     }
-    CHECK(at >= 20 && at <= 40);                          // decoding has to collapse first
-    CHECK(s.band == JAM_BAND_SDR);
 }
 
 static void test_one_loud_sdr_sample_never_jams(void) {
@@ -502,7 +500,7 @@ static void test_not_sniffing_is_not_silence(void) {
 static void test_alarm_holds_when_transmissions_stop(void) {
     jam_state_t s;
     uint32_t t = learn_place(&s, 120);
-    for (int i = 0; i < 12; i++, t += 1000) {
+    for (int i = 0; i < 30; i++, t += 1000) {
         jam_wifi_sample_t w = wsamp(0, 0);
         jam_ed_sample_t   e = esamp(15, -30, 1, 30, 0);
         jam_feed_wifi(&s, &w, t); jam_feed_ed(&s, &e, t); jam_tick(&s, t);
@@ -528,13 +526,13 @@ static int poisson(double m) {
 }
 
 // One second of the Silent sniffer: four 250 ms dwells on weighted channels (decoys_wifi.c), ten
-// beacons a second from each access point. `aps`: 1 = one on channel 6, 6 = two each on 1, 6, 11.
+// beacons a second from each access point. `aps`: 1 = one on channel 6, 3 or 6 = shared by 1, 6, 11.
 // `keep`: the share of beacons that still gets through.
 static uint16_t hop_frames(int aps, double keep) {
     int n = 0;
     for (int d = 0; d < 4; d++) {
         int r = (int)(r32() % 100), ch = r < 30 ? 1 : r < 60 ? 6 : r < 85 ? 11 : 1 + (int)(r32() % 13);
-        int here = aps == 6 ? (ch == 1 || ch == 6 || ch == 11 ? 2 : 0) : ch == 6;
+        int here = aps == 1 ? ch == 6 : ch == 1 || ch == 6 || ch == 11 ? aps / 3 : 0;
         if (here) n += poisson(2.44 * here * keep);
     }
     return (uint16_t)n;
@@ -741,17 +739,163 @@ static void test_sdr_only_jammer_is_found(void) {
     CHECK(!m.alarms);
 }
 
-static void test_one_steady_jammer_is_one_alarm(void) {
-    for (int cloak = 0; cloak < 2; cloak++)
-    for (uint32_t run = 1; run <= 20; run++) {
-        sim_t m;
-        sim_start(&m, run * 61u);
-        for (int i = 0; i < 180 + 3600; i++) {
-            bool jam = i >= 180, tx = cloak && !jam_active(&m.s);    // the alarm pauses transmissions
-            sim_sec(&m, (sec_t){ .frames = jam ? 0 : hop_frames(6, 1), .sent = tx, .txing = jam && tx,
-                                 .sweep = jam ? -25 : -90, .ed = jam ? -30 : -100 });
+// Healthy access points on channels 6 (or 1, 6, 11), their energy on 802.15.4, and Aether's own
+// ten frames a second, two thirds of them on the Thread home channel.
+static void test_healthy_air_with_own_tx_never_alarms(void) {
+    static const double duty[] = { .12, .3, .6 };
+    for (int aps = 1; aps <= 3; aps += 2)
+    for (int k = 0; k < 3; k++)
+    for (int home = 18; home <= 25; home += 7)              // under channel 6, and clear of all three
+    for (int skips = 0; skips < 2; skips++) {
+        int runs = 0;
+        for (uint32_t run = 1; run <= 100; run++) {
+            sim_t m;
+            sim_start(&m, run * 103u + (uint32_t)(k * 16 + aps + home * 2 + skips));
+            int walk = 0;
+            for (int i = 0; i < 180 + 3600; i++, m.t += 1000) {
+                double d = i < 180 ? .02 : duty[k];
+                bool tx = !jam_active(&m.s);
+                jam_wifi_sample_t w = wsamp(hop_frames(aps, 1), 0);
+                w.sent = tx;
+                int busy = 0, done = 0, last = home;
+                for (int f = 0; tx && f < 10; f++) {
+                    last = chance(2. / 3) ? home : 11 + (int)(r32() % 16);
+                    bool under = (last >= 16 && last <= 19) || (aps == 3 && ((last <= 14) || (last >= 21 && last <= 24)));
+                    if ((under && chance(d)) || (skips && chance(.3))) busy++;
+                    else done++;
+                }
+                int ch = tx ? last : 11 + (walk++ % 16);
+                bool under = (ch >= 16 && ch <= 19) || (aps == 3 && (ch <= 14 || (ch >= 21 && ch <= 24)));
+                double seen = tx ? 1 - (1 - d) * (1 - d) : d;   // a 2 ms window catches two packets' worth
+                jam_ed_sample_t e = esamp((uint8_t)ch, under && chance(seen) ? -55 : -100, 1,
+                                          (uint16_t)busy, (uint16_t)done);
+                jam_feed_wifi(&m.s, &w, m.t);
+                jam_feed_ed(&m.s, &e, m.t);
+                if (m.t >= m.sweep_at) {
+                    jam_sdr_sample_t r = { .center_mhz = 2440, .peak_dbm = chance(d) ? -40 : -90,
+                                           .floor_dbm = -95, .valid = true };
+                    jam_feed_sdr(&m.s, &r, m.t);
+                    m.sweep_at += 3200;
+                }
+                jam_tick(&m.s, m.t);
+                m.alarms += jam_active(&m.s);
+            }
+            runs += m.alarms > 0;
         }
-        CHECK(m.alarms == 1 && jam_active(&m.s));
+        if (runs > 1) printf("healthy air aps=%d duty=%.2f home=%d skips=%d: %d runs alarm\n",
+                             aps, duty[k], home, skips, runs);
+        CHECK(runs <= 1);
+    }
+}
+
+// Few frames left to decode, loud sweeps from ordinary traffic, quiet 802.15.4 channels.
+static void test_few_frames_left_never_alarms(void) {
+    static const struct {
+        double learned, away;           // frames/s while learning, then on the way
+        int away_s;
+        double now, loud, hot;          // then: frames/s, share of loud sweeps and of hot ED samples
+        bool web_page;                  // served through all of the learning window
+    } c[] = {
+        { 40,  0,    0,  3, .97, .35, false },   // dense office, straight to a small home: download
+        { 40,  0,    0,  3, .50, .15, false },   // ... video call
+        { 40,  5,  600,  3, .97, .35, false },   // ... with a walk between
+        { 12,  5,  300,  0, .88, .03, false },   // car or field, Bluetooth headphones
+        { 12,  5,  300,  0, .41, .03, false },
+        { 12,  5,  300, .2, .88, .03, false },
+        { 12,  5, 3600,  0, .88, .03, false },
+        { .2,  0,    0,  6, .97, .35, false },   // quiet home, then a cafe
+        { .2,  0,    0, 12, .97, .35, false },
+        {  0,  0,    0,  3, .97, .35, true },
+        {  0,  0,    0, 12, .97, .35, true },
+    };
+    for (unsigned k = 0; k < sizeof(c) / sizeof(c[0]); k++) {
+        int runs = 0;
+        for (uint32_t run = 1; run <= 100; run++) {
+            sim_t m;
+            sim_start(&m, run * 101u + k);
+            for (int i = 0; i < 180; i++) {
+                if (!c[k].web_page) {
+                    sim_sec(&m, (sec_t){ .frames = poisson(c[k].learned), .sweep = -90, .ed = -100 });
+                    continue;
+                }
+                jam_wifi_sample_t w = wsamp(0, 0);
+                w.sniffing = false;
+                jam_feed_wifi(&m.s, &w, m.t);
+                jam_sdr_sample_t r = { .center_mhz = 2440, .peak_dbm = -90, .floor_dbm = -95, .valid = true };
+                if (i % 3 == 0) jam_feed_sdr(&m.s, &r, m.t);
+                jam_tick(&m.s, m.t);
+                m.t += 1000;
+                m.sweep_at = m.ed_at = m.t;
+            }
+            for (int i = 0; i < c[k].away_s; i++)
+                sim_sec(&m, (sec_t){ .frames = poisson(c[k].away), .sweep = -90, .ed = -100 });
+            for (int i = 0; i < 3600; i++)
+                sim_sec(&m, (sec_t){ .frames = poisson(c[k].now), .sweep = chance(c[k].loud) ? -40 : -90,
+                                     .ed = chance(c[k].hot) ? -55 : -100 });
+            runs += m.alarms > 0;
+        }
+        if (runs > 1) printf("few frames row %u: %d runs alarm\n", k, runs);
+        CHECK(runs <= 1);
+    }
+}
+
+// Silent, Cloak (the alarm pauses transmissions) and Full (they go on) under a full-band jammer.
+static void test_one_steady_jammer_is_one_alarm(void) {
+    for (int mode = 0; mode < 3; mode++) {
+        int slow = 0, not_one = 0, stuck = 0;
+        for (uint32_t run = 1; run <= 100; run++) {
+            sim_t m;
+            sim_start(&m, run * 61u + (uint32_t)mode);
+            int at = 0;
+            for (int i = 0; i < 180 + 3600; i++) {
+                bool jam = i >= 180, tx = mode == 2 || (mode == 1 && !jam_active(&m.s));
+                sim_sec(&m, (sec_t){ .frames = jam ? 0 : hop_frames(6, 1), .sent = tx, .txing = jam && tx,
+                                     .sweep = jam ? -25 : -90, .ed = jam ? -30 : -100 });
+                if (!at && jam_active(&m.s)) at = i - 179;
+            }
+            slow += !at || at > 40;
+            not_one += m.alarms != 1 || !jam_active(&m.s);
+            int left = 0;
+            while (left < 60 && jam_active(&m.s)) {
+                sim_sec(&m, (sec_t){ .frames = hop_frames(6, 1), .sweep = -90, .ed = -100 });
+                left++;
+            }
+            stuck += left > 15;
+        }
+        if (slow || not_one || stuck) printf("mode %d: slow %d, not one alarm %d, stuck %d\n", mode, slow, not_one, stuck);
+        CHECK(!slow && !not_one && !stuck);
+    }
+}
+
+static void test_jammer_leaving_two_percent_is_found(void) {
+    int found = 0;
+    for (uint32_t run = 1; run <= 50; run++) {
+        sim_t m;
+        sim_start(&m, run * 109u);
+        for (int i = 0; i < 180 + 300; i++)
+            sim_sec(&m, (sec_t){ .frames = hop_frames(6, 1), .sweep = -90, .ed = -100 });
+        for (int i = 0; i < 40 && !m.alarms; i++)
+            sim_sec(&m, (sec_t){ .frames = hop_frames(6, .02), .sweep = -30, .ed = -40 });
+        found += m.alarms > 0;
+    }
+    CHECK(found >= 48);
+}
+
+// A jammer is not flat: each 802.15.4 channel gets it up to 10 dB weaker. The place learned
+// -100 dBm, so -65 at the strongest puts the weakest exactly on the 25 dB margin.
+static void test_uneven_jammer_is_found(void) {
+    for (uint32_t run = 1; run <= 100; run++) {
+        sim_t m;
+        sim_start(&m, run * 127u);
+        for (int i = 0; i < 180; i++) sim_sec(&m, (sec_t){ .frames = hop_frames(6, 1), .ed = -100 });
+        int down[16];
+        for (int c = 0; c < 16; c++) down[c] = (int)(r32() % 11);
+        int at = 0;
+        for (int i = 1; i <= 60 && !at; i++) {
+            sim_sec(&m, (sec_t){ .ed = -65 - down[m.ch % 16] });
+            if (jam_active(&m.s)) at = i;
+        }
+        CHECK(at > 0 && at <= 40);
     }
 }
 
@@ -760,6 +904,7 @@ static void test_journal_takes_one_entry_a_minute(void) {
     CHECK(jam_log_due(&g, JAM_BAND_154, 1000));
     CHECK(!jam_log_due(&g, JAM_BAND_154, 60999));
     CHECK(jam_log_due(&g, JAM_BAND_SDR, 2000));            // another kind of alarm
+    CHECK(!jam_log_due(&g, JAM_BAND_154 | JAM_BAND_SDR, 3000));   // the same 802.15.4 jam
     CHECK(jam_log_due(&g, JAM_BAND_154, 61000));
     CHECK(jam_log_due(&g, JAM_BAND_154, 3600000));         // the first after a real pause
     CHECK(jam_log_due(&g, JAM_BAND_WIFI, 0xFFFFFFF0u));
@@ -775,6 +920,10 @@ int main(void) {
     test_silent_jammer_is_found();
     test_sdr_only_jammer_is_found();
     test_one_steady_jammer_is_one_alarm();
+    test_healthy_air_with_own_tx_never_alarms();
+    test_few_frames_left_never_alarms();
+    test_jammer_leaving_two_percent_is_found();
+    test_uneven_jammer_is_found();
     test_journal_takes_one_entry_a_minute();
     test_held_samples_expire();
     test_sdr_every_third_tick_jams();
@@ -802,7 +951,7 @@ int main(void) {
     test_mixed_band_ramp_records_both();
     test_flood_threshold_no_u16_truncation();
     test_status_reports_band_peak_and_duration();
-    test_sdr_cellular_jam_asserts();
+    test_only_2g4_sweeps_count();
     if (g_fail) { printf("%d FAILED\n", g_fail); return 1; }
     printf("OK\n");
     return 0;

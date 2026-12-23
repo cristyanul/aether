@@ -8,7 +8,6 @@ extern "C" {
 
 #define JAM_ED_CHANS 16   // 802.15.4 channels 11..26 -> index 0..15
 #define JAM_WIFI_CHANS 14 // 2.4 GHz Wi-Fi channels 1..14 -> index 0..13
-#define JAM_SDR_BANDS  4  // coarse SDR bands: 0=B3(1800), 1=B1(2100), 2=ISM(2400), 3=B7(2600)
 #define JAM_DECODE_SECS 24 // sniffing seconds that show whether Wi-Fi decoding has collapsed
 
 // Samples arrive at their own rates (SDR about every 3 s), so the latest of each source is
@@ -64,8 +63,8 @@ typedef struct {
     bool     good_base_set[JAM_WIFI_CHANS]; // which channels were seen during learning
     int8_t   ed_base[JAM_ED_CHANS];
     bool     ed_base_set[JAM_ED_CHANS];
-    int8_t   sdr_base[JAM_SDR_BANDS];
-    bool     sdr_base_set[JAM_SDR_BANDS];
+    int8_t   sdr_base;               // quietest 2.4 GHz sweep peak
+    bool     sdr_base_set;
     bool     abnormal_boot;      // baseline looked already-jammed at startup
 
     // latest sample of each source: held = still valid, fresh = not seen by a tick yet
@@ -88,7 +87,7 @@ typedef struct {
     uint32_t recent_at[JAM_DECODE_SECS];
     uint8_t  recent_n, recent_i;
     uint8_t  ed_hot;             // consecutive hot ED samples with no transmission getting through
-    uint8_t  sdr_loud;           // consecutive loud sweeps of one band
+    uint8_t  sdr_loud;           // consecutive loud sweeps
     uint8_t  sdr_loud_quiet;     // ... of them since Aether last transmitted
 
     // verdict state machine
@@ -113,7 +112,7 @@ void jam_tick(jam_state_t *s, uint32_t now_ms);
 // verdict doesn't persist across a disable.
 void jam_reset(jam_state_t *s);
 bool jam_active(const jam_state_t *s);
-// The journal takes at most one entry a minute for one kind (band mask) of alarm.
+// A log takes at most one entry a minute for one kind (band mask) of alarm.
 typedef struct { uint32_t at[8]; uint8_t set; } jam_log_gate_t;
 bool jam_log_due(jam_log_gate_t *g, uint8_t band, uint32_t now_ms);
 bool jam_wifi_trip(const jam_state_t *s);

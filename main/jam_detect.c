@@ -103,7 +103,7 @@ static void jam_task(void *arg)
 {
     bool was_jammed = false;
     bool abnormal_logged = false;
-    static jam_log_gate_t log_gate;
+    static jam_log_gate_t start_gate, end_gate;
     jam_status_t episode_st = {0};   // latest status of the in-progress episode
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -149,12 +149,16 @@ static void jam_task(void *arg)
         if (now_jammed && !was_jammed) {
             ESP_LOGW(TAG, "JAMMING detected: band=%u ED_peak=%ddBm wifi_rate=%u/s",
                      st.band, st.peak_energy, st.peak_rate);
+            // An alarm that never ends must be in the log too. Duration 0 marks the start.
+            if (jam_log_due(&start_gate, st.band, t)) {
+                events_record_jam(st.band, st.peak_energy, st.peak_rate, 0);
+            }
         } else if (!now_jammed && was_jammed) {
             // Journal on the FALLING edge so the entry carries the episode's real
             // peak energy/rate and duration (at the rising edge duration is just 1 s).
             ESP_LOGW(TAG, "jamming cleared (band=%u ED_peak=%ddBm wifi_rate=%u/s dur=%us)",
                      episode_st.band, episode_st.peak_energy, episode_st.peak_rate, episode_st.duration_s);
-            if (jam_log_due(&log_gate, episode_st.band, t)) {
+            if (jam_log_due(&end_gate, episode_st.band, t)) {
                 journal_append(&episode_st, t);
                 events_record_jam(episode_st.band, episode_st.peak_energy,
                                   episode_st.peak_rate, episode_st.duration_s);

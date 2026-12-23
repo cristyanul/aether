@@ -22,15 +22,10 @@
 #define JAM_ED_SANE_DBM   (-90)   // a learned-quiet 15.4 channel louder than this == abnormal at boot
 #define JAM_ASSERT_SECS     3     // consecutive trip-seconds to assert jammed
 #define JAM_CLEAR_SECS     10     // consecutive quiet-seconds to clear
-// HIL data: the 15.4 decoy transmits only ~5-7 frames/s and CCA legitimately reports the
-// channel busy often (skipped frequently >= confirmed even when healthy), so the old
-// "cca_busy>=5 AND tx_done==0" almost never held. TX-impaired now means "skips dominate
-// confirms" — cheap to satisfy under a real jam, while the strong ED margin above is the
-// specific gate that keeps normal contention from tripping.
-#define JAM_CCA_BUSY_MIN    2     // min CCA-busy events in an interval to consider TX contended
-// With nothing transmitted (Silent posture, or the pause a jam alarm causes) there is no TX to
-// block: lasting energy while Wi-Fi decoding collapses takes its place. Where too little is
-// decoded to collapse, only far longer energy counts.
+// Energy alone is ordinary life, and so are blocked transmissions next to a busy access point:
+// an 802.15.4 jam needs energy that lasts on the channels measured, no transmission getting
+// through, and Wi-Fi decoding collapsed. Where too little is decoded to collapse, only far
+// longer energy counts.
 #define JAM_ED_HOT_MIN      8     // consecutive hot ED samples, with decoding collapsed
 #define JAM_ED_HOT_ALONE   60     // ... and where decoding says nothing
 // Decoding has collapsed when the recent sniffing seconds hold a tenth of what is usual here.
@@ -49,10 +44,8 @@
 #define JAM_SDR_MIN_DBM    (-65)  // absolute SDR peak floor for jamming
 #define JAM_SDR_SPAN_DB     25    // peak-over-floor trip when baseline not yet learned
 // One loud sweep is ordinary Wi-Fi, so only a run of them counts.
-#define JAM_SDR_ISM         2     // the 2.4 GHz band index, where decoding can confirm
 #define JAM_SDR_RUN_ISM     3     // loud sweeps in a row, with decoding collapsed
 #define JAM_SDR_RUN_ALONE  20     // ... where decoding says nothing, and Aether sent nothing
-#define JAM_SDR_RUN_LTE    10     // LTE bands: nothing can confirm
 // How long a sample stands for its source: two SDR report periods and a margin, etc.
 #define JAM_SDR_HOLD_MS   7000u
 #define JAM_ED_HOLD_MS    3500u
@@ -60,13 +53,7 @@
 
 static int8_t ed_idx(uint8_t ch) { return (ch >= 11 && ch <= 26) ? (int8_t)(ch - 11) : -1; }
 static int8_t wifi_idx(uint8_t ch) { return (ch >= 1 && ch <= JAM_WIFI_CHANS) ? (int8_t)(ch - 1) : -1; }
-static int8_t sdr_idx(uint16_t mhz) {
-    if (mhz >= 1700 && mhz < 2000) return 0; // Band 3 (1800 MHz)
-    if (mhz >= 2000 && mhz < 2250) return 1; // Band 1 (2100 MHz)
-    if (mhz >= 2250 && mhz < 2520) return 2; // 2.4 GHz ISM
-    if (mhz >= 2520 && mhz < 2800) return 3; // Band 7 (2600 MHz)
-    return -1;
-}
+static bool is_2g4(uint16_t mhz) { return mhz >= 2250 && mhz < 2520; }
 
 // Effective Wi-Fi flood baseline for a channel: that channel's learned ceiling if
 // we saw it during the safe window, else the max learned across all channels
@@ -127,6 +114,8 @@ void jam_reset(jam_state_t *s)
 bool jam_log_due(jam_log_gate_t *g, uint8_t band, uint32_t now_ms)
 {
     uint8_t k = band & 7u;
+    // The S3 hearing the 802.15.4 jam too does not make it another kind.
+    if (k & JAM_BAND_154) k &= (uint8_t)~JAM_BAND_SDR;
     if ((g->set & (1u << k)) && now_ms - g->at[k] < 60000u) return false;
     g->set |= (uint8_t)(1u << k);
     g->at[k] = now_ms;
@@ -202,7 +191,8 @@ void jam_feed_ed(jam_state_t *s, const jam_ed_sample_t *e, uint32_t now_ms)
     }
     if (!e->ed_valid) return;   // no result this second: the held one stands
     if (!s->ed_held || now_ms - s->ed_at > JAM_ED_HOLD_MS) s->ed_hot = 0;   // a gap ends the run
-    // Blocked transmissions and none at all continue one run, so an alarm holds when TX pauses.
+    // Blocked transmissions (CCA busy often, even when healthy) and none at all continue one run,
+    // so an alarm holds when it pauses TX. Transmissions getting through end it.
     if (ed_up(s, e) && e->cca_busy >= e->tx_done) {
         if (s->ed_hot < 255) s->ed_hot++;
     } else {
@@ -253,45 +243,29 @@ static bool decode_collapsed(const jam_state_t *s, uint32_t now_ms)
 static bool ed_trip(const jam_state_t *s, uint32_t now_ms)
 {
     if (!s->ed_held) return false;
-    if (!s->ed.cca_busy && !s->ed.tx_done) {
-        // An alarm pauses transmissions, so what raised it cannot be tested again, and the decode
-        // ring takes longer to empty than the alarm to clear: an unbroken hot run holds it.
-        if (s->jammed && (s->band & JAM_BAND_154) && s->ed_hot >= JAM_ED_HOT_MIN) return true;
-        return decodes(s) ? s->ed_hot >= JAM_ED_HOT_MIN && decode_collapsed(s, now_ms)
-                          : s->ed_hot >= JAM_ED_HOT_ALONE;
-    }
-    // TX impaired = CCA-busy dominates confirmed TX (skips >= confirms), at the device's
-    // low 15.4 TX rate. Paired with the specific energy gate.
-    bool tx_down = (s->ed.cca_busy >= JAM_CCA_BUSY_MIN) && (s->ed.cca_busy >= s->ed.tx_done);
-    return tx_down && ed_up(s, &s->ed);
+    return decodes(s) ? s->ed_hot >= JAM_ED_HOT_MIN && decode_collapsed(s, now_ms)
+                      : s->ed_hot >= JAM_ED_HOT_ALONE;
 }
 
-// Far above what this band was learned at: the quietest peak on 2.4 GHz, where decoding
-// confirms, and the loudest on the LTE bands, where towers come and go and nothing does.
+// Far above the quietest peak learned.
 static bool sdr_is_loud(const jam_state_t *s, const jam_sdr_sample_t *r)
 {
     if (r->peak_dbm < JAM_SDR_MIN_DBM) return false;
-    int8_t i = sdr_idx(r->center_mhz);
-    if (i >= 0 && s->sdr_base_set[i]) return (int)r->peak_dbm - (int)s->sdr_base[i] >= JAM_SDR_MARGIN_DB;
+    if (s->sdr_base_set) return (int)r->peak_dbm - (int)s->sdr_base >= JAM_SDR_MARGIN_DB;
     return (int)r->peak_dbm - (int)r->floor_dbm >= JAM_SDR_SPAN_DB;
 }
 
 void jam_feed_sdr(jam_state_t *s, const jam_sdr_sample_t *r, uint32_t now_ms)
 {
-    if (!r || !r->valid) return;
-    int8_t i = sdr_idx(r->center_mhz);
+    if (!r || !r->valid || !is_2g4(r->center_mhz)) return;
     if (s->learning && (int32_t)(now_ms - s->learn_until_ms) < 0) {
-        if (i >= 0 && (!s->sdr_base_set[i] ||
-                       (i == JAM_SDR_ISM ? r->peak_dbm < s->sdr_base[i] : r->peak_dbm > s->sdr_base[i]))) {
-            s->sdr_base[i] = r->peak_dbm;
-            s->sdr_base_set[i] = true;
+        if (!s->sdr_base_set || r->peak_dbm < s->sdr_base) {
+            s->sdr_base = r->peak_dbm;
+            s->sdr_base_set = true;
         }
         return;
     }
-    // A gap or another band ends the run.
-    if (!s->sdr_held || now_ms - s->sdr_at > JAM_SDR_HOLD_MS || sdr_idx(s->sdr.center_mhz) != i) {
-        s->sdr_loud = s->sdr_loud_quiet = 0;
-    }
+    if (!s->sdr_held || now_ms - s->sdr_at > JAM_SDR_HOLD_MS) s->sdr_loud = s->sdr_loud_quiet = 0;
     if (sdr_is_loud(s, r)) {
         if (s->sdr_loud < 255) s->sdr_loud++;
         if (s->sdr_loud_quiet < 255) s->sdr_loud_quiet++;
@@ -306,7 +280,9 @@ void jam_feed_sdr(jam_state_t *s, const jam_sdr_sample_t *r, uint32_t now_ms)
 static bool sdr_trip(const jam_state_t *s, uint32_t now_ms)
 {
     if (!s->sdr_held) return false;
-    if (sdr_idx(s->sdr.center_mhz) != JAM_SDR_ISM) return s->sdr_loud >= JAM_SDR_RUN_LTE;
+    // A 2.4 GHz jammer raises the 802.15.4 channels too: where they are measured and the energy
+    // does not last, a loud sweep is somebody's traffic.
+    if (s->ed_held && s->ed_hot < JAM_ED_HOT_MIN) return false;
     if (!decodes(s)) return s->sdr_loud_quiet >= JAM_SDR_RUN_ALONE;
     return s->sdr_loud >= JAM_SDR_RUN_ISM && decode_collapsed(s, now_ms);
 }
