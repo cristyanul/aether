@@ -67,6 +67,7 @@ typedef struct {
     uint8_t  lte_region;         // 0=EU (B3/B1/B7), 1=NA (B2/B4/B7), 2=APAC (B1/B3/B7)
     bool     companion_ble_enabled; // the phone companion over BLE (ble_companion.h)
     uint32_t companion_pin;         // its pairing passkey, 100000..999999; random at first boot, never logged
+    uint8_t  recorder_alert;        // recording devices: 0 = no alerts, 1 = sure ones, 2 = likely ones too
     bool     sentry_mode;           // duty-cycled low-power mode when idle without alerts
 } aether_cfg_t;
 

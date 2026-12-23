@@ -277,6 +277,7 @@ document.addEventListener('DOMContentLoaded', () => {
             airtime_adaptive: document.getElementById('airtime_adaptive').checked,
             companion_ble_enabled: document.getElementById('companion_ble_enabled')?.checked || false,
             sentry_mode: document.getElementById('sentry_mode')?.checked || false,
+            recorder_alert: parseInt(document.getElementById('recorder_alert').value, 10),
             ble_adv_ms: parseInt(document.getElementById('ble_adv_ms').value),
             ble_name_prob: parseInt(document.getElementById('ble_name_prob').value),
             ble_mfg_prob: parseInt(document.getElementById('ble_mfg_prob').value),
@@ -435,6 +436,7 @@ async function fetchConfig() {
         document.getElementById('airtime_adaptive').checked = cfg.airtime_adaptive !== false;
         const cb = document.getElementById('companion_ble_enabled');
         if (cb) cb.checked = !!cfg.companion_ble_enabled;
+        document.getElementById('recorder_alert').value = String(cfg.recorder_alert ?? 1);
         const sm = document.getElementById('sentry_mode');
         if (sm) sm.checked = !!cfg.sentry_mode;
         document.getElementById('alert_enabled').checked = cfg.alert_enabled;
@@ -743,7 +745,7 @@ async function fetchEvents() {
         if (log.length === 0) {
             html += '<tr><td colspan="3" style="color:#a1a1aa;">No events recorded.</td></tr>';
         }
-        [['drone', 'drone sightings'], ['rogue_ap', 'fake access points']].forEach(([kind, what]) => {
+        [['drone', 'drone sightings'], ['rogue_ap', 'fake access points'], ['recorder', 'recording devices']].forEach(([kind, what]) => {
             const n = Number(data.dropped?.[kind]) || 0;
             if (n) html += '<tr><td colspan="3">' + n + ' more ' + what + ' were not logged (too many at once)</td></tr>';
         });
@@ -774,6 +776,9 @@ async function fetchEvents() {
             } else if (e.kind === 'rogue_ap') {
                 label = 'Evil Twin';
                 detail = "'" + (e.ssid || '') + "' · ch " + e.ch + ' · ' + e.rssi + ' dBm';
+            } else if (e.kind === 'recorder') {
+                label = 'Recording device';
+                detail = e.what + ' · ' + e.maker + ' · ' + e.sure + ' · ' + e.rssi + ' dBm';
             } else if (e.kind === 'boot') {
                 label = 'Boot';
                 detail = 'device started';
@@ -1147,6 +1152,14 @@ async function fetchWorld() {
                 kb.style.display = 'none';
             }
         }
+
+        const recorders = d.recorders || [];
+        document.getElementById('recorder-count').textContent = recorders.length;
+        document.getElementById('recorder-table').innerHTML =
+            '<tr><th>what</th><th>maker</th><th>certainty</th><th>dBm</th><th>heard</th></tr>' +
+            (recorders.length ? '' : '<tr><td colspan="5" style="color:#a1a1aa;">None heard.</td></tr>') +
+            recorders.map(r => '<tr><td>' + esc(r.what) + '</td><td>' + esc(r.maker) + '</td><td>' + esc(r.sure) +
+                '</td><td>' + r.rssi + '</td><td>' + ago(r.age_s) + '</td></tr>').join('');
 
         const dc = document.getElementById('drone-count');
         if (dc) dc.textContent = drones.length;

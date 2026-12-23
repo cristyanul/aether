@@ -8,7 +8,8 @@ const vm = require('vm');
 const LABEL = '"><img src=x onerror=1>&\'';
 const drone = { src: LABEL, label: LABEL, rssi: -60, freq: 2437, has_loc: true, lat: 45.1, lon: 25.2, alt: 30 };
 const api = {
-    '/api/world': { summary: {}, drones: [drone, { ...drone, label: '=1+1' }] },
+    '/api/world': { summary: {}, drones: [drone, { ...drone, label: '=1+1' }],
+        recorders: [{ what: LABEL, maker: LABEL, sure: LABEL, rssi: -50, age_s: 70 }] },
     '/api/events': { log: [
         { kind: 'rogue_ap', boot: 1, uptime_min: 2, ch: 6, rssi: -40, ssid: LABEL },
         { kind: 'drone', boot: 1, uptime_min: 2, src: LABEL, rssi: -40, freq: 2437 },
@@ -53,7 +54,7 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../webui/app.js'), 'utf8')
     page.renderKindAlerts([{ kind: LABEL, present: 1, baseline: 1, scenes: 3, away: 1 }]);
     assert(els['kind-alerts'].innerHTML.includes('(away from its owner, stayed through 3 moves)'));
     // Case-insensitive: the blip detail writes the radio in capitals.
-    for (const id of ['drone-table', 'event-log-table', 'log-table', 'kind-alerts', 'blip-detail']) {
+    for (const id of ['drone-table', 'recorder-table', 'event-log-table', 'log-table', 'kind-alerts', 'blip-detail']) {
         const html = els[id].innerHTML;
         assert(/&lt;img src=x/i.test(html), id + ' did not render the label');
         assert(!/<img/i.test(html), id + ' has raw markup');

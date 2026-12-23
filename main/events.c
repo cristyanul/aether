@@ -39,9 +39,10 @@ static const char *TAG = "aether-evt";
 static evlog_t           s_log;
 static SemaphoreHandle_t s_lock;
 static uint16_t          s_boot;
-// Anyone nearby can fake drones and access points: keep a flood from emptying the log and wearing NVS.
+// Anyone nearby can fake these: keep a flood from emptying the log and wearing NVS.
 static evlog_rate_t      s_drone_rate = EVLOG_RATE_INIT;
 static evlog_rate_t      s_rogue_rate = EVLOG_RATE_INIT;
+static evlog_rate_t      s_rec_rate   = EVLOG_RATE_INIT;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -149,8 +150,17 @@ void events_record_rogue_ap(uint8_t channel, int8_t rssi, const char *ssid)
     record(&e, &s_rogue_rate);
 }
 
-void events_dropped(uint32_t *drone, uint32_t *rogue_ap)
+void events_record_recorder(uint8_t maker, uint8_t sure, int8_t rssi)
 {
+    evlog_entry_t e = {0};
+    e.kind = EVLOG_RECORDER;
+    e.d.recorder.maker = maker; e.d.recorder.sure = sure; e.d.recorder.rssi = rssi;
+    record(&e, &s_rec_rate);
+}
+
+void events_dropped(uint32_t *drone, uint32_t *rogue_ap, uint32_t *recorder)
+{
+    *recorder = s_rec_rate.dropped;
     *drone = s_drone_rate.dropped;
     *rogue_ap = s_rogue_rate.dropped;
 }

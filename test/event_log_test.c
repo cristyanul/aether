@@ -1,4 +1,5 @@
 #include "event_log.h"
+#include "recorder_id.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -158,8 +159,8 @@ static int in_order(const evlog_t *l) {
 }
 
 static void test_which_kinds_anyone_can_fake(void) {
-    for (int k = EVLOG_NONE; k <= EVLOG_ROGUE_AP; k++)
-        CHECK(evlog_fakeable((uint8_t)k) == (k == EVLOG_DRONE || k == EVLOG_ROGUE_AP));
+    for (int k = EVLOG_NONE; k <= EVLOG_RECORDER; k++)
+        CHECK(evlog_fakeable((uint8_t)k) == (k == EVLOG_DRONE || k == EVLOG_ROGUE_AP || k == EVLOG_RECORDER));
 }
 
 static void test_fakeable_kinds_hold_eight_slots(void) {
@@ -251,6 +252,11 @@ static void test_json_for_every_kind(void) {
     e.kind = EVLOG_DRONE;
     e.d.drone.src = 4; e.d.drone.rssi = -50; e.d.drone.freq_mhz = 5800;
     check_json(&e, "{\"kind\":\"drone\",\"boot\":3,\"uptime_min\":9,\"src\":\"SDR-VTX\",\"rssi\":-50,\"freq\":5800}");
+
+    memset(&e.d, 0, sizeof(e.d));
+    e.kind = EVLOG_RECORDER;
+    e.d.recorder.maker = REC_M_FLOCK; e.d.recorder.sure = REC_SURE; e.d.recorder.rssi = -61;
+    check_json(&e, "{\"kind\":\"recorder\",\"boot\":3,\"uptime_min\":9,\"maker\":\"Flock\",\"what\":\"number plate reader\",\"sure\":\"sure\",\"rssi\":-61}");
 
     memset(&e.d, 0, sizeof(e.d));
     e.kind = EVLOG_ROGUE_AP;

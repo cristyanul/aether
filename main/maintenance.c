@@ -251,6 +251,7 @@ static esp_err_t api_config_get(httpd_req_t *req) {
     cJSON_AddBoolToObject(root, "airtime_adaptive", c.airtime_adaptive);
     cJSON_AddBoolToObject(root, "companion_ble_enabled", c.companion_ble_enabled);
     cJSON_AddBoolToObject(root, "sentry_mode", c.sentry_mode);
+    cJSON_AddNumberToObject(root, "recorder_alert", c.recorder_alert);
     cJSON_AddNumberToObject(root, "posture", c.posture);
     cJSON_AddNumberToObject(root, "lte_region", c.lte_region);
 
@@ -339,6 +340,7 @@ static esp_err_t api_config_post(httpd_req_t *req) {
     c.sentry_mode           = cjson_get_bool(root, "sentry_mode", c.sentry_mode);
 
     uint32_t u;
+    if (cjson_get_uint(root, "recorder_alert", &u) && u <= 2) c.recorder_alert = (uint8_t)u;
     if (cjson_get_uint(root, "ble_adv_ms", &u))        c.ble_adv_ms        = (uint16_t)u;
     if (cjson_get_uint(root, "ble_name_prob", &u))     c.ble_name_prob     = (uint8_t)u;
     if (cjson_get_uint(root, "ble_mfg_prob", &u))      c.ble_mfg_prob      = (uint8_t)u;
@@ -855,18 +857,25 @@ static esp_err_t api_events_get(httpd_req_t *req) {
                 cJSON_AddNumberToObject(it, "rssi", e->d.rogue_ap.rssi);
                 cJSON_AddStringToObject(it, "ssid", e->d.rogue_ap.ssid);
                 break;
+            case EVLOG_RECORDER:
+                cJSON_AddStringToObject(it, "maker", rec_maker_name(e->d.recorder.maker));
+                cJSON_AddStringToObject(it, "what", rec_what(e->d.recorder.maker));
+                cJSON_AddStringToObject(it, "sure", rec_sure_name(e->d.recorder.sure));
+                cJSON_AddNumberToObject(it, "rssi", e->d.recorder.rssi);
+                break;
             default: break;
         }
         cJSON_AddItemToArray(arr, it);
     }
 
-    uint32_t drone_dropped, rogue_dropped;
-    events_dropped(&drone_dropped, &rogue_dropped);
+    uint32_t drone_dropped, rogue_dropped, rec_dropped;
+    events_dropped(&drone_dropped, &rogue_dropped, &rec_dropped);
     cJSON *dropped = cJSON_AddObjectToObject(root, "dropped");
     if (dropped) {
         cJSON_AddNumberToObject(dropped, "follower", detector_unreported());
         cJSON_AddNumberToObject(dropped, "drone", drone_dropped);
         cJSON_AddNumberToObject(dropped, "rogue_ap", rogue_dropped);
+        cJSON_AddNumberToObject(dropped, "recorder", rec_dropped);
     }
     return send_cjson(req, root);
 }
@@ -1006,6 +1015,26 @@ static esp_err_t api_world_get(httpd_req_t *req) {
         cJSON_AddNumberToObject(it, "lon", drones[i].lon_e7 / 1e7);
         cJSON_AddNumberToObject(it, "alt", drones[i].alt_m);
         cJSON_AddItemToArray(dj, it);
+    }
+    static rec_state_t recs;   // server task only, like s_resp
+    uint32_t at_ms;
+    world_sensor_get_recorders(&recs, &at_ms);
+    cJSON *rj = cJSON_AddArrayToObject(root, "recorders");
+    for (uint8_t m = 1; rj && m < REC_M_COUNT; m++) {
+        if (!rec_around(&recs, m, at_ms)) continue;
+        const rec_seen_t *r = &recs.m[m];
+        cJSON *it = cJSON_CreateObject();
+        if (!it) break;
+        char id[13];
+        snprintf(id, sizeof(id), "%02x%02x%02x%02x%02x%02x", r->id[0], r->id[1], r->id[2], r->id[3], r->id[4], r->id[5]);
+        cJSON_AddStringToObject(it, "id", id);
+        cJSON_AddStringToObject(it, "radio", r->radio == DC_RADIO_BLE ? "ble" : "wifi");
+        cJSON_AddStringToObject(it, "maker", rec_maker_name(m));
+        cJSON_AddStringToObject(it, "what", rec_what(m));
+        cJSON_AddStringToObject(it, "sure", rec_sure_name(r->sure));
+        cJSON_AddNumberToObject(it, "rssi", r->rssi);
+        cJSON_AddNumberToObject(it, "age_s", (at_ms - r->last_ms) / 1000);
+        cJSON_AddItemToArray(rj, it);
     }
     return send_cjson(req, root);
 }

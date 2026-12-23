@@ -60,6 +60,8 @@ static void test_format_sanity(void) {
     t.sure = DC_MAYBE; t.scenes = 2; t.from_peer = true;
     CHECK(alert_format_follower(msg, sizeof(msg), "Google Find My", &t) < (int)sizeof(msg));
     CHECK(strstr(msg, "may be following you") && strstr(msg, "another Aether saw it too"));
+    CHECK(alert_format_recorder(msg, sizeof(msg), "doorbell or home camera", "Ray-Ban or Oakley", "likely", 1, -100) < 160);
+    CHECK(!strcmp(msg, "aether: recording device nearby: doorbell or home camera, Ray-Ban or Oakley (likely; Wi-Fi, -100 dBm)"));
     int m = alert_format_jam(buf, sizeof(buf), 2, -43, 166, 32);
     CHECK(m > 0 && m < (int)sizeof(buf));
     int j = alert_format_jam(buf, sizeof(buf), 4, -38, 0, 10);

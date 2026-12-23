@@ -12,7 +12,8 @@ extern "C" {
 // edge-driven by the event producers; this enforces a per-kind cooldown so a
 // flapping detector can't spam the user's phone.
 typedef enum {
-    ALERT_FOLLOWER = 0, ALERT_JAM, ALERT_JAM_END, ALERT_CELL, ALERT_DRONE, ALERT_ROGUE_AP, ALERT_KIND_COUNT
+    ALERT_FOLLOWER = 0, ALERT_JAM, ALERT_JAM_END, ALERT_CELL, ALERT_DRONE, ALERT_ROGUE_AP,
+    ALERT_RECORDER, ALERT_KIND_COUNT
 } alert_kind_t;
 
 typedef struct {
@@ -118,6 +119,8 @@ int alert_format_drone(char *buf, size_t n, const char *src, const char *label,
                        unsigned freq_mhz, int rssi);
 int alert_format_rogue_ap(char *buf, size_t n, const char *ssid,
                           unsigned channel, int rssi);
+int alert_format_recorder(char *buf, size_t n, const char *what, const char *maker, const char *sure,
+                          int radio_wifi, int rssi);
 
 #ifdef __cplusplus
 }

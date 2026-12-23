@@ -244,3 +244,10 @@ uint8_t alert_beacon_channel(const uint8_t *ies, size_t len, uint8_t heard_on)
     if (ch < 1 || ch > 14) ch = heard_on;
     return ch >= 1 && ch <= 14 ? ch : 0;
 }
+
+int alert_format_recorder(char *buf, size_t n, const char *what, const char *maker, const char *sure,
+                          int radio_wifi, int rssi)
+{
+    return snprintf(buf, n, "aether: recording device nearby: %s, %s (%s; %s, %d dBm)", what, maker, sure,
+                    radio_wifi ? "Wi-Fi" : "Bluetooth", rssi);
+}

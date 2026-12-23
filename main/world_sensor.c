@@ -20,6 +20,7 @@ static const char *TAG = "aether-world";
 static SemaphoreHandle_t s_lock;
 static drone_state_t     s_drones;
 static tech_state_t      s_tech;
+static rec_state_t       s_recorders;
 static bool              s_frozen = false;
 static uint32_t          s_frozen_ms = 0;
 
@@ -91,10 +92,37 @@ static void report_drone(drone_rec_t *r)
     swarm_broadcast_intel(&si);
 }
 
-void world_sensor_on_ble(const uint8_t mac[6], int8_t rssi,
+static void note_recorder(rec_hit_t hit, uint8_t radio, const uint8_t mac[6], int8_t rssi)
+{
+    if (!hit.sure || xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) != pdTRUE) return;
+    bool tell = rec_ingest(&s_recorders, hit, radio, mac, rssi, now_ms());
+    uint8_t sure = s_recorders.m[hit.maker].sure;
+    xSemaphoreGive(s_lock);
+    uint8_t want = config_get()->recorder_alert;
+    if (!tell || !want || sure < (want == 1 ? REC_SURE : REC_LIKELY)) return;
+    events_record_recorder(hit.maker, sure, rssi);
+    remote_alert_recorder(hit.maker, sure, radio, rssi);
+}
+
+void world_sensor_on_wifi_sender(const uint8_t mac[6], int8_t rssi)
+{
+    if (s_lock) note_recorder(rec_wifi(mac, NULL, 0), DC_RADIO_WIFI, mac, rssi);
+}
+
+void world_sensor_get_recorders(rec_state_t *out, uint32_t *at_ms)
+{
+    memset(out, 0, sizeof(*out));
+    *at_ms = s_frozen ? s_frozen_ms : now_ms();
+    if (!s_lock || xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) != pdTRUE) return;
+    *out = s_recorders;
+    xSemaphoreGive(s_lock);
+}
+
+void world_sensor_on_ble(const uint8_t mac[6], bool random_addr, int8_t rssi,
                          const uint8_t *adv, uint8_t len)
 {
     if (!s_lock || !mac || !adv || len == 0) return;
+    note_recorder(rec_ble(mac, random_addr, adv, len), DC_RADIO_BLE, mac, rssi);
     bool new_drone = false;
     drone_rec_t rec = {0};
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
@@ -118,6 +146,7 @@ void world_sensor_on_wifi_beacon(const uint8_t bssid[6], int8_t rssi,
     drone_rec_t rec = {0};
     char evil_ssid[33] = {0};
 
+    note_recorder(rec_wifi(bssid, ssid, ssid_len), DC_RADIO_WIFI, bssid, rssi);
     note_alert_net(bssid, channel, encrypted, ssid, ssid_len, ies, ies_len);
 
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {

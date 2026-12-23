@@ -65,7 +65,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         if (sdr_tx_is_selftest_rid(data, len)) {
             if (sentinel_on_selftest_rid(rssi)) return 0;
         }
-        world_sensor_on_ble(mac, rssi, data, len);
+        world_sensor_on_ble(mac, addr->type == BLE_ADDR_RANDOM, rssi, data, len);
     }
 
     if (!config_get()->detect_enabled) return 0;  // detection toggled off — drop

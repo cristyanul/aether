@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "drone_detect.h"
+#include "recorder_id.h"
 #include "tech_sensor.h"
 
 #ifdef __cplusplus
@@ -13,8 +14,9 @@ extern "C" {
 
 void world_sensor_start(void);
 
-void world_sensor_on_ble(const uint8_t mac[6], int8_t rssi,
+void world_sensor_on_ble(const uint8_t mac[6], bool random_addr, int8_t rssi,
                          const uint8_t *adv, uint8_t len);
+void world_sensor_on_wifi_sender(const uint8_t mac[6], int8_t rssi);   // of any management frame
 void world_sensor_on_wifi_beacon(const uint8_t bssid[6], int8_t rssi,
                                  uint8_t channel, bool encrypted,
                                  const char *ssid, size_t ssid_len,
@@ -34,6 +36,7 @@ void world_sensor_on_targeted_deauth(void);
 void world_sensor_get_summary(tech_summary_t *out);
 int  world_sensor_get_drones(drone_rec_t *out, int max);
 bool world_sensor_drone_active(void);
+void world_sensor_get_recorders(rec_state_t *out, uint32_t *at_ms);   // and the time it is to be read with
 void world_sensor_set_frozen(bool frozen);
 
 #ifdef __cplusplus

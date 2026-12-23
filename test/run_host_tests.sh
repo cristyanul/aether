@@ -42,7 +42,7 @@ run tracker test/tracker_id_test.c   main/tracker_id.c
 run detect  -O2 test/detect_core_test.c  main/detect_core.c main/sentinel_proto.c
 run place   test/place_core_test.c   main/place_core.c
 run jam     -O2 test/jam_core_test.c main/jam_core.c   # hours of simulated air
-run evlog   test/event_log_test.c    main/event_log.c main/drone_detect.c main/sentinel_proto.c
+run evlog   test/event_log_test.c    main/event_log.c main/recorder_id.c main/drone_detect.c main/sentinel_proto.c
 run fprint  test/fingerprint_test.c  main/fingerprint.c
 run persona test/persona_test.c      main/persona.c
 run swplan  test/swarm_plan_test.c   main/swarm_plan.c
@@ -53,11 +53,12 @@ run compan  test/companion_core_test.c main/companion_core.c main/alert_core.c
 run sentpr  test/sentinel_proto_test.c main/sentinel_proto.c
 run ltegrd  -O2 test/lte_guard_test.c    main/lte_guard.c main/sentinel_proto.c
 run walk    -O2 test/walk_rec_test.c main/walk_rec.c main/detect_core.c main/jam_core.c main/lte_guard.c \
-    main/sentinel_proto.c main/event_log.c main/drone_detect.c
-run webcore test/web_core_test.c     main/web_core.c main/locate.c main/event_log.c main/drone_detect.c main/sentinel_proto.c
+    main/sentinel_proto.c main/event_log.c main/recorder_id.c main/drone_detect.c
+run webcore test/web_core_test.c     main/web_core.c main/locate.c main/event_log.c main/recorder_id.c main/drone_detect.c main/sentinel_proto.c
 run airarb  test/airtime_arb_test.c  main/airtime_arb.c
 run drone   test/drone_detect_test.c main/drone_detect.c main/sentinel_proto.c
 run tech    test/tech_sensor_test.c  main/tech_sensor.c main/tracker_id.c main/drone_detect.c main/sentinel_proto.c
+run recid   test/recorder_id_test.c  main/recorder_id.c
 run cfocore -O2 test/cfo_core_test.c     main/cfo_core.c
 run pcaprng test/pcap_ring_test.c    main/pcap_ring.c
 run spec    -O2 -Wframe-larger-than=2048 test/spec_core_test.c main/spec_core.c

@@ -40,6 +40,7 @@ idf_component_register(
         "sentinel_uart.c"
         "drone_detect.c"
         "tech_sensor.c"
+        "recorder_id.c"
         "world_sensor.c"
         "pcap_ring.c"
         "pcap_capture.c"

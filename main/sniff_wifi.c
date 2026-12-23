@@ -44,6 +44,9 @@ static void rx_cb(void *buf, wifi_promiscuous_pkt_type_t type)
         pcap_capture_push(f, (uint16_t)(p->rx_ctrl.sig_len > 256 ? 256 : p->rx_ctrl.sig_len));
     }
 
+    // A camera that has joined a network sends no beacons, but now and then another management frame.
+    if (f[0] != 0x80 && f[0] != 0x50) world_sensor_on_wifi_sender(&f[10], p->rx_ctrl.rssi);
+
     // Passive World-of-Tech & Drone/RemoteID/Evil-Twin beacon & probe-resp sensing (always on).
     if (f[0] == 0x80) detector_report_ap(&f[16], p->rx_ctrl.rssi);
     if ((f[0] == 0x80 || f[0] == 0x50) && p->rx_ctrl.sig_len >= 36 + 4) {

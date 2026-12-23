@@ -7,8 +7,9 @@
 extern "C" {
 #endif
 
-#define EVLOG_CAP 32   // forensic timeline capacity; oldest overwritten on overflow
-// Slots each for drones and for rogue access points: anyone nearby can fake them, so they may not push out the rest.
+#define EVLOG_CAP 40   // forensic timeline capacity; oldest overwritten on overflow
+// Slots each for drones, rogue access points and recording devices: anyone nearby can fake them, so they may not
+// push out the rest.
 #define EVLOG_FAKEABLE_CAP 8
 
 typedef enum {
@@ -20,6 +21,7 @@ typedef enum {
     EVLOG_CELL_ANOMALY, // rogue / anomalous LTE cell reported by S3 Sentinel
     EVLOG_DRONE,        // drone RemoteID or FPV VTX hit
     EVLOG_ROGUE_AP,     // open Evil-Twin AP spoofing an encrypted SSID
+    EVLOG_RECORDER,     // camera glasses, a police camera, a plate reader...
 } evlog_kind_t;
 
 // Fixed-size POD so the whole evlog_t persists as one NVS blob. The device has no
@@ -36,6 +38,7 @@ typedef struct {
         struct { uint8_t band; uint8_t flags; uint16_t pci; int16_t sig_x10; } cell;
         struct { uint8_t src; int8_t rssi; uint16_t freq_mhz; } drone;
         struct { uint8_t channel; int8_t rssi; char ssid[12]; } rogue_ap;
+        struct { uint8_t maker, sure; int8_t rssi; } recorder;   // rec_maker_t, rec_sure_t
     } d;
 } evlog_entry_t;
 

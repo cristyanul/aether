@@ -8,7 +8,7 @@
 // a glance. Call events_start() once at boot; producers call events_record_*.
 void events_start(void);
 
-// The same entries as JSON lines on LittleFS. Drones and fake access points have their own file, so a
+// The same entries as JSON lines on LittleFS. Drones, fake access points and recording devices have their own file, so a
 // flood of them cannot rotate everything else away. Each file starts over at 32 KB.
 #define EVENTS_JSONL_PATH     "/littlefs/events.jsonl"
 #define EVENTS_AIR_JSONL_PATH "/littlefs/events_air.jsonl"
@@ -19,9 +19,10 @@ void events_record_kind_alert(uint8_t tracker_kind, uint8_t present, uint8_t bas
 void events_record_cell_anomaly(uint8_t band, uint8_t flags, uint16_t pci, int16_t sig_x10);
 void events_record_drone(uint8_t src, int8_t rssi, uint16_t freq_mhz);
 void events_record_rogue_ap(uint8_t channel, int8_t rssi, const char *ssid);
+void events_record_recorder(uint8_t maker, uint8_t sure, int8_t rssi);
 
-// How many drone and rogue access point events the rate limit has dropped since boot.
-void events_dropped(uint32_t *drone, uint32_t *rogue_ap);
+// How many events of these kinds the rate limit has dropped since boot.
+void events_dropped(uint32_t *drone, uint32_t *rogue_ap, uint32_t *recorder);
 
 // Copy up to `max` entries, newest-first, for the API handler. Returns count.
 int  events_read(evlog_entry_t *out, int max);

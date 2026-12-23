@@ -6,6 +6,7 @@
 #include "config.h"
 #include "detect_core.h"   // dc_radio_t
 #include "event_log.h"     // evlog_tracker_name
+#include "recorder_id.h"
 #include "wifi_uplink.h"
 #include "world_sensor.h"
 #include "freertos/FreeRTOS.h"
@@ -217,6 +218,15 @@ void remote_alert_rogue_ap(const char *ssid, uint8_t channel, int8_t rssi)
     char msg[160];
     alert_format_rogue_ap(msg, sizeof(msg), ssid, channel, rssi);
     raise_alert(ALERT_ROGUE_AP, msg);
+}
+
+void remote_alert_recorder(uint8_t maker, uint8_t sure, uint8_t radio, int8_t rssi)
+{
+    if (!any_path()) return;
+    char msg[160];
+    alert_format_recorder(msg, sizeof(msg), rec_what(maker), rec_maker_name(maker), rec_sure_name(sure),
+                          radio == DC_RADIO_WIFI, rssi);
+    raise_alert(ALERT_RECORDER, msg);
 }
 
 void remote_alert_test(void)
