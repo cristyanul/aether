@@ -1203,6 +1203,27 @@ static void test_flag_expires_without_scans(void)
     printf("alarm, then no more scans:          cleared after 60 min\n");
 }
 
+// A strong tower heard once, then gone for 30 or 60 minutes: what was held against it goes too.
+static void test_held_flag_ends_with_tower(void)
+{
+    for (int safe = 0; safe < 2; safe++) {
+        lte_state_t s;
+        int k = settle(&s);
+        see(&s, 50, 999, -300, scan_t(k));
+        assert(scan_place(&s, k++, 1, 6, 100) == 0);
+        for (int end = k + (safe ? 10 : 20); k < end; k++) assert(scan_place(&s, k, 1, 6, 100) == 0);
+        if (safe) lte_begin_safe(&s, scan_t(k), SAFE_MS);
+        see(&s, 50, 999, -300, scan_t(k));
+        assert(scan_place(&s, k++, 1, 6, 100) == 0);
+        if (safe) {
+            assert(find(&s, 50)->baseline && !lte_has_anomaly(&s));
+            continue;
+        }
+        see(&s, 50, 999, -300, scan_t(k));
+        assert(scan_place(&s, k, 1, 6, 100) == LTE_ANOM_STRONG_UNKNOWN);
+    }
+}
+
 // A baseline saved without its frequency matches on band and PCI, then takes the frequency seen.
 static void test_import_without_frequency(void)
 {
@@ -1358,6 +1379,7 @@ int main(void)
     test_confirmed_without_decoding();
     test_flag_expires_without_scans();
     test_tower_changes_frequency();
+    test_held_flag_ends_with_tower();
     sim_fake_misses_scans(95);
     sim_fake_misses_scans(80);
     sim_fake_misses_scans(60);

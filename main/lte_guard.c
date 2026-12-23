@@ -503,6 +503,7 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
                 continue;
             }
             r->removed = true;
+            r->held = 0;
             r->moves = 0;
         }
         r->seen_prev = r->seen || (!complete && r->seen_prev);
