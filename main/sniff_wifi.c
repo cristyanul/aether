@@ -4,6 +4,7 @@
 #include "jam_core.h"
 #include "fingerprint.h"
 #include "pcap_capture.h"
+#include "drone_detect.h"
 #include "world_sensor.h"
 #include "esp_wifi.h"
 #include "esp_log.h"
@@ -46,23 +47,20 @@ static void rx_cb(void *buf, wifi_promiscuous_pkt_type_t type)
         const uint8_t *bssid = &f[16];
         uint16_t cap = (uint16_t)f[34] | ((uint16_t)f[35] << 8);
         bool encrypted = (cap & 0x0010u) != 0;
-        int ies_len = p->rx_ctrl.sig_len - 36 - 4;
-        if (ies_len > 256) ies_len = 256;
+        size_t ies_len = drone_wifi_body_len(p->rx_ctrl.sig_len, 36);   // Remote ID can come last
         const uint8_t *ies = (ies_len > 0) ? &f[36] : NULL;
         const char *ssid = NULL;
         size_t ssid_len = 0;
-        if (ies && ies_len >= 2 && ies[0] == 0x00 && (2 + ies[1]) <= ies_len) {
+        if (ies && ies_len >= 2 && ies[0] == 0x00 && 2u + ies[1] <= ies_len) {
             ssid = (const char *)&ies[2];
             ssid_len = ies[1];
         }
         world_sensor_on_wifi_beacon(bssid, p->rx_ctrl.rssi, p->rx_ctrl.channel,
-                                    encrypted, ssid, ssid_len, ies, (size_t)ies_len);
+                                    encrypted, ssid, ssid_len, ies, ies_len);
     } else if (f[0] == 0xD0 && p->rx_ctrl.sig_len >= 24 + 6 + 4) {
         // Wi-Fi Action frame (NAN Service Discovery RemoteID)
-        int body_len = p->rx_ctrl.sig_len - 24 - 4;
-        if (body_len > 256) body_len = 256;
         world_sensor_on_wifi_action(&f[10], p->rx_ctrl.rssi, p->rx_ctrl.channel,
-                                    &f[24], (size_t)body_len);
+                                    &f[24], drone_wifi_body_len(p->rx_ctrl.sig_len, 24));
         pcap_capture_push(f, (uint16_t)(p->rx_ctrl.sig_len > 256 ? 256 : p->rx_ctrl.sig_len));
     }
 

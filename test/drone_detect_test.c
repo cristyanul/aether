@@ -18,8 +18,95 @@ static void put_le_u16(uint8_t *p, uint16_t v)
     p[1] = (uint8_t)((v >> 8) & 0xFF);
 }
 
+// A frame as the driver hands it over: `head` bytes of header, then what the test puts there, then the FCS.
+static uint8_t s_frame[2000];
+
+// Remote ID with `msgs` messages in a pack, at `at` in s_frame. Returns its end.
+static size_t put_pack(size_t at, int msgs)
+{
+    uint8_t *p = &s_frame[at];
+    p[0] = 0x0D; p[1] = 1; p[2] = 0xF2; p[3] = 25; p[4] = (uint8_t)msgs;
+    memcpy(&p[5 + 2], "RID-FAR-BACK", 12);              // Basic ID, then Locations
+    for (int i = 1; i < msgs; i++) p[5 + 25 * i] = 0x10;
+    return at + 5 + 25 * (size_t)msgs;
+}
+
+static bool beacon_found(size_t frame_len)
+{
+    static const uint8_t mac[6] = { 2, 1, 2, 3, 4, 5 };
+    drone_state_t s;
+    drone_rec_t r;
+    drone_init(&s);
+    return drone_ingest_wifi(&s, mac, -60, 6, &s_frame[36], drone_wifi_body_len((uint16_t)frame_len, 36), 1) &&
+           drone_get_active(&s, &r, 1, 2) == 1 && r.src == DRONE_SRC_WIFI_RID && !strcmp(r.label, "RID-FAR-BACK");
+}
+
+static bool action_found(size_t frame_len)
+{
+    static const uint8_t mac[6] = { 2, 1, 2, 3, 4, 5 };
+    drone_state_t s;
+    drone_rec_t r;
+    drone_init(&s);
+    return drone_ingest_wifi_nan(&s, mac, -60, 6, &s_frame[24], drone_wifi_body_len((uint16_t)frame_len, 24), 1) &&
+           drone_get_active(&s, &r, 1, 2) == 1 && !strcmp(r.label, "RID-FAR-BACK");
+}
+
+static void test_long_frames(void)
+{
+    // A beacon of 435 bytes: 160 of other elements, then a pack of 9 messages.
+    memset(s_frame, 0, sizeof(s_frame));
+    size_t at = 36;
+    for (int i = 0; i < 3; i++) {
+        s_frame[at] = 0x2D;
+        s_frame[at + 1] = i ? 52 : 50;
+        at += 2u + s_frame[at + 1];
+    }
+    size_t rid = at;
+    s_frame[at] = 0xDD;
+    s_frame[at + 1] = 3 + 5 + 225;
+    memcpy(&s_frame[at + 2], "\xFA\x0B\xBC", 3);
+    size_t end = put_pack(at + 5, 9);
+    size_t len = end + 4;                               // the FCS
+    assert(end - rid == 2u + s_frame[rid + 1] && len == 435);
+    assert(beacon_found(len));
+    // Cut anywhere: found only while the element is whole, and nothing behind the end is read.
+    for (size_t n = 0; n < len; n++) assert(!beacon_found(n));
+    // Lengths that lie: an element, and one before it, that reach over the end of the frame.
+    s_frame[rid + 1]++;
+    assert(!beacon_found(len));
+    s_frame[rid + 1]--;
+    s_frame[36 + 1] = 255;
+    assert(!beacon_found(len));
+    s_frame[36 + 1] = 50;
+    assert(beacon_found(len));
+    s_frame[rid + 5 + 4] = 200;                         // more messages than there is room for
+    assert(beacon_found(len));
+
+    // A NAN action frame with the service behind another attribute of 300 bytes.
+    memset(s_frame, 0, sizeof(s_frame));
+    memcpy(&s_frame[24], "\x04\x09\x50\x6F\x9A\x13", 6);
+    s_frame[30] = 0x01;
+    put_le_u16(&s_frame[31], 300);
+    at = 33 + 300;
+    s_frame[at] = 0x03;
+    put_le_u16(&s_frame[at + 1], 5 + 75);
+    len = put_pack(at + 3, 3) + 4;
+    assert(action_found(len));
+    for (size_t n = 0; n < len; n++) assert(!action_found(n));
+    put_le_u16(&s_frame[at + 1], 5 + 75 + 1);
+    assert(!action_found(len));
+    put_le_u16(&s_frame[31], 65535);
+    assert(!action_found(len));
+
+    // The length itself: header and FCS taken off, never below nothing, never over a receive buffer.
+    assert(drone_wifi_body_len(435, 36) == 395 && drone_wifi_body_len(40, 36) == 0);
+    assert(drone_wifi_body_len(0, 36) == 0 && drone_wifi_body_len(41, 36) == 1);
+    assert(drone_wifi_body_len(16383, 36) == WIFI_FRAME_MAX - 40);
+}
+
 int main(void)
 {
+    test_long_frames();
     drone_state_t s;
     drone_init(&s);
     uint8_t mac[6] = { 0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x03 };
