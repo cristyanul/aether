@@ -7,6 +7,7 @@ idf_component_register(
         "lte_sched.c"
         "sdr_cfo.c"
         "sdr_spec.c"
+        "../../main/spec_core.c"
         "sdr_tx.c"
         "../../main/sentinel_proto.c"
         "../../main/cfo_core.c"
@@ -34,6 +35,7 @@ set_source_files_properties(
     "${CELL_SCAN}/synth.c"
     "sdr_cfo.c"
     "sdr_spec.c"
+    "../../main/spec_core.c"
     "sdr_tx.c"
     "../../main/cfo_core.c"
     "../../main/sdr_tx_core.c"
@@ -45,5 +47,5 @@ set_source_files_properties("${CELL_SCAN}/scan.c" PROPERTIES
     COMPILE_DEFINITIONS "sdr_console_printf=lte_scan_printf")
 
 # No function on the SDR path may have a large stack frame.
-set_property(SOURCE "main.c" "lte_sched.c" "sdr_cfo.c" "sdr_spec.c" "../../main/cfo_core.c"
+set_property(SOURCE "main.c" "lte_sched.c" "sdr_cfo.c" "sdr_spec.c" "../../main/cfo_core.c" "../../main/spec_core.c"
     APPEND PROPERTY COMPILE_OPTIONS "-Wframe-larger-than=2048")

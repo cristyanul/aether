@@ -8,6 +8,8 @@ out=$(mktemp -d) || exit 1
 trap 'rm -rf "$out"' EXIT
 
 docker run --rm --memory=4g --cpus=4 -v "$repo:/repo:ro" -v "$out:/out" espressif/idf:v6.1.1 bash -c '
+    # The container writes /out as root: on Linux the host could not remove that itself.
+    trap "rm -rf /out/build /out/sdkconfig* /out/build.log /out/flash.bin" EXIT
     idf.py -C /repo/tools/s3_core_test -B /out/build -D SDKCONFIG=/out/sdkconfig -D IDF_TARGET=esp32s3 build \
         >/out/build.log 2>&1 || { grep -E "error|warning:" /out/build.log | head -30; tail -5 /out/build.log; exit 1; }
     cd /out/build && esptool --chip esp32s3 merge-bin --pad-to-size 4MB -o /out/flash.bin @flash_args >/dev/null || exit 1

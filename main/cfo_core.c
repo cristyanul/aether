@@ -124,7 +124,7 @@ void cfo_ddc_words_c(const uint32_t *w, size_t n, int16_t *ch37_iq, int16_t *ch3
 // vector kernel, 12.1 without. cfo_ddc_capture: 7.5 (1.44 ms), portable 13.9 (2.67 ms), float version before
 // 33.6 (6.45 ms). cfo_scan_ble, both channels of a window: quiet 0.36 ms, one short packet 2.4 ms, one full
 // packet 5.3 ms, two thirds of one channel open to Wi-Fi-like energy 3.5 ms. The S3 listens
-// 1.152 / (1.152 + down-conversion + scan) of the time: 39 %, 23 %, 15 % and 19 %.
+// 1.152 / (1.152 + down-conversion + scan) of the time, capture setup not counted: 39 %, 23 %, 15 % and 19 %.
 void cfo_ddc_words(const uint32_t *w, size_t n, int16_t *ch37_iq, int16_t *ch38_iq)
 {
     ddc(w, n, ch37_iq, ch38_iq, 2);
@@ -263,7 +263,7 @@ static bool energy_gate(const int16_t *iq, size_t n, cfo_work_t *w)
     return any;
 }
 
-// atan2 to within 2e-5 rad (Abramowitz and Stegun 4.4.49), a fraction of the cost of atan2f. Zero for 0, 0.
+// atan2 to within 2e-5 rad (Abramowitz and Stegun 4.4.47), a fraction of the cost of atan2f. Zero for 0, 0.
 static inline __attribute__((always_inline)) float atan2_fast(float y, float x)
 {
     float ax = fabsf(x), ay = fabsf(y);

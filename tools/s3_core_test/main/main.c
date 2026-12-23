@@ -1,6 +1,7 @@
-// Runs main/cfo_core.c on an emulated ESP32-S3: the vector down-converter must match the portable one, one
-// synthetic packet must be received, and the instructions both cost are counted. QEMU is not cycle
-// accurate: the counts are instructions, not time.
+// Runs main/cfo_core.c and main/spec_core.c on an emulated ESP32-S3: the vector down-converter must match
+// the portable one, one synthetic packet must be received, a tone must land in its bin, and the
+// instructions all of it costs are counted. QEMU is not cycle accurate: the counts are instructions, not
+// time.
 
 #include <assert.h>
 #include <math.h>
@@ -9,11 +10,12 @@
 
 #include "cfo_core.h"
 #include "esp_cpu.h"
+#include "spec_core.h"
 
 #define PI_F   3.14159265358979323846f
 #define UNIT   15360u                        // raw words per bank in a span capture
 #define RAW    (3u * UNIT)
-#define START  2001u                         // the first run starts anywhere; this one wraps the ring
+#define LATE   1001u                         // where the later runs start in their banks
 
 // The three banks of sdr_cfo.c: capture ring, then the two channels, then the work area.
 static uint32_t s_bank[3][CFO_RING_WORDS] __attribute__((aligned(16)));
@@ -96,9 +98,11 @@ static int make_bits(const uint8_t *mac, int data, uint8_t *bit)
 typedef struct { const uint32_t *words; size_t count; } run_t;
 static run_t s_run[4];
 
+static size_t s_start = 2001;                // of the first run in the ring; past 1024 it wraps
+
 static uint32_t *span_word(size_t s)
 {
-    return s < UNIT ? &s_bank[0][(START + s) % CFO_RING_WORDS] : &s_bank[s / UNIT][START + s % UNIT - 1000u];
+    return s < UNIT ? &s_bank[0][(s_start + s) % CFO_RING_WORDS] : &s_bank[s / UNIT][LATE + s % UNIT];
 }
 
 static void make_capture(const uint8_t *mac, int data, float amp)
@@ -123,10 +127,13 @@ static void make_capture(const uint8_t *mac, int data, float amp)
         int q = (int)lrintf(im) + (int)((r >> 12) & 15u) + (int)((r >> 16) & 15u) - 15;
         *span_word(s) = (r & 0xFFF00000u) | ((uint32_t)(i & 0x3ff) << 10) | (uint32_t)(q & 0x3ff);
     }
-    s_run[0] = (run_t){ s_bank[0] + START, CFO_RING_WORDS - START };
-    s_run[1] = (run_t){ s_bank[0], UNIT - (CFO_RING_WORDS - START) };
-    s_run[2] = (run_t){ s_bank[1] + START - 1000u, UNIT };
-    s_run[3] = (run_t){ s_bank[2] + START - 1000u, UNIT };
+    size_t head = CFO_RING_WORDS - s_start < UNIT ? CFO_RING_WORDS - s_start : UNIT;
+    int r = 0;                               // no empty runs, as the driver leaves none
+    memset(s_run, 0, sizeof(s_run));
+    s_run[r++] = (run_t){ s_bank[0] + s_start, head };
+    if (head < UNIT) s_run[r++] = (run_t){ s_bank[0], UNIT - head };
+    s_run[r++] = (run_t){ s_bank[1] + LATE, UNIT };
+    s_run[r++] = (run_t){ s_bank[2] + LATE, UNIT };
 }
 
 // read_span of sdr_cfo.c over the runs above.
@@ -206,7 +213,7 @@ static void run_window(const char *name, int data, float amp)
     portable_channels(&want37, &want38);
 
     uint32_t t0 = esp_cpu_get_cycle_count();
-    size_t n = cfo_ddc_capture(read_runs, NULL, RAW, s_bank[0], START, ch37, ch38);
+    size_t n = cfo_ddc_capture(read_runs, NULL, RAW, s_bank[0], (uint32_t)s_start, ch37, ch38);
     uint32_t ddc = instr_since(t0);
     assert(n == CFO_WIN_MAX);
     assert(mix_in(0, ch37, n) == want37 && mix_in(0, ch38, n) == want38);   // read in place, written behind
@@ -238,6 +245,36 @@ static void run_burst(const char *name, int first, int blocks, int second)
     assert(scan_window(name, ch37, ch38, h37) == 0);
 }
 
+// One capture bank of spec_core, the accumulator in bank 1 as sdr_spec.c keeps it.
+static void run_spec(void)
+{
+    enum { LEN = 16380 };
+    int16_t *iq = (int16_t *)s_bank[0];
+    for (int n = 0; n < LEN; n++) {          // a tone at +10 MHz (a quarter of the rate) in noise
+        static const int16_t c[4] = { 100, 0, -100, 0 };
+        uint32_t r = rnd();
+        iq[2 * n]     = (int16_t)(c[n & 3] + (int)(r & 15u) - 8);
+        iq[2 * n + 1] = (int16_t)(c[(n + 3) & 3] + (int)((r >> 8) & 15u) - 8);
+    }
+    spec_acc_t *acc = (spec_acc_t *)s_bank[1];
+    spec_acc_init(acc);
+    spec_acc_add(acc, iq, SPEC_FFT_N);       // builds the tables, as the first capture after boot does
+    spec_acc_init(acc);
+    uint32_t t0 = esp_cpu_get_cycle_count();
+    spec_acc_add(acc, iq, LEN);
+    uint32_t plain = instr_since(t0);
+    t0 = esp_cpu_get_cycle_count();
+    spec_acc_set_thr(acc, 25.1f);
+    uint32_t sort = instr_since(t0);
+    t0 = esp_cpu_get_cycle_count();
+    spec_acc_add(acc, iq, LEN);
+    uint32_t busy = instr_since(t0);
+    for (int k = 0; k < SPEC_FFT_N; k++) assert(k == 96 || spec_acc_avg(acc, k) <= spec_acc_avg(acc, 96));
+    assert(spec_acc_occupancy(acc, 96) == 1.0f && spec_acc_occupancy(acc, 20) == 0.0f);
+    printf("spec_acc_add, %d samples: %lu instr, with a threshold %lu; spec_acc_set_thr %lu\n", LEN,
+           (unsigned long)plain, (unsigned long)busy, (unsigned long)sort);
+}
+
 void app_main(void)
 {
     for (int kind = 0; kind < 3; kind++) check_input(kind);
@@ -260,6 +297,14 @@ void app_main(void)
     run_window("full packet", 31, 200.0f);
     run_burst("3 open blocks", 30, 1, -1);               // one loud block opens its neighbours too
     run_burst("2/3 open blocks", 10, 22, 40);            // Wi-Fi-like: 48 of 72
+
+    static const size_t starts[] = { 0, 16383 };         // the ring's ends; 2001 ran above
+    for (int i = 0; i < 2; i++) {
+        s_start = starts[i];
+        printf("ring start %u\n", (unsigned)s_start);
+        run_window("full packet", 31, 200.0f);
+    }
+    run_spec();
 
     printf("S3_CORE_TEST OK\n");
     fflush(stdout);

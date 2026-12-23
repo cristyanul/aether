@@ -1,5 +1,8 @@
-// sdr_spec.c — Raw-I/Q 40 MS/s Hann-windowed 128-pt radix-2 FFT spectrum analyzer
-// and wideband VTX / FHSS burst detector for the XIAO ESP32S3 SDR Sentinel.
+// sdr_spec.c — Raw-I/Q 40 MS/s spectrum analyzer (spec_core) and wideband VTX / FHSS burst detector
+// for the XIAO ESP32S3 SDR Sentinel.
+//
+// Levels are compared between sweeps and against fixed limits, so the receive gain is fixed: the driver
+// offers the hardware AGC or a forced gain table index, and has no way to read back what the AGC chose.
 
 #include "sdr_spec.h"
 
@@ -9,154 +12,104 @@
 
 #include <esp_sdr/esp_sdr.h>
 #include "sdr_os.h"
+#include "spec_core.h"
 
 extern int32_t esp_sdr_fofs_khz; /* reset kHz sub-offset before whole-MHz sweep */
 
-#define FFT_N       128
-#define NUM_BURSTS  4
-#define CAPTURE_N   512   // >= ESP_SDR_SAMPLES_MIN (256), holds FFT_N easily
-#define SPEC_BINS   16    // 2400..2480 MHz, 5 MHz per bin
-#define PI_F        3.14159265358979323846f
+#define CAPTURES    3           // of a whole bank, 16380 samples each, per sweep centre; cost at sweep()
+#define OOB_N       4096        // one capture at each out-of-band spot
+#define FHSS_N      512
+#define SPEC_BINS   16          // 2400..2480 MHz, 5 MHz per bin
+#define OCC_FACTOR  25.1f       // busy: 14 dB above the first capture's floor
 
-static float s_hann[FFT_N];
-static bool  s_hann_init = false;
+// Gain table indices, not dB. That a higher index is more gain, and about 1 dB per step, is an assumption
+// about Espressif's table, not measured on hardware. HI is used unless a capture clips, then LO.
+#define GAIN_HI     60
+#define GAIN_LO     30
+#define GAIN_REF    40          // the driver's AGC_DEFAULT_INDEX: the index the dBm constant is meant for
+#define GAIN_STEP_DB 1.0f
+#define LPF_16MHZ   16          // +/-16 MHz (vendor rx_bandwidth.h), what each centre is used for
 
-// FFT scratch, 2.5 KB: too large for the stack and static RAM is short, so it sits in DAC bank 1. The
-// bursts here are captured into bank 0, and every other bank user runs in this task, between sweeps.
+// Accumulator and averages, 1.8 KB: too large for the stack and static RAM is short, so they sit in DAC
+// bank 1. The bursts here are captured into bank 0, and every other bank user runs in this task, between
+// sweeps.
 typedef struct {
-    float re[FFT_N], im[FFT_N], avg_psd[FFT_N], min_psd[FFT_N], max_psd[FFT_N];
+    spec_acc_t acc;
+    float      psd[SPEC_FFT_N];  // bin averages as at gain GAIN_REF
 } scratch_t;
 static scratch_t *s_scratch;     // set by sdr_spec_sweep before anything reads it
 
-static void init_hann(void)
-{
-    if (s_hann_init) return;
-    for (int i = 0; i < FFT_N; i++) {
-        s_hann[i] = 0.5f * (1.0f - cosf(2.0f * PI_F * (float)i / (float)(FFT_N - 1)));
-    }
-    s_hann_init = true;
-}
-
-// In-place radix-2 Cooley-Tukey FFT on FFT_N complex samples.
-static void fft_128(float *re, float *im)
-{
-    // Bit-reversal permutation
-    int j = 0;
-    for (int i = 1; i < FFT_N; i++) {
-        int bit = FFT_N >> 1;
-        while (j & bit) {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if (i < j) {
-            float tr = re[i]; re[i] = re[j]; re[j] = tr;
-            float ti = im[i]; im[i] = im[j]; im[j] = ti;
-        }
-    }
-
-    for (int len = 2; len <= FFT_N; len <<= 1) {
-        float ang = -2.0f * PI_F / (float)len;
-        float wlen_r = cosf(ang);
-        float wlen_i = sinf(ang);
-        int half = len >> 1;
-        for (int i = 0; i < FFT_N; i += len) {
-            float wr = 1.0f, wi = 0.0f;
-            for (int k = 0; k < half; k++) {
-                float ur = re[i + k];
-                float ui = im[i + k];
-                float vr = re[i + k + half] * wr - im[i + k + half] * wi;
-                float vi = re[i + k + half] * wi + im[i + k + half] * wr;
-                re[i + k]        = ur + vr;
-                im[i + k]        = ui + vi;
-                re[i + k + half] = ur - vr;
-                im[i + k + half] = ui - vi;
-                float nwr = wr * wlen_r - wi * wlen_i;
-                wi = wr * wlen_i + wi * wlen_r;
-                wr = nwr;
-            }
-        }
-    }
-}
-
 static int8_t pwr_to_dbm(float pwr)
 {
-    // Rough calibration mapping normalized 10-bit ADC FFT power to -98..-20 dBm.
+    // Rough calibration mapping 10-bit ADC FFT power at gain GAIN_REF to -97..-20 dBm. An estimate, not
+    // measured on hardware. -98 is left to mean "not captured": the C6 learns no floor from that.
     if (pwr < 1e-6f) pwr = 1e-6f;
     float db = 10.0f * log10f(pwr) - 96.0f;
-    if (db < -98.0f) db = -98.0f;
+    if (db < -97.0f) db = -97.0f;
     if (db > -20.0f) db = -20.0f;
     return (int8_t)lroundf(db);
 }
 
-// Capture NUM_BURSTS at center_mhz (40 MS/s), compute averaged, min & peak FFT power (fftshifted).
-static int capture_center_psd(uint32_t center_mhz, float avg_psd[FFT_N],
-                              float min_psd[FFT_N], float max_psd[FFT_N])
+// One burst, its words turned into int16 I,Q where they lie (the capture bank, ours until the next
+// capture). NULL when it failed. *clipped: more than 1 sample in 256 at a rail.
+static const int16_t *capture(size_t count, size_t *n, bool *clipped)
+{
+    struct esp_sdr_rx_burst burst = {0};
+    if (esp_sdr_rx_capture_at(ESP_SDR_RATE_40MSPS, count, &burst, 0, 0, NULL) != 0) return NULL;
+    if (!burst.words || burst.count < SPEC_FFT_N) return NULL;
+    size_t rails = 0;
+    for (size_t k = 0; k < burst.count; k++) {
+        uint32_t w = burst.words[k];
+        int i = esp_sdr_rx_i(w), q = esp_sdr_rx_q(w);
+        rails += i <= -511 || i >= 511 || q <= -511 || q >= 511;
+        burst.words[k] = (uint16_t)i | (uint32_t)(uint16_t)q << 16;
+    }
+    *n = burst.count;
+    *clipped = rails > burst.count / 256;
+    return (const int16_t *)burst.words;
+}
+
+// The accumulator's averages, brought to gain GAIN_REF, into s_scratch->psd. LO leakage at DC +-dc is
+// replaced by what is next to it.
+static void read_psd(int gain, int dc)
+{
+    float *psd = s_scratch->psd;
+    float scale = powf(10.0f, (float)(GAIN_REF - gain) * GAIN_STEP_DB / 10.0f);
+    for (int i = 0; i < SPEC_FFT_N; i++) psd[i] = spec_acc_avg(&s_scratch->acc, i) * scale;
+    int mid = SPEC_FFT_N / 2;
+    float edge = 0.5f * (psd[mid - dc - 1] + psd[mid + dc + 1]);
+    for (int k = -dc; k <= dc; k++) psd[mid + k] = edge;
+}
+
+// `captures` bursts of `count` samples at center_mhz into s_scratch: averages in psd, occupancy in acc. The
+// first burst sets the busy threshold, the later ones are judged. -1 when none came.
+static int capture_center(uint32_t center_mhz, size_t count, int captures)
 {
     esp_sdr_fofs_khz = 0;
     if (esp_sdr_set_freq(center_mhz) != 0) return -1;
     sdr_sleep_ms(2);
-    (void)esp_sdr_rx_set_gain(ESP_SDR_RX_GAIN_AUTO);
-    (void)esp_sdr_rx_set_lpf(ESP_SDR_RX_LPF_AUTO);
 
-    for (int i = 0; i < FFT_N; i++) {
-        avg_psd[i] = 0.0f;
-        min_psd[i] = 1e30f;
-        max_psd[i] = 0.0f;
-    }
-
-    float *re = s_scratch->re, *im = s_scratch->im;
-    int got = 0;
-
-    for (int b = 0; b < NUM_BURSTS; b++) {
-        struct esp_sdr_rx_burst burst = {0};
-        if (esp_sdr_rx_capture_at(ESP_SDR_RATE_40MSPS, CAPTURE_N, &burst, 0, 0, NULL) != 0) {
+    spec_acc_t *acc = &s_scratch->acc;
+    spec_acc_init(acc);
+    int gain = GAIN_HI, got = 0;
+    for (int c = 0; c < captures; c++) {
+        size_t n = 0;
+        bool clipped = false;
+        const int16_t *iq = capture(count, &n, &clipped);
+        if (!iq) continue;
+        if (clipped && gain == GAIN_HI && esp_sdr_rx_set_gain(GAIN_LO) == 0) {
+            gain = GAIN_LO;                  // the whole centre again: one accumulator, one gain
+            spec_acc_init(acc);
+            got = 0;
+            c = -1;
             continue;
         }
-        if (!burst.words || burst.count < FFT_N) continue;
-
-        // Compute mean for DC removal
-        float mi = 0.0f, mq = 0.0f;
-        for (int i = 0; i < FFT_N; i++) {
-            uint32_t w = burst.words[i];
-            mi += (float)esp_sdr_rx_i(w);
-            mq += (float)esp_sdr_rx_q(w);
-        }
-        mi /= (float)FFT_N;
-        mq /= (float)FFT_N;
-
-        for (int i = 0; i < FFT_N; i++) {
-            uint32_t w = burst.words[i];
-            re[i] = ((float)esp_sdr_rx_i(w) - mi) * s_hann[i];
-            im[i] = ((float)esp_sdr_rx_q(w) - mq) * s_hann[i];
-        }
-
-        fft_128(re, im);
-
-        // Store fftshifted power so index FFT_N/2 is DC
-        for (int i = 0; i < FFT_N; i++) {
-            int s = (i + FFT_N / 2) & (FFT_N - 1);
-            float p = re[i] * re[i] + im[i] * im[i];
-            avg_psd[s] += p;
-            if (p < min_psd[s]) min_psd[s] = p;
-            if (p > max_psd[s]) max_psd[s] = p;
-        }
-        got++;
+        spec_acc_add(acc, iq, n);
+        if (got++ == 0) spec_acc_set_thr(acc, OCC_FACTOR);
     }
-
+    if (gain != GAIN_HI && esp_sdr_rx_set_gain(GAIN_HI) != 0) return -1;
     if (got == 0) return -1;
-    for (int i = 0; i < FFT_N; i++) avg_psd[i] /= (float)got;
-
-    // Suppress LO leakage at DC +-1 by interpolating from neighbors
-    int dc = FFT_N / 2;
-    float edge = 0.5f * (avg_psd[dc - 2] + avg_psd[dc + 2]);
-    float edge_min = 0.5f * (min_psd[dc - 2] + min_psd[dc + 2]);
-    float edge_max = 0.5f * (max_psd[dc - 2] + max_psd[dc + 2]);
-    for (int k = -1; k <= 1; k++) {
-        avg_psd[dc + k] = edge;
-        min_psd[dc + k] = edge_min;
-        max_psd[dc + k] = edge_max;
-    }
+    read_psd(gain, 1);
     return 0;
 }
 
@@ -179,52 +132,32 @@ static bool detect_elrs_fhss(sentinel_vtx_t *hit)
     esp_sdr_fofs_khz = 0;
     if (esp_sdr_set_freq(2440) != 0) return false;
     sdr_sleep_ms(2);
-    (void)esp_sdr_rx_set_gain(ESP_SDR_RX_GAIN_AUTO);
-    (void)esp_sdr_rx_set_lpf(ESP_SDR_RX_LPF_AUTO);
 
     uint16_t hop_mask = 0;
     int8_t best_dbm = -98;
     uint16_t best_mhz = 2440;
-    float *re = s_scratch->re, *im = s_scratch->im;
-    float *psd = s_scratch->avg_psd;                  // free here: the sweep has binned its centres
+    int gain = GAIN_HI;
+    const float *psd = s_scratch->psd;
 
     for (int b = 0; b < 6; b++) {
         if (b > 0) sdr_sleep_ms(8);
-        struct esp_sdr_rx_burst burst = {0};
-        if (esp_sdr_rx_capture_at(ESP_SDR_RATE_40MSPS, CAPTURE_N, &burst, 0, 0, NULL) != 0) {
-            continue;
+        size_t n = 0;
+        bool clipped = false;
+        const int16_t *iq = capture(FHSS_N, &n, &clipped);
+        // A transmitter this close stays close: low gain for the rest of the window.
+        if (iq && clipped && gain == GAIN_HI && esp_sdr_rx_set_gain(GAIN_LO) == 0) {
+            gain = GAIN_LO;
+            iq = capture(FHSS_N, &n, &clipped);
         }
-        if (!burst.words || burst.count < FFT_N) continue;
-
-        float mi = 0.0f, mq = 0.0f;
-        for (int i = 0; i < FFT_N; i++) {
-            uint32_t w = burst.words[i];
-            mi += (float)esp_sdr_rx_i(w);
-            mq += (float)esp_sdr_rx_q(w);
-        }
-        mi /= (float)FFT_N;
-        mq /= (float)FFT_N;
-
-        for (int i = 0; i < FFT_N; i++) {
-            uint32_t w = burst.words[i];
-            re[i] = ((float)esp_sdr_rx_i(w) - mi) * s_hann[i];
-            im[i] = ((float)esp_sdr_rx_q(w) - mq) * s_hann[i];
-        }
-        fft_128(re, im);
-
-        for (int i = 0; i < FFT_N; i++) {
-            int s = (i + FFT_N / 2) & (FFT_N - 1);
-            psd[s] = re[i] * re[i] + im[i] * im[i];
-        }
-        // Suppress LO leakage at DC ±2
-        int dc = FFT_N / 2;
-        float edge = 0.5f * (psd[dc - 3] + psd[dc + 3]);
-        for (int k = -2; k <= 2; k++) psd[dc + k] = edge;
+        if (!iq) continue;
+        spec_acc_init(&s_scratch->acc);
+        spec_acc_add(&s_scratch->acc, iq, n);
+        read_psd(gain, 2);                   // suppresses LO leakage at DC ±2
 
         // Fold inner ±16 MHz (2424..2456 MHz) into 16 x 2 MHz sub-bins using peak power.
         float sub[16] = {0};
-        float df = 40.0f / (float)FFT_N;
-        for (int i = 0; i < FFT_N; i++) {
+        float df = 40.0f / (float)SPEC_FFT_N;
+        for (int i = 0; i < SPEC_FFT_N; i++) {
             float f = 2420.0f + ((float)i + 0.5f) * df;
             if (f < 2424.0f || f >= 2456.0f) continue;
             int bi = (int)((f - 2424.0f) / 2.0f);
@@ -255,6 +188,8 @@ static bool detect_elrs_fhss(sentinel_vtx_t *hit)
         }
     }
 
+    if (gain != GAIN_HI) (void)esp_sdr_rx_set_gain(GAIN_HI);
+
     if (__builtin_popcount(hop_mask) >= 3) {
         hit->mhz      = best_mhz;
         hit->bw_mhz   = 2;
@@ -265,15 +200,15 @@ static bool detect_elrs_fhss(sentinel_vtx_t *hit)
     return false;
 }
 
-int sdr_spec_sweep(sentinel_spec_t *spec,
-                   sentinel_vtx_t *vtx_out, int vtx_max, int *vtx_count)
+// Cost of one sweep, estimated from instruction counts in QEMU (tools/s3_core_test.sh) at one per cycle and
+// 240 MHz, not measured on hardware. spec_acc_add of 16380 samples: 3.75 million instructions, 4.43 with a
+// threshold, so the 3 captures of a centre cost 12.6 million and the three centres 158 ms. Out-of-band 8 ms,
+// FHSS 3 ms, turning the raw words into I,Q about 11 ms (counted from the loop), retunes and waits about
+// 90 ms: about 270 ms a sweep, about 110 ms before. The float unit's stalls come on top; if the device
+// needs more than 300 ms, lower CAPTURES to 2. With a sweep about every 3 s the S3 is away from listening
+// about 8 % of the time, 3.5 % before.
+static int sweep(sentinel_spec_t *spec, sentinel_vtx_t *vtx_out, int vtx_max, int *vtx_count)
 {
-    if (!spec) return -1;
-    size_t words = 0;
-    s_scratch = (scratch_t *)esp_sdr_tx_loop_buf(1, &words);
-    if (!s_scratch || words * sizeof(uint32_t) < sizeof(*s_scratch)) return -1;
-    init_hann();
-
     memset(spec, 0, sizeof(*spec));
     spec->center_mhz = 2440;
     spec->bw_mhz     = 80;
@@ -282,35 +217,30 @@ int sdr_spec_sweep(sentinel_spec_t *spec,
     if (vtx_count) *vtx_count = 0;
 
     float bin_avg[SPEC_BINS] = {0};
-    float bin_min[SPEC_BINS] = {0};
-    float bin_max[SPEC_BINS] = {0};
+    float bin_occ[SPEC_BINS] = {0};
     int   bin_cnt[SPEC_BINS] = {0};
 
     // Three overlapping 40 MS/s captures covering 2400..2480 MHz cleanly (±16 MHz useful each)
     static const uint32_t centers[3] = { 2415, 2442, 2468 };
-    float *avg_psd = s_scratch->avg_psd, *min_psd = s_scratch->min_psd, *max_psd = s_scratch->max_psd;
-    int ok_centers = 0;
+    const float *psd = s_scratch->psd;
 
     for (int c = 0; c < 3; c++) {
-        if (capture_center_psd(centers[c], avg_psd, min_psd, max_psd) != 0) continue;
-        ok_centers++;
+        // A lost centre would read as a quiet band: no report at all.
+        if (capture_center(centers[c], ESP_SDR_SAMPLES_MAX, CAPTURES) != 0) return -1;
         float f_start = (float)centers[c] - 20.0f;
-        float df = 40.0f / (float)FFT_N;
-        for (int i = 0; i < FFT_N; i++) {
+        float df = 40.0f / (float)SPEC_FFT_N;
+        for (int i = 0; i < SPEC_FFT_N; i++) {
             float f = f_start + ((float)i + 0.5f) * df;
             // Use inner ±16 MHz to avoid roll-off edges
             if (fabsf(f - (float)centers[c]) > 16.0f) continue;
             if (f < 2400.0f || f >= 2480.0f) continue;
             int bi = (int)((f - 2400.0f) / 5.0f);
             if (bi < 0 || bi >= SPEC_BINS) continue;
-            bin_avg[bi] += avg_psd[i];
-            bin_min[bi] += min_psd[i];
-            if (max_psd[i] > bin_max[bi]) bin_max[bi] = max_psd[i];
+            bin_avg[bi] += psd[i];
+            bin_occ[bi] += spec_acc_occupancy(&s_scratch->acc, i);
             bin_cnt[bi]++;
         }
     }
-
-    if (ok_centers == 0) return -1;
 
     int8_t sorted[SPEC_BINS];
     int8_t peak = -98;
@@ -326,15 +256,14 @@ int sdr_spec_sweep(sentinel_spec_t *spec,
 
     int found = 0;
     // Detect continuous wideband flat-top VTX / digital video:
-    // >= 3 contiguous bins (>= 15 MHz) with avg >= floor + 20 dB AND min >= floor + 14 dB
+    // >= 3 contiguous bins (>= 15 MHz) with avg >= floor + 20 dB AND busy at least 98 % of the time
     // (rejects bursty indoor Wi-Fi traffic while keeping real continuous FPV VTX).
     int run_start = -1, run_len = 0;
     for (int i = 0; i <= SPEC_BINS; i++) {
         bool hot = false;
         if (i < SPEC_BINS && bin_cnt[i] > 0) {
-            int8_t min_dbm = pwr_to_dbm(bin_min[i] / (float)bin_cnt[i]);
             hot = ((int)spec->bins[i] - (int)spec->floor_dbm >= 20) &&
-                  ((int)min_dbm - (int)spec->floor_dbm >= 14);
+                  (bin_occ[i] / (float)bin_cnt[i] >= 0.98f);
         }
         if (hot) {
             if (run_start < 0) run_start = i;
@@ -366,11 +295,11 @@ int sdr_spec_sweep(sentinel_spec_t *spec,
     // Out-of-band FPV spot checks: 2375 MHz (2.3 GHz) and 2505 MHz (2.5 GHz)
     static const uint32_t oob[2] = { 2375, 2505 };
     for (int k = 0; k < 2 && vtx_out && found < vtx_max; k++) {
-        if (capture_center_psd(oob[k], avg_psd, min_psd, max_psd) != 0) continue;
+        if (capture_center(oob[k], OOB_N, 1) != 0) continue;
         float psum = 0.0f;
         int pcnt = 0;
-        for (int i = FFT_N / 4; i < (3 * FFT_N) / 4; i++) {
-            psum += avg_psd[i];
+        for (int i = SPEC_FFT_N / 4; i < (3 * SPEC_FFT_N) / 4; i++) {
+            psum += psd[i];
             pcnt++;
         }
         int8_t dbm = pwr_to_dbm(pcnt ? psum / (float)pcnt : 0.0f);
@@ -385,4 +314,23 @@ int sdr_spec_sweep(sentinel_spec_t *spec,
 
     if (vtx_count) *vtx_count = found;
     return 0;
+}
+
+int sdr_spec_sweep(sentinel_spec_t *spec,
+                   sentinel_vtx_t *vtx_out, int vtx_max, int *vtx_count)
+{
+    if (!spec) return -1;
+    size_t words = 0;
+    s_scratch = (scratch_t *)esp_sdr_tx_loop_buf(1, &words);
+    if (!s_scratch || words * sizeof(uint32_t) < sizeof(*s_scratch)) return -1;
+
+    int rc = -1;
+    if (esp_sdr_rx_set_gain(GAIN_HI) == 0 && esp_sdr_rx_set_lpf(LPF_16MHZ) == 0) {
+        rc = sweep(spec, vtx_out, vtx_max, vtx_count);
+    } else {
+        ESP_LOGE("sdr-spec", "gain index %d refused: no spectrum", GAIN_HI);
+    }
+    (void)esp_sdr_rx_set_lpf(ESP_SDR_RX_LPF_AUTO);
+    (void)esp_sdr_rx_set_gain(ESP_SDR_RX_GAIN_AUTO);
+    return rc;
 }
