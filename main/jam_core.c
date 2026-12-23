@@ -12,7 +12,8 @@
 #include <string.h>
 
 // ---- tunables (single tuning surface) ----
-// HIL data (ESP32-C6, on-air): a quiet 802.15.4 channel reads ~-100..-108 dBm but normal
+// Claimed for an earlier version as on-air data from an ESP32-C6, not repeated for this one:
+// a quiet 802.15.4 channel reads ~-100..-108 dBm but normal
 // readings swing up to ~-89 dBm (≈20 dB span) from ambient 2.4 GHz traffic. A 12 dB margin
 // trips inside that normal swing, so the ED margin is 25 dB — only clearly-anomalous energy
 // (a real barrage pushes ED to ~-60 dBm) counts as "energy up".
@@ -34,8 +35,9 @@
 #define JAM_DECODE_VALID   12     // fewer seconds than this say nothing
 #define JAM_DECODE_PART    10     // collapsed: at most 1/10 of usual
 #define JAM_DECODE_TAU    300     // seconds: how fast "usual" follows the place
-// Wi-Fi attack detection (ESP32-C6 noise_floor is a constant, HIL-confirmed; see jam_core.h).
-// HIL: normal received MGMT is ~6-20 frames/s; a flood reads 60-518/s. A deauth/disassoc
+// Wi-Fi attack detection (ESP32-C6 noise_floor is a constant; see jam_core.h).
+// Claimed for an earlier version, not measured for this one: normal received MGMT is
+// ~6-20 frames/s; a flood reads 60-518/s. A deauth/disassoc
 // storm is unambiguous (normal networks emit ~0/s).
 #define JAM_WIFI_DEAUTH_MIN  8    // deauth+disassoc/s above this = attack
 #define JAM_WIFI_FLOOD_MIN  80    // MGMT good-frames/s floor for a flood (absolute guard)

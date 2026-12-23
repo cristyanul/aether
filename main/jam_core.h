@@ -14,7 +14,7 @@ extern "C" {
 // held until a newer one arrives or it grows too old (jam_core.c).
 
 // One 1-second Wi-Fi health sample, drained from sniff_wifi each analyzer tick.
-// NOTE: ESP32-C6 rx_ctrl.noise_floor is a hardcoded constant (HIL-confirmed: stays
+// NOTE: ESP32-C6 rx_ctrl.noise_floor is a hardcoded constant (claimed for an earlier version: stays
 // -96 dBm even under a -43 dBm flood), so there is no usable Wi-Fi RF-energy reading.
 // RF-energy jamming on the 2.4 GHz band (incl. Wi-Fi channels) is caught by the
 // 802.15.4 Energy-Detect path instead. The Wi-Fi sniffer detects MGMT-frame FLOODS

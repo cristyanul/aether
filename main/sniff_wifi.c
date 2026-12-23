@@ -12,7 +12,7 @@
 static const char *TAG = "aether-snwifi";
 
 // Wi-Fi jam sensing counts MGMT frames per interval (a flood = an attack). The
-// ESP32-C6 reports a constant rx_ctrl.noise_floor (HIL-confirmed), so RF-energy
+// ESP32-C6 reports a constant rx_ctrl.noise_floor (claimed for an earlier version), so RF-energy
 // jamming is left to the 802.15.4 ED path; here we only count frames.
 static volatile uint32_t s_good;        // all MGMT frames this interval
 static volatile uint32_t s_deauth;      // deauth (0xC0) + disassoc (0xA0) this interval

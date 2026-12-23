@@ -1,8 +1,8 @@
 # What Aether can and cannot sense
 
-**Nothing on this page was measured on hardware.** Each number is marked:
+**Nothing on this page was measured on the boards with this version.** Each number is marked:
 
-- **simulation**: a test program on a computer, with made-up radio conditions. The name of the test is given. Run all of them with `./test/run_host_tests.sh`.
+- **simulation**: a test program on a computer, with made-up radio conditions. The name of the test is given. Run all of them with `./test/run_host_tests.sh`. "One-time simulation" means a run made during review; it is not in the repository.
 - **emulator**: processor work counted in an emulator of the S3 (`tools/s3_core_test.sh`). The real chip is slower by an unknown amount.
 - **calculation**: shown here.
 
@@ -20,9 +20,9 @@ Words used: **CFO** (carrier frequency offset) is the small frequency error of a
 | Spectrum: how steady a level is | An average of K independent pieces still varies by about 1 part in the square root of K. One receiver sees 40 MHz of the 80 MHz band at a time. | 4 pieces per step: about 50 % (C). | 6.9 % for one capture, about 4 % for the three used (C). | simulation, `test/spec_core_test.c`, and calculation |
 | Spectrum: air time used | Looking costs time that the S3 then does not listen. | 12.8 µs of signal per step (C). | 1.23 ms per step, 96 times more. A look at the whole band takes about 0.3 s, about 8 to 10 % of the S3's time. | calculation, and emulator |
 | Jam detection delay | It takes several looks to tell jamming from a short burst. Silence only counts when frames that should arrive do not. | The radio board's signal never raised an alarm, and in Silent Sensor a jammer was not found (D). | A jammer across the whole band: 20 to 40 s. In a very quiet place 60 to 90 s. The alarm ends within 15 s of the jammer. | simulation, `test/jam_core_test.c` |
-| Towers: "you moved" while standing still | A weak tower is often missed in a scan by chance. It cannot be zero. | 197 of 200 one-hour runs with two towers of nearly equal strength (D). | 0 of 200 in that case. 200 days standing still: 1 or 2 false moves with 5 towers heard, 0 with 12 or 23. | simulation, `test/lte_guard_test.c` |
+| Towers: "you moved" while standing still | A weak tower is often missed in a scan by chance. It cannot be zero. | 197 of 200 one-hour runs with two towers of nearly equal strength (D, one-time simulation). | 0 of 200 in that case. 200 days standing still: 1 or 2 false moves with 5 towers heard, 0 with 12 or 23. | simulation, `test/lte_guard_test.c` |
 | Shared radio time on the C6 | One receiver. The shares of Bluetooth, Wi-Fi and 802.15.4 add up to at most all of the time. | The same shares, but the 802.15.4 energy measurement was stopped before it finished (D). | Bluetooth scan: 40 ms of every 100 ms. 802.15.4 in Silent Sensor: 40 ms of about every 500 ms, one of 16 channels at a time. Wi-Fi gets what the chip's sharing logic leaves. | calculation from the settings in the code; the real split is not known |
-| Follower and tracking tag delay | A follower and a neighbour look the same until your surroundings change. | Same rule, but with false alarms from standing still and from Aether's own decoys. | 3 changes of surroundings in windows of 45 s: at least 2 to 3 minutes of movement (E). Never while nothing changes. | calculation from `main/detect_core.c` |
+| Follower and tracking tag delay | A follower and a neighbour look the same until your surroundings change. | The same rule, but with false alarms from false LTE movement and from Aether's own decoys. | 3 changes of surroundings in windows of 45 s: at least 2 to 3 minutes of changing surroundings (E). Never while nothing changes. | calculation from `main/detect_core.c` |
 
 ### The calculations
 
@@ -44,10 +44,12 @@ In quiet air the page's "CFO listening" share should be about 25 % (39 % of 67 %
 
 - Only devices that transmit are seen: Bluetooth advertisements and Wi-Fi searches ("probe requests").
 - Somebody who travels with you by chance (same bus, same office) looks like a follower.
+- Aether notices changing surroundings, not your movement. Where people pass by (café, station), a device that stays near you can be flagged while you stand still.
 - Your own devices can be flagged after they change address, above all without the S3, which provides the CFO.
 - "I'm safe" at a second place can push out devices learned at the first. The list holds 32. Trust that you tapped yourself is not pushed out.
 - Trust for a device with a changing address lasts until the change or a restart, unless Aether follows it. A wrong link can give the trust to a stranger (see the table).
 - A wrong link can also delay an alarm: by one step, or in a chain of wrong links by up to 2 changes of surroundings. In rare cases a tap on "Trust" on an old entry stops the correction.
+- A wrong link can be undone only until the old entry is pushed out of the full table.
 - Trust learned just after a start can be lost in a crowd, when the table of 96 devices is full.
 - Tapping "Trust" on a device that has already left the table stores it as a fixed address, even if it changes.
 - After a restart of the C6, one decoy of its own S3 may be counted once.
@@ -79,7 +81,7 @@ When it raises a false alarm:
 - A tower 15 dB above all others that changes its number or frequency is reported as strong.
 - The same tower alarms at most once in 6 hours. So a false tower that leaves and returns within 6 hours is reported once. After a move that memory is gone, so a commuter gets the alarm for the same tower after each trip.
 - Aether remembers the last 8 reported towers. An attacker who rotates more than 8 can make it alarm again and again.
-- After a false tower was reported at home, a nearby place that shares several towers with home may raise a rare false area code alarm (at worst about one per 9 working days, simulation).
+- After a false tower was reported at home, a nearby place that shares several towers with home may raise a rare false area code alarm (at worst about one per 9 working days, one-time simulation).
 - "I'm safe" within seconds after power-on at a new place may keep old towers in the stored list. A tower flagged less than 10 minutes after the list was last written is forgotten by a restart.
 
 All tower timing assumes that the S3 needs 0.15 s per frequency step (not measured). At 0.3 s or more, the first sweep takes longer than 12 minutes and a full round longer than an hour.
@@ -93,10 +95,10 @@ Not reported:
 - a jammer that covers only part of the band, for example 20 MHz wide
 - a jammer that leaves more than 1 frame in 10 readable
 - a jammer of 802.15.4 only. Where 802.15.4 sensing is on, also a jammer that only the S3 sees
-- a jammer that builds up slowly. Over 15 to 30 minutes it is mostly learned as normal
+- a jammer that builds up slowly. Over 15 to 30 minutes it is mostly learned as normal (one-time simulation)
 - a jammer that is already on when Aether starts: it is learned as normal
 - a weak or uneven jammer: in Silent Sensor it is found when every 802.15.4 channel is at least 25 dB above its quiet level
-- with 802.15.4 sensing off, a narrow signal that sweeps across the band. One pass in 1 ms is found within 60 s. One pass in 5 ms is not found by the S3 alone
+- with 802.15.4 sensing off, a narrow signal that sweeps across the band. One pass in 1 ms is found within 60 s. One pass in 5 ms is not found by the S3 alone (one-time simulation)
 - a weak jammer next to a strong router is hidden from the S3
 - **while the web page is open**, any jammer. The page shows an alarm that was up when you opened it
 
@@ -116,6 +118,7 @@ Switching jam detection off during an alarm sends no "ended" alert.
 - No 5 GHz, 5.8 GHz or sub-GHz. A drone that uses only those, and sends no Remote ID on 2.4 GHz, is invisible.
 - Every 3 s the S3 captures only a few thousandths of a second of the 2.4 GHz band. A short burst in between is missed.
 - Outside 2.4 GHz it checks two spots, 2375 and 2505 MHz.
+- A wide video signal at medium strength (about -45 to -55 dBm on the S3's uncalibrated scale) can be missed when the S3's converter noise is high. That noise is not measured (one-time simulation).
 - "Known drone name or maker" is a guess from the network name or address. A camera or gimbal of a drone maker can trigger it.
 
 ### Alerts over Wi-Fi
@@ -125,7 +128,7 @@ Switching jam detection off during an alarm sends no "ended" alert.
 - After a failed join Aether waits longer each time, up to 15 minutes. So a false network can delay the real one by that much. Too little memory delays an alert in the same way.
 - With `http` instead of `https`, everyone on that network can read the alert. Certificate dates are not checked. Servers with rare certificate authorities fail.
 - Up to 8 alerts wait. An alert is given up after 5 failed sends. A restart loses them.
-- A jammer switched on and off on purpose can cause up to about 240 messages an hour (simulation; the code allows at most 600). That can use up the daily allowance of a free alert service.
+- A jammer switched on and off on purpose can cause up to about 240 messages an hour (one-time simulation; the code allows at most 600). That can use up the daily allowance of a free alert service.
 - Open and hidden networks are not supported. An iPhone hotspot stops announcing its name a while after its settings page is closed.
 
 ### Phone companion over Bluetooth

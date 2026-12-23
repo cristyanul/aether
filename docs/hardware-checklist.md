@@ -24,7 +24,8 @@ Where a step needs a number that nothing prints, it says so. Then add a temporar
 
 ## 2. The S3 is connected, and both radios work
 
-- **Do:** wire the boards, flash the S3, open the page.
+- **First unplug the C6.** Never have USB in both boards while the `5V` wire is connected. Use USB on one board only (it powers both), or remove the `5V` wire if you need both logs at once.
+- **Do:** flash the S3, wire the boards, power them from one USB cable, open the page.
 - **Look:** card "Aether RF Symbiosis".
 - **Normal:** the badge says `RX-only` (not `offline`). "Rx / CRC Err": the first number grows, the second stays near 0. In Silent Sensor, the S3's serial log shows no line starting with `$TX`.
 - **If not:** `offline` means wiring or power. Check TX goes to RX, and `GND`. Many CRC errors: shorten the wires.
@@ -34,6 +35,7 @@ Where a step needs a number that nothing prints, it says so. Then add a temporar
 
 - **Do:** leave both boards on for an hour, open the page.
 - **Look:** "Free Heap" on the page. The S3's serial log.
+- **Free Heap:** write it down. It should not keep falling. Sending an HTTPS alert needs at least 43 KB free (`TLS_MIN_FREE`), 20 KB of it in one piece (`TLS_MIN_BLOCK`).
 - **Normal:** no `SDR/LTE init failed`, no `CFO listening setup failed`, no restarts.
 - **The largest free block on the S3 after its first LTE scan** is not printed anywhere. Add a temporary log of `heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)` after the `LTE pass` line in `sentinel_s3/main/main.c`. If LTE stops finding cells after the first pass, look here first.
 
@@ -49,19 +51,19 @@ Where a step needs a number that nothing prints, it says so. Then add a temporar
 - **Do:** keep a few Bluetooth devices nearby. Open the page, wait 10 seconds.
 - **Look:** "CFO listening", for example `24% · 60/min`. The first number is the share of time it captures.
 - **Normal:** about 25 % in quiet air, less in a crowd, and more than 0 per minute. (Estimate from an emulator.)
-- **If the share is much lower:** the chip is slower than the estimate. `CFO_DWELL_MS` is in `sentinel_s3/main/main.c`.
+- **If the share is much lower:** the chip is slower than the estimate. The share is set mostly by processing time, not by a setting. Note the value and report it.
 - **If it stays at 0 per minute:** the fast assembly code may be wrong on the real chip. It was only run in an emulator. In `ddc()` in `main/cfo_core.c`, replace the `#ifdef CONFIG_IDF_TARGET_ESP32S3` around the call with `#if 0`, and compare.
 
 ## 6. The spectrum and the gain of the S3
 
 This step needs temporary log lines, so it is for somebody who can build the firmware.
 
-- **Do:** open the page in a quiet place and near a busy router.
-- **Look:** the line above the spectrum bars: `peak ... dBm · floor ... dBm`. The S3 serial log.
-- **Normal:** the floor changes little in a quiet place. It should be well below -65 dBm. Above about -58 dBm, a jammer can no longer rise far enough above it to be reported. No `gain index 60 refused`, no `no capture at`. These dBm values are not calibrated.
+- **Do:** close the page. Read the S3 serial log in a quiet place and near a busy router. (With the page open, the C6 transmits right next to the S3.)
+- **Look:** lines `$SPEC,2440,80,<peak>,<floor>,...`.
+- **Normal:** the floor changes little in a quiet place. It should be well below -65 dBm. A jammer must lift it by 20 dB (`JAM_SDR_MARGIN_DB`) and to at least -65 dBm (`JAM_SDR_MIN_DBM`), so the higher the quiet floor, the fewer jammers are found. No `gain index 60 refused`, no `no capture at`. These dBm values are not calibrated.
 - **Gain.** Do this in the order given. The log lines go into `capture()` in `sentinel_s3/main/sdr_spec.c`.
   1. In a quiet place, or with a 50 ohm terminator instead of the antenna, print the noise (root mean square of the samples, in converter steps) at gain index 30 and 60.
-  2. With a 40 MHz router 1 m away, then at about -50 dBm, and 802.15.4 sensing switched off on the page: note floor and peak, and whether index 30 still clips.
+  2. With a 40 MHz router 1 m away, then at about -50 dBm, and 802.15.4 sensing switched off on the page: close the page, note floor and peak from the log, and whether index 30 still clips.
   3. Then choose `GAIN_LO`: lower it if index 30 clips; raise it if its noise is above about 2 steps.
 - **Also check:** how many dB one gain index step is (compare a steady signal at 30 and 60; the code assumes 1 dB, `GAIN_STEP_DB`). At 2 dB per step, jammers at -40 and -50 dBm are missed. Check the level of a quiet band at index 60, and the slope of the input filter (`LPF_16MHZ`).
 - **Sweep time:** time `sdr_spec_sweep` with a temporary log. About 0.3 s is expected. Above 0.35 s, lower `CAPTURES` from 3 to 2.
@@ -71,15 +73,15 @@ This step needs temporary log lines, so it is for somebody who can build the fir
 - **Do:** use Aether for a day at home and on the move, with the page closed.
 - **Look:** fast red double blink; "Jam history" on the page; `JAMMING detected` in the C6 serial log.
 - **Normal:** nothing. A microwave oven in a place with hardly any Wi-Fi can raise one.
-- **If there are alarms,** the history names the band. In `main/jam_core.c`: for "802.15.4" raise `JAM_ED_MARGIN_DB`; for "SDR" raise `JAM_SDR_MIN_DBM` or `JAM_SDR_MARGIN_DB`, or lower `JAM_SDR_FLAT_DB`; for "Wi-Fi flood or deauth" raise `JAM_WIFI_FLOOD_MIN`.
+- **If there are alarms,** the history names the band. In `main/jam_core.c`: for "802.15.4" raise `JAM_ED_MARGIN_DB`; for "SDR" raise `JAM_SDR_MIN_DBM` or `JAM_SDR_MARGIN_DB`, or lower `JAM_SDR_FLAT_DB`; for "Wi-Fi flood or deauth" raise `JAM_WIFI_FLOOD_MIN` (many management frames) or `JAM_WIFI_DEAUTH_MIN` (disconnect frames).
 - **Also check** how often the C6 fails to measure energy: add a temporary counter in `measure_energy()` in `main/decoys_154.c`. If many measurements fail, jam detection relies on less.
 - **Never test with a jammer.** Using one is illegal in most countries.
 
 ## 8. Followers
 
-- **Do:** press "I'm safe" at home and close the page. Then press "Record next walk", close the page, and walk for 30 minutes through changing places. Take along a second Bluetooth device that is not learned (an old phone or a tag of your own).
+- **Do:** take a second Bluetooth device (an old phone or a tag of your own). Switch it off, or leave it far away. Press "I'm safe", close the page and stay at home for at least 5 minutes. Open the page: the note under the button must no longer say "Learning devices". Press "Record next walk" and close the page. Only now switch the second device on, take it along, and walk for 30 minutes through changing places. Do not restart Aether during the test: after every start it trusts close devices for 3 minutes.
 - **Look:** "Threat Radar" and the replay: `tools/replay.sh aether-walk.bin`.
-- **Normal:** the extra device is flagged after a few minutes of walking. Your own learned devices and fixed devices you pass are not.
+- **Normal:** the second device is flagged after a few minutes of walking. Your own learned devices and fixed devices you pass are not.
 - **If not:** try `--persist`, `--close` and `--scene` on the recording until it fits. Then set `persist_scenes`, `rssi_close` and `scene_ms` in `dc_init()` in `main/detect_core.c`.
 - **Address changes:** if your own phone is flagged after it changes its address, note whether "CFO listening" shows hits. The limits for following a new address are `LINK_SIGMA_HZ` and `LINK_RSSI_DB` in the same file.
 - **Towers:** false tower flags while you stand still or drive: note the flag from the replay. The thresholds are the `LTE_` constants at the top of `main/lte_guard.c`.
@@ -94,6 +96,7 @@ This step needs temporary log lines, so it is for somebody who can build the fir
   - a router on channel 13, if your country allows it (the code for channels above 11 is in `main/wifi_uplink.c`)
   - the router's device list: Aether should show an address that is not the chip's own, the same each time
   - pressing BOOT while an alert is being sent: the page should start in about a second
+  - the free memory while an alert is sent: nothing prints it, so add a temporary log of `esp_get_free_heap_size()` before `esp_http_client_perform` in `main/remote_alert.c`
   - with a Wi-Fi monitor, if you have one: what Aether calls out before it joins, and on which channels
   - that Aether senses normally afterwards
 
@@ -104,6 +107,8 @@ Its pairing security has had no independent review.
 - **Do:** switch it on, save, "Pair a phone", close the page, pair with nRF Connect within 5 minutes, subscribe to the characteristic ending in `0004`.
 - **Normal:** the phone asks for the PIN. A wrong PIN fails. Without "Pair a phone" no new phone can pair.
 - **Then check:** reconnecting after the phone was away and after a restart, on Android and on iPhone; that "Send test alert" reaches the phone; that your own phone is not flagged as a follower; that devices are still seen after pairing and after "Remove all phones".
+- **If pairing fails:** check that the companion is switched on and saved. Remove Aether from the phone's Bluetooth list, press "Pair a phone" again (it makes a new PIN) and close the page. Pairing mode ends after 5 failed tries. At most 4 phones can be paired; "Remove all phones" frees the places.
+- **If alerts do not arrive:** check that the app is subscribed to `0004`. If messages are cut short, set the app to ask for larger messages (MTU). Note what the C6 serial log says and report it.
 - **If a phone can pair without typing the PIN, switch the companion off and report it.**
 
 ## 11. Recording, storage and update

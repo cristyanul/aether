@@ -2,7 +2,7 @@
 
 Aether is a pocket device that listens to the radio around you. It tries to notice when a phone or a tracking tag stays with you, when a drone or an odd cell tower shows up, and when something is jamming the radio. It can also send out fake devices (decoys), so that you are harder to single out. Decoys are off until you turn them on.
 
-> **This version has not run on hardware yet.** The programs that make the decisions are tested on a computer. Both firmware images build. Nothing was measured on the boards. Treat every number as an estimate, and start with [What to test first](#what-to-test-first).
+> **This version has not run on hardware yet.** The programs that make the decisions are tested on a computer. Both firmware images build. Nothing in this version was measured on the boards. Treat every number as an estimate, and start with [What to test first](#what-to-test-first).
 
 Aether is a helper, not a guarantee. A quiet device does not mean that nobody is following you. Read [the limits](docs/limits.md) before you rely on it.
 
@@ -49,7 +49,7 @@ flowchart LR
 
 ## Build and flash
 
-You need Docker, `git`, and Python with `esptool` version 5 (`python3 -m pip install esptool`). Replace `PORT` with the serial port of the board (for example `/dev/ttyACM0` on Linux).
+You need Docker, `git`, and Python with `esptool` version 5 (`python3 -m pip install esptool`). Replace `PORT` with the serial port of the board (for example `/dev/ttyACM0` on Linux, `/dev/cu.usbmodem...` on macOS, `COM5` on Windows).
 
 Flash both boards from the same version of this repository. The messages between them change from version to version.
 
@@ -105,9 +105,11 @@ python3 -m esptool --chip esp32s3 -p PORT -b 460800 \
 
    ```bash
    python3 -m esptool --chip esp32c6 -p PORT read-flash 0x9000 0x6000 nvs.bin
-   strings nvs.bin | grep -oE 'aether-[A-Za-z0-9]{12}'
+   grep -aoE 'aether-[A-Za-z0-9]{12}' nvs.bin
    rm nvs.bin
    ```
+
+   On Windows, run the last two lines in Git Bash, which comes with `git`. If several lines appear, try each. A password you chose yourself does not match this pattern.
 
 2. Press the **BOOT** button on the C6 once. The light turns blue.
 3. Join the Wi-Fi network `Aether-XXXX` with that password, and open `http://192.168.4.1/`.
@@ -123,7 +125,7 @@ Lights: breathing green is normal, blue is the web page, pulsing red and purple 
 
 ## What it does
 
-- **Followers.** A Bluetooth device, or a phone searching for Wi-Fi, that stays close while your surroundings change. Nothing is flagged while you stand still.
+- **Followers.** A Bluetooth device, or a phone searching for Wi-Fi, that stays close while your surroundings change. Aether notices that your surroundings change, not that you move. While the devices around you stay the same, nothing is flagged. In a busy place (café, station), people passing by look like movement, and a device that stays near you can be flagged. Even in a quiet place, a few devices that come and go can be enough.
 - **Tracking tags.** AirTag and other Find My tags, Samsung SmartTag, Tile and Google Find My Device tags are counted by kind, against the number you usually have around you.
 - **Cell towers** (needs S3). Flags an unusually strong new tower, a tower whose area code does not fit, and a tower that stays with you across several moves. A fake tower (also called "IMSI catcher" or "Stingray") can look like this. So can an ordinary new tower.
 - **Drones.** Remote ID (the identification that many drones broadcast) over Bluetooth and Wi-Fi, DJI DroneID, known drone network names, and with the S3, strong video or remote control signals on 2.4 GHz.
@@ -152,9 +154,11 @@ In **Silent Sensor**, Aether sends nothing on its own. It still transmits for th
 - the **phone companion**, if on: a Bluetooth advertisement about once a second once a phone is paired
 - **alerts over Wi-Fi**, if set up: Aether joins your network for a few seconds to send them
 
-The S3 does not transmit in Silent Sensor. In the other postures it sends Bluetooth decoys on 2.4 GHz (2402 to 2480 MHz, gain index 10 at most) while the switch "S3 2.4 GHz ISM TX" is on. The two radio tests on the page ("Bistatic Ping", "RF Self-Test") also transmit; they are refused in Silent Sensor.
+The S3 does not transmit in Silent Sensor. In Privacy Cloak and Full Crowd it sends Bluetooth decoys on 2.4 GHz (2402 to 2480 MHz, gain index 10 at most) while the switch "S3 2.4 GHz ISM TX" is on; in Reactive Cloak only during an alert. The two radio tests on the page ("Bistatic Ping", "RF Self-Test") also transmit; they are refused in Silent Sensor.
 
 With jamming detected and "Adaptive RF Coexistence" on, decoys pause.
+
+"ESP-NOW Swarm Mode" (off by default) lets several Aethers share reports and decoy identities. It transmits too, but not in Silent Sensor. Its default key is public, so set your own.
 
 ---
 
@@ -192,7 +196,7 @@ The short list. [docs/limits.md](docs/limits.md) has the numbers.
 - A tracker that uses the mobile network (a GPS tracker with a SIM card) is invisible.
 - A device that sends nothing is invisible. So is a phone with Bluetooth off that is not searching for Wi-Fi.
 - It does not know the direction of anything.
-- It can raise false alarms: somebody on the same train, your own second phone, a new cell tower.
+- It can raise false alarms: somebody on the same train, a neighbour's device while people pass by, your own second phone, a new cell tower.
 
 ---
 
