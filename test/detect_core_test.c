@@ -1589,6 +1589,8 @@ static void test_radar_shows_what_counts(void) {
     for (int i = 0; i < 20; i++) for (int j = 0; j < i; j++) CHECK(memcmp(r[i].id, r[j].id, 6) != 0);
     dc_threat_t th[40];
     CHECK(dc_threats(&s, th, 40) == 32 && memcmp(th[0].id, tag.id, 6) == 0);
+    for (int i = 0; i < 30; i++) s.dev[i].tracker_kind = DC_TRK_TILE;      // 31 trackers, one other device
+    CHECK(dc_radar(&s, r, 20) == 20 && memcmp(r[1].id, longer.id, 6) == 0);
 }
 
 // 45 fixed addresses are flagged first, then a follower comes: each is reported once, and it among them.
@@ -1641,6 +1643,66 @@ static void test_every_follower_is_reported(void) {
     s.dev[3].scenes_survived = 3;
     dc_score(&s, 70000);
     CHECK(dc_report(&s, 70000, out, 40) == 1 && dc_report(&s, 70001, out, 40) == 0);
+
+    // One that waits goes and comes: counted once, and not at all once it is reported. Trusted: never counted.
+    s.report_left = 0; s.report_ms = 70001;
+    dc_dev_t *w = &s.dev[11], *own = &s.dev[4];
+    s.unreported = 0; w->missed = false;
+    own->scenes_survived = w->scenes_survived = 3;
+    for (int i = 0; i < 3; i++) {
+        w->rssi_ewma = -50; dc_score(&s, 70010);
+        w->rssi_ewma = -90; dc_score(&s, 70020);
+    }
+    CHECK(s.unreported == 1);
+    CHECK(dc_allow(&s, own->id, true) == DC_ALLOW_SESSION);
+    dc_score(&s, 70030);
+    CHECK(s.unreported == 1);
+    w->rssi_ewma = -50;
+    dc_score(&s, 200000);
+    CHECK(dc_report(&s, 200000, out, 40) == 1 && s.unreported == 0);
+}
+
+// Addresses sent to keep a follower out of the log. `fake`: that many tracker addresses at a time, each new after
+// 20 s. `fixed`: that many whose level goes up and down. The longest wait from flagged to reported, in seconds.
+static int report_wait(uint32_t seed, uint32_t fake, uint32_t fixed) {
+    static dc_state_t s; dc_init(&s);
+    uint32_t x = seed, who = 1000;
+    int flagged = 0;
+    const dc_sighting_t f = mk_who(CROWD_FOLLOWER, 0);
+    for (int sec = 1; sec <= 900; sec++) {
+        uint32_t t = (uint32_t)sec * 1000u;
+        for (uint32_t k = 0; k < fake; k++) {
+            if (rnd(&x) % 100 >= 30) continue;
+            dc_sighting_t g = mk_who(100000 + ((uint32_t)sec + k) / 20 * fake + k, -50);
+            g.tracker_kind = DC_TRK_TILE;
+            dc_ingest(&s, &g, t);
+        }
+        for (uint32_t k = 0; k < fixed; k++) {
+            if (rnd(&x) % 100 < 80) crowd_hears(&s, 100 + k, ((uint32_t)sec + k) / 10 % 2 ? -50 : -95, t);
+        }
+        for (int k = 0; k < 4; k++) crowd_hears(&s, who++, -50, t + 100);
+        if (sec > 300 && rnd(&x) % 100 < 30) crowd_hears(&s, CROWD_FOLLOWER, -55, t + 200);
+        dc_score(&s, t + 300);
+        const dc_dev_t *d = dc_find(&s, f.id);
+        if (!flagged && d && (d->flags & DC_F_THREAT)) flagged = sec;
+        dc_threat_t out[DC_REPORT_BURST];
+        int n = dc_report(&s, t + 300, out, DC_REPORT_BURST);
+        for (int i = 0; i < n; i++) if (memcmp(out[i].id, f.id, 6) == 0) return sec - flagged;
+    }
+    return 9999;
+}
+
+static void test_nobody_keeps_a_follower_unreported(void) {
+    static const uint32_t with[][2] = {{20, 0}, {60, 0}, {400, 0}, {0, 8}, {0, 25}};
+    for (int c = 0; c < 5; c++) {
+        int worst = 0;
+        for (uint32_t seed = 1; seed <= 20; seed++) {
+            int w = report_wait(seed, with[c][0], with[c][1]);
+            if (w > worst) worst = w;
+        }
+        printf("%3u faked trackers, %2u fixed: follower reported after at most %d s\n", with[c][0], with[c][1], worst);
+        CHECK(worst <= 30);
+    }
 }
 
 int main(void) {
@@ -1695,6 +1757,7 @@ int main(void) {
     test_what_a_full_table_keeps();
     test_radar_shows_what_counts();
     test_every_follower_is_reported();
+    test_nobody_keeps_a_follower_unreported();
     test_flood_does_not_hide_a_follower();
     test_follower_in_a_crowd();
     if (g_fail) { printf("%d CHECK(s) FAILED\n", g_fail); return 1; }

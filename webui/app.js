@@ -650,7 +650,7 @@ async function fetchRadar() {
         const more = document.getElementById('radar-more');
         more.hidden = !(data.flagged > shown);
         more.textContent = more.hidden ? '' : data.flagged + ' devices are flagged. The radar shows ' + shown +
-            ': trackers first, then those that stayed with you longest.';
+            ': trackers and other devices in turn, those that stayed with you longest first.';
         const rssiByMac = {};
         devices.forEach(d => { if (d.cat === 'trusted') rssiByMac[d.id] = d.rssi; });
         const trusted = data.trusted || [];
@@ -733,10 +733,13 @@ async function fetchEvents() {
         if (log.length === 0) {
             html += '<tr><td colspan="3" style="color:#a1a1aa;">No events recorded.</td></tr>';
         }
-        [['follower', 'followers'], ['drone', 'drone sightings'], ['rogue_ap', 'fake access points']].forEach(([kind, what]) => {
+        [['drone', 'drone sightings'], ['rogue_ap', 'fake access points']].forEach(([kind, what]) => {
             const n = Number(data.dropped?.[kind]) || 0;
             if (n) html += '<tr><td colspan="3">' + n + ' more ' + what + ' were not logged (too many at once)</td></tr>';
         });
+        const missed = Number(data.dropped?.follower) || 0;
+        if (missed) html += '<tr><td colspan="3">' + missed + ' devices were flagged as followers since the last start, ' +
+            'but stopped being flagged before their turn in this list (too many at once)</td></tr>';
         log.forEach(e => {
             let label = e.kind, detail = '';
             if (e.kind === 'jam') {

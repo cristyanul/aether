@@ -25,7 +25,7 @@ typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE
 #define DC_F_LINKED  0x10u   // has taken over an earlier address: it takes over only one
 #define DC_F_INHERITED 0x20u // ALLOW, KEEP or DENY came through that link, not from the user
 #define DC_F_OWN_ALLOW 0x40u // learned trust of its own, read only while DC_F_INHERITED covers it
-#define DC_F_REPORTED 0x80u  // dc_report handed this follower out; cleared when it is no follower any more
+#define DC_F_REPORTED 0x80u  // dc_report handed this follower out; kept while only its level goes up and down
 
 // One stored trust-list entry. Also the NVS layout.
 typedef struct { uint8_t id[6]; uint8_t user; } dc_allow_ent_t;   // user 1 = the user tapped Trust
@@ -65,6 +65,7 @@ typedef struct {
     // over another: a wrong link is undone by going back to them.
     uint8_t  own_scenes;
     uint8_t  excess;          // of the count this record took over, what was not the old one's own
+    bool     missed;          // counted in dc_state_t.unreported
     uint32_t own_first_ms;
 } dc_dev_t;
 
@@ -151,8 +152,9 @@ typedef struct {
     uint32_t  peer_ttl_ms;    // how long a peer report stays live (set by dc_init)
 
     uint8_t   report_left;    // dc_report: how many may go out now
+    uint8_t   report_turn;    // counts them: every second one is for a device without a tracker kind
     uint32_t  report_ms;      // and when one was last given back
-    uint32_t  unreported;     // followers since boot that were gone before their turn came
+    uint32_t  unreported;     // followers since boot that ended before their turn and were not reported since
 
     // External macro-location movement hint (e.g. LTE serving-cell handover from S3).
     bool      macro_move_hint;
@@ -165,7 +167,8 @@ bool dc_due_scene(const dc_state_t *s, uint32_t now_ms);
 void dc_scene_tick(dc_state_t *s, uint32_t now_ms);
 
 void     dc_score(dc_state_t *s, uint32_t now_ms);
-// Known trackers first, then those that stayed through most scenes: what counts must not be cut off.
+// A known tracker and a device of no known kind in turn, of each those that stayed through most scenes first:
+// a tracker kind is easily faked, and must not cut off the rest.
 int      dc_threats(const dc_state_t *s, dc_threat_t *out, int max);
 uint32_t dc_threat_count(const dc_state_t *s);
 

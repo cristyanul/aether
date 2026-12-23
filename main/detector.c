@@ -396,10 +396,17 @@ void detector_start(void)
     dc_init(&s_state);
     s_save = xSemaphoreCreateMutex();
     s_lock = xSemaphoreCreateMutex();
-    if (s_save && s_lock) allow_load();
+    if (!s_save || !s_lock) {   // neither: every other call checks s_lock alone
+        if (s_save) vSemaphoreDelete(s_save);
+        if (s_lock) vSemaphoreDelete(s_lock);
+        s_save = s_lock = NULL;
+        ESP_LOGE(TAG, "alloc failed");
+        return;
+    }
+    allow_load();
     journal_load();
     s_queue = xQueueCreate(32, sizeof(dc_sighting_t));
-    if (!s_save || !s_lock || !s_queue) { ESP_LOGE(TAG, "alloc failed"); return; }
+    if (!s_queue) { ESP_LOGE(TAG, "alloc failed"); return; }
     s_state.scene_started_ms = now_ms();
     dc_begin_safe(&s_state, now_ms(), SAFE_WINDOW_MS, false); // learn at boot, for this session only
     xTaskCreate(detector_task, "aether_det", 5120, NULL, 4, NULL);

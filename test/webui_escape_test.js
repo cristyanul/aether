@@ -56,7 +56,7 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../webui/app.js'), 'utf8')
         assert(!/<img/i.test(html), id + ' has raw markup');
     }
     const events = els['event-log-table'].innerHTML;
-    assert(events.includes('4 more followers were not logged (too many at once)'));
+    assert(events.includes('4 devices were flagged as followers since the last start, but stopped being flagged before'));
     assert(events.includes('7 more drone sightings were not logged (too many at once)'));
     assert(events.includes('2 more fake access points were not logged (too many at once)'));
 

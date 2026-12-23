@@ -208,10 +208,26 @@ static void unlink_heirs(dc_state_t *s, dc_dev_t *o)
     o->superseded = false;
 }
 
+// "Following" means a device stays with you as your surroundings change — not
+// merely that it has been in range for a while. A stationary device (yours or a
+// neighbour's) sitting near a fixed location racks up duration without ever
+// tracking you, so we require survived scene transitions and never a raw
+// elapsed duration. No movement in the environment => nothing can be a follower.
+static bool persistent(const dc_state_t *s, const dc_dev_t *d)
+{
+    return d->scenes_survived >= s->persist_scenes;
+}
+
 static void end_threat(dc_state_t *s, dc_dev_t *d)
 {
-    if ((d->flags & (DC_F_THREAT | DC_F_REPORTED)) == DC_F_THREAT) s->unreported++;
-    d->flags &= (uint8_t)~(DC_F_THREAT | DC_F_REPORTED);
+    bool trusted = d->flags & DC_F_ALLOW;
+    if ((d->flags & (DC_F_THREAT | DC_F_REPORTED)) == DC_F_THREAT && !trusted && !d->missed) {
+        s->unreported++;
+        d->missed = true;
+    }
+    d->flags &= (uint8_t)~DC_F_THREAT;
+    // One whose level only goes up and down must not take a turn each time it comes back.
+    if (trusted || !persistent(s, d)) d->flags &= (uint8_t)~DC_F_REPORTED;
 }
 
 void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
@@ -424,16 +440,6 @@ void dc_begin_safe(dc_state_t *s, uint32_t now_ms, uint32_t dur_ms, bool keep)
     memset(s->kind_sep_survived, 0, sizeof(s->kind_sep_survived));
 }
 
-// "Following" means a device stays with you as your surroundings change — not
-// merely that it has been in range for a while. A stationary device (yours or a
-// neighbour's) sitting near a fixed location racks up duration without ever
-// tracking you, so we require survived scene transitions and never a raw
-// elapsed duration. No movement in the environment => nothing can be a follower.
-static bool persistent(const dc_state_t *s, const dc_dev_t *d)
-{
-    return d->scenes_survived >= s->persist_scenes;
-}
-
 void dc_score(dc_state_t *s, uint32_t now_ms)
 {
     peer_prune(s, now_ms);
@@ -483,22 +489,33 @@ uint32_t dc_threat_count(const dc_state_t *s)
 // Is a more important than b? A total order, the slot decides between equals.
 static bool matters_more(const dc_dev_t *a, const dc_dev_t *b)
 {
-    bool ta = a->tracker_kind != DC_TRK_NONE, tb = b->tracker_kind != DC_TRK_NONE;
-    if (ta != tb) return ta;
     if (a->scenes_survived != b->scenes_survived) return a->scenes_survived > b->scenes_survived;
     return a < b;
 }
 
 // The most important follower after `last` (NULL: of all), with none of the `skip` flags. NULL: no more.
-static const dc_dev_t *next_threat(const dc_state_t *s, const dc_dev_t *last, uint8_t skip)
+static const dc_dev_t *next_of(const dc_state_t *s, bool tracker, const dc_dev_t *last, uint8_t skip)
 {
     const dc_dev_t *best = NULL;
     for (int i = 0; i < s->ndev; i++) {
         const dc_dev_t *d = &s->dev[i];
-        if (!(d->flags & DC_F_THREAT) || (d->flags & skip) || (last && !matters_more(last, d))) continue;
+        if (!(d->flags & DC_F_THREAT) || (d->flags & skip) || (d->tracker_kind != DC_TRK_NONE) != tracker ||
+            (last && !matters_more(last, d))) continue;
         if (!best || matters_more(d, best)) best = d;
     }
     return best;
+}
+
+// The follower for this turn: trackers have the even ones, the others the odd ones, and an empty side gives its
+// turn away. last[]: per side the one before it, updated here.
+static const dc_dev_t *next_threat(const dc_state_t *s, const dc_dev_t *last[2], uint8_t turn, uint8_t skip)
+{
+    for (int k = 0; k < 2; k++) {
+        int side = (turn + k) % 2;
+        const dc_dev_t *d = next_of(s, side == 0, last[side], skip);
+        if (d) return last[side] = d;
+    }
+    return NULL;
 }
 
 static uint16_t minutes_of(const dc_dev_t *d)
@@ -518,7 +535,8 @@ static dc_threat_t threat_of(const dc_state_t *s, const dc_dev_t *d)
 int dc_threats(const dc_state_t *s, dc_threat_t *out, int max)
 {
     int n = 0;
-    for (const dc_dev_t *d = NULL; n < max && (d = next_threat(s, d, 0)); ) out[n++] = threat_of(s, d);
+    const dc_dev_t *last[2] = { NULL, NULL };
+    for (const dc_dev_t *d; n < max && (d = next_threat(s, last, (uint8_t)n, 0)); ) out[n++] = threat_of(s, d);
     return n;
 }
 
@@ -533,9 +551,16 @@ int dc_report(dc_state_t *s, uint32_t now_ms, dc_threat_t *out, int max)
         s->report_ms += back * DC_REPORT_MS;
     }
     int n = 0;
-    for (const dc_dev_t *d; n < max && s->report_left && (d = next_threat(s, NULL, DC_F_REPORTED)); n++) {
+    const dc_dev_t *last[2] = { NULL, NULL };
+    for (const dc_dev_t *d; n < max && s->report_left && (d = next_threat(s, last, s->report_turn, DC_F_REPORTED)); n++) {
         out[n] = threat_of(s, d);
-        s->dev[d - s->dev].flags |= DC_F_REPORTED;
+        dc_dev_t *w = &s->dev[d - s->dev];
+        w->flags |= DC_F_REPORTED;
+        if (w->missed) {                       // it came back, and is reported after all
+            w->missed = false;
+            s->unreported--;
+        }
+        s->report_turn++;
         s->report_left--;
     }
     return n;
@@ -552,7 +577,10 @@ static dc_radar_t radar_of(const dc_dev_t *d, uint8_t category)
 int dc_radar(const dc_state_t *s, dc_radar_t *out, int max)
 {
     int n = 0;
-    for (const dc_dev_t *d = NULL; n < max && (d = next_threat(s, d, 0)); ) out[n++] = radar_of(d, DC_CAT_THREAT);
+    const dc_dev_t *last[2] = { NULL, NULL };
+    for (const dc_dev_t *d; n < max && (d = next_threat(s, last, (uint8_t)n, 0)); ) {
+        out[n++] = radar_of(d, DC_CAT_THREAT);
+    }
     // Peer-reported threats not matched to a local device: show as their own
     // category so the user sees "another node flagged this nearby".
     for (int i = 0; i < s->npeer && n < max; i++) {

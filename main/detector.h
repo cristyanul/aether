@@ -21,7 +21,7 @@ void     detector_start(void);
 void     detector_report_sighting(const dc_sighting_t *s); // safe from task ctx
 int      detector_threats(dc_threat_t *out, int max);
 uint32_t detector_threat_count(void);
-uint32_t detector_unreported(void);   // followers since boot that were gone before they could be logged
+uint32_t detector_unreported(void);   // followers since boot that ended before their turn in the log
 int      detector_radar(dc_radar_t *out, int max);
 int      detector_allowlist(uint8_t (*out)[6], int max);
 int      detector_kind_alerts(dc_kind_alert_t *out, int max);
