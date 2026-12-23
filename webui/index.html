@@ -14,6 +14,11 @@
             <div class="status-badge" id="conn-status">Connected</div>
         </header>
 
+        <div class="paused-notice" role="status">
+            <span id="paused-text">Aether is not sensing while this page is open, and cannot see jamming. The S3 keeps scanning.</span>
+            <button type="button" class="btn" id="btn-close">Close and resume sensing</button>
+        </div>
+
         <div class="posture-bar" role="group" aria-label="Operating Posture">
             <button type="button" class="posture-btn" data-posture="0">Silent Sensor</button>
             <button type="button" class="posture-btn" data-posture="1">Reactive Cloak</button>
@@ -226,7 +231,7 @@
                 <div class="stat-row"><span>Thread frames</span><span class="stat-value" id="stat-thread">0/s</span></div>
                 <div class="stat-row"><span>Wi-Fi probes</span><span class="stat-value" id="stat-wifi">0/s</span></div>
                 <div class="stat-row"><span>AWDL (AirDrop)</span><span class="stat-value" id="stat-awdl">0/s</span></div>
-                <div class="stat-row"><span>RF Jam Detect</span><span id="jam-status" class="jam-status-clear">Clear</span></div>
+                <div class="stat-row"><span>RF Jam Detect</span><span id="jam-status">Paused</span></div>
                 <div class="stat-row"><span>RF Mode</span><span class="stat-value" id="stat-airtime">normal</span></div>
                 <div class="stat-row"><span>Swarm Intel RX</span><span class="stat-value" id="stat-swarm-intel">0</span></div>
 
@@ -251,6 +256,7 @@
                 <div id="blip-detail" class="blip-detail" style="display:none;"></div>
                 <p id="allow-note" role="status" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;min-height:1em;"></p>
                 <button id="btn-safe" class="btn" style="margin-top:1rem;">I'm safe — learn surroundings</button>
+                <p id="safe-note" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;"></p>
                 <details class="trusted-box">
                     <summary>Trusted devices (<span id="trusted-count">0</span>)</summary>
                     <ul id="trusted-list" class="trusted-list"></ul>

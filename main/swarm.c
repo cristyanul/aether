@@ -157,16 +157,9 @@ static void swarm_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *d
     }
 }
 
-// Initialize ESP-NOW once at boot, regardless of the current swarm_enabled
-// setting. The transport is cheap to keep up and idle; swarm_broadcast_persona /
-// swarm_recv_cb gate on swarm_enabled, so the toggle works live from the web UI
-// without a reboot. Requires Wi-Fi to already be started.
-void swarm_init(void)
+// What lasts from boot: the boot counter and the queues.
+static void prepare(void)
 {
-    if (s_swarm_queue != NULL) {
-        return; // already initialized
-    }
-
     load_boot_id();
     // The compile-time default fleet key is public (it's in the open-source repo),
     // so a fleet still on it can be impersonated by anyone who read the source.
@@ -180,30 +173,45 @@ void swarm_init(void)
     s_swarm_queue = xQueueCreate(20, sizeof(swarm_persona_t));
     s_threat_queue = xQueueCreate(10, sizeof(swarm_threat_t));
     s_intel_queue = xQueueCreate(12, sizeof(swarm_intel_t));
+}
+
+// ESP-NOW comes up regardless of the current swarm_enabled setting. The transport is
+// cheap to keep up and idle; swarm_broadcast_persona / swarm_recv_cb gate on
+// swarm_enabled, so the toggle works live from the web UI without a reboot.
+void swarm_init(void)
+{
+    static bool prepared = false;
+    if (!prepared) {
+        prepared = true;
+        prepare();
+    }
     if (!s_swarm_queue || !s_threat_queue || !s_intel_queue) {
-        ESP_LOGE(TAG, "swarm queue alloc failed");
+        ESP_LOGE(TAG, "swarm queue alloc failed; swarm off");
         return;
     }
-
-    esp_err_t err = esp_now_init();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_now_init failed: %d", err);
-        vQueueDelete(s_swarm_queue);
-        s_swarm_queue = NULL;
-        return;
-    }
-
-    ESP_ERROR_CHECK(esp_now_register_recv_cb(swarm_recv_cb));
 
     esp_now_peer_info_t peer_info = {0};
     memcpy(peer_info.peer_addr, broadcast_mac, 6);
     peer_info.channel = 0;      // send on the current channel; we park on
     peer_info.ifidx   = WIFI_IF_STA; // SWARM_CHANNEL during the rendezvous window
     peer_info.encrypt = false;  // broadcast can't be encrypted; HMAC auth instead
-    ESP_ERROR_CHECK(esp_now_add_peer(&peer_info));
+
+    esp_err_t err = esp_now_init();
+    if (err == ESP_OK) err = esp_now_register_recv_cb(swarm_recv_cb);
+    if (err == ESP_OK) err = esp_now_add_peer(&peer_info);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "ESP-NOW failed: %s; swarm off", esp_err_to_name(err));
+        swarm_transport_stop();
+        return;
+    }
 
     ESP_LOGI(TAG, "Swarm ESP-NOW ready on Wi-Fi STA (rendezvous ch %d, active when enabled)",
              SWARM_CHANNEL);
+}
+
+void swarm_transport_stop(void)
+{
+    (void)esp_now_deinit();   // fails only when it is not up
 }
 
 // Every broadcast leaves through here: Silent posture transmits nothing on its own.

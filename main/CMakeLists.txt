@@ -12,6 +12,7 @@ idf_component_register(
         "decoys_thread.c"
         "profiles.c"
         "maintenance.c"
+        "storage.c"
         "web_core.c"
         "swarm.c"
         "detect_core.c"
@@ -53,4 +54,15 @@ if(CONFIG_SOC_IEEE802154_SUPPORTED)
     idf_component_optional_requires(PRIVATE ieee802154)
 endif()
 
-littlefs_create_partition_image(ui ../webui FLASH_IN_PROJECT)
+# The web page is part of the app, so an update cannot leave the two out of step. Gzipped here with no time
+# stamp, so the same source gives the same bytes.
+idf_build_get_property(python PYTHON)
+foreach(name index.html app.css app.js)
+    set(src ${CMAKE_CURRENT_SOURCE_DIR}/../webui/${name})
+    set(gz ${CMAKE_CURRENT_BINARY_DIR}/${name}.gz)
+    add_custom_command(OUTPUT ${gz}
+        COMMAND ${python} -c "import gzip,sys; open(sys.argv[2],'wb').write(gzip.compress(open(sys.argv[1],'rb').read(),9,mtime=0))" ${src} ${gz}
+        DEPENDS ${src}
+        VERBATIM)
+    target_add_binary_data(${COMPONENT_LIB} ${gz} BINARY)
+endforeach()

@@ -3,6 +3,7 @@ let lastDrones = [];
 let lastCells = [];
 let specHistory = [];
 let userPos = null;
+let closed = false;   // the device has left: nothing more to ask it
 
 // Text from radio, UART or another node: safe in HTML and XML text and attributes.
 function esc(s) {
@@ -32,6 +33,7 @@ function syncDeviceClock() {
 }
 
 function connectWs() {
+    if (closed) return;
     try {
         const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
         const ws = new WebSocket(proto + location.host + '/api/ws');
@@ -64,7 +66,7 @@ document.addEventListener('DOMContentLoaded', () => {
     (async function pollLoop() {
         await fetchConfig();
         let tick = 0;
-        for (;;) {
+        while (!closed) {
             await fetchStatus();
             await fetchRadar();
             await fetchWorld();
@@ -92,13 +94,11 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn-export-kml')?.addEventListener('click', exportKml);
     document.getElementById('btn-export-wigle')?.addEventListener('click', exportWigleCsv);
     document.getElementById('btn-export-cot')?.addEventListener('click', exportTakCot);
-    document.getElementById('btn-safe').addEventListener('click', async (e) => {
-        const b = e.target;
+    document.getElementById('btn-safe').addEventListener('click', async () => {
         await fetch('/api/safe', { method: 'POST' });
-        const orig = b.textContent;
-        b.textContent = 'Learning ~3 min…';
-        setTimeout(() => { b.textContent = orig; }, 4000);
+        await fetchStatus();   // the button shows what the device says it is learning
     });
+    document.getElementById('btn-close').addEventListener('click', closePage);
 
     document.getElementById('config-form').addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -192,17 +192,53 @@ document.addEventListener('DOMContentLoaded', () => {
             btn.disabled = false;
         };
         const started = Date.now();
+        let sent = false;
+        xhr.upload.onload = () => { sent = true; };
         xhr.onerror = () => {
-            // The device gives an upload 180 s; its answer can be lost when it closes mid-upload.
-            status.innerText = Date.now() - started >= 180000
+            // The device gives an upload 180 s; its answer can be lost when it closes mid-upload. A file
+            // that was sent in full may well be installed.
+            status.innerText = !sent && Date.now() - started >= 180000
                 ? 'The upload was too slow. Move closer to Aether and try again; the old version is still installed.'
-                : 'Connection lost before the device answered. If the version below has not changed after a minute, try again closer to Aether.';
+                : 'Connection lost before the device answered. Wait a minute, press BOOT on Aether to open this page again, reconnect, and check the version below.';
             btn.disabled = false;
         };
         status.innerText = 'Uploading ' + file.name + ' (' + (file.size / 1024).toFixed(0) + ' KB)...';
         xhr.send(file);
     });
 });
+
+async function closePage() {
+    const btn = document.getElementById('btn-close');
+    const text = document.getElementById('paused-text');
+    btn.disabled = true;
+    try {
+        const res = await fetch('/api/close', { method: 'POST' });
+        if (!res.ok) throw new Error(res.status);
+    } catch (e) {
+        text.textContent = 'No answer from Aether. If it has not left this page, press BOOT on the device.';
+        btn.disabled = false;
+        return;
+    }
+    closed = true;
+    text.textContent = 'Closed. Press BOOT on the device to open this page again.';
+    btn.style.display = 'none';
+    document.getElementById('conn-status').className = 'status-badge offline';
+    document.getElementById('conn-status').innerText = 'Closed';
+}
+
+// Learning as the device reports it: devices for a fixed time, towers until a full scan.
+function showLearning(st) {
+    const left = st.learn_s || 0;
+    // Without the S3 the tower window cannot close, and "I'm safe" opens none.
+    const towers = st.learn_towers && st.sentinel_connected;
+    document.getElementById('btn-safe').textContent = left
+        ? 'Learning devices, ' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') + ' left'
+        : towers ? 'Learning towers, waiting for the first full scan' : "I'm safe — learn surroundings";
+    document.getElementById('safe-note').textContent = [
+        left ? 'Aether hears no devices while this page is open: close it before the time runs out.' : '',
+        st.sentinel_connected ? '' : 'S3 not connected: "I\'m safe" learns no towers.'
+    ].filter(Boolean).join(' ');
+}
 
 async function fetchConfig() {
     try {
@@ -281,6 +317,7 @@ async function fetchStatus() {
     try {
         const res = await fetch('/api/status');
         const st = await res.json();
+        if (closed) return;
         document.getElementById('stat-uptime').innerText = st.uptime + 's';
         document.getElementById('stat-heap').innerText = (st.free_heap / 1024).toFixed(1) + ' KB';
         document.getElementById('stat-ble').innerText = (st.ble_rate ?? 0) + '/s';
@@ -297,20 +334,11 @@ async function fetchStatus() {
         const n = st.threats || 0;
         badge.textContent = n;
         badge.className = n > 0 ? 'badge-alert' : 'badge-zero';
+        // Nothing is judged while the page is served: only what was up when it opened.
         const jamEl = document.getElementById('jam-status');
-        if (jamEl) {
-            if (st.jam_active) {
-                // 802.15.4 and SDR report dBm; a Wi-Fi attack reports a frame-flood rate.
-                const intensity = [];
-                if (st.jam_band & 6) intensity.push((st.jam_peak ?? '?') + ' dBm');
-                if (st.jam_band & 1) intensity.push((st.jam_rate ?? 0) + '/s');
-                jamEl.textContent = 'JAMMED · ' + jamBand(st.jam_band) + ' · ' + intensity.join(' · ') + ' · ' + (st.jam_dur ?? 0) + 's';
-                jamEl.className = 'jam-status-alert';
-            } else {
-                jamEl.textContent = 'Clear';
-                jamEl.className = 'jam-status-clear';
-            }
-        }
+        jamEl.textContent = st.jam_at_open ? 'Jamming was detected when this page was opened' : 'Paused';
+        jamEl.className = st.jam_at_open ? 'jam-status-alert' : '';
+        showLearning(st);
         const warn = document.getElementById('swarm-key-warning');
         if (warn) warn.style.display = st.swarm_default_key ? '' : 'none';
         const apWarn = document.getElementById('ap-open-warning');
@@ -319,6 +347,7 @@ async function fetchStatus() {
         document.getElementById('conn-status').className = 'status-badge';
         document.getElementById('conn-status').innerText = 'Connected';
     } catch (e) {
+        if (closed) return;
         document.getElementById('conn-status').className = 'status-badge offline';
         document.getElementById('conn-status').innerText = 'Disconnected';
     }

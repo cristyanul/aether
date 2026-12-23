@@ -53,6 +53,7 @@ int  sentinel_get_cells(lte_cell_rec_t *out, int max);
 bool sentinel_get_spec(sentinel_spec_t *out);
 bool sentinel_lte_anomaly(void);
 void sentinel_begin_safe(void);
+bool sentinel_lte_learning(void);     // the tower learning window is open
 void sentinel_region_changed(void);   // the S3 will scan other LTE bands
 bool sentinel_send_cmd(const char *cmd, const char *arg);
 void sentinel_sync_posture(uint8_t posture, bool allow_tx, bool s3_tx_en);

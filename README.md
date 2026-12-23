@@ -87,8 +87,7 @@ python3 -m esptool --chip esp32c6 -p /dev/cu.usbmodem2101 -b 460800 \
   0x0 build/bootloader/bootloader.bin \
   0x8000 build/partition_table/partition-table.bin \
   0xf000 build/ota_data_initial.bin \
-  0x20000 build/aether.bin \
-  0x380000 build/ui.bin
+  0x20000 build/aether.bin
 ```
 
 ### XIAO ESP32S3 SDR Sentinel (`espressif/idf:v6.1.1`)

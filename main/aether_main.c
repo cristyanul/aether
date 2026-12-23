@@ -7,7 +7,7 @@
 //
 // Pressing BOOT (GPIO9) toggles the maintenance Web UI (SoftAP + HTTP config /
 // OTA) on and off live, WITHOUT rebooting — the decoys keep running underneath
-// it. Note: with Wi-Fi up, all three radios share the single RF front-end via
+// it. The page can also close itself. Note: with Wi-Fi up, all three radios share the single RF front-end via
 // IDF software coexistence; disabling the Wi-Fi decoys stops the probe flood
 // and returns the airtime budget to BLE / 802.15.4.
 
@@ -34,6 +34,7 @@
 #include "sniff_wifi.h"
 #include "pcap_capture.h"
 #include "events.h"
+#include "storage.h"
 #include "airtime_arb.h"
 #include "sentinel_uart.h"
 #include "world_sensor.h"
@@ -122,6 +123,7 @@ void app_main(void)
     // each enable toggle in the web UI takes effect live (no reboot). When
     // disabled an engine idles cheaply; BLE stops advertising and 802.15.4
     // powers its radio down, while Wi-Fi parks its probe flood.
+    storage_init();   // the event files, from the first event on
     events_start();   // forensic timeline; ready before the producers below record into it
     pcap_capture_init();
     decoys_ble_start();
@@ -141,13 +143,16 @@ void app_main(void)
     bool ui_active = false;
     bool ps_active = false;
     uint32_t last_maint_log = 0;
+    uint32_t ui_failed_at = 0;   // nonzero while the LED shows that the web UI did not start
     for (;;) {
-        if (button_pressed()) {
+        // The page's close button does exactly what the BOOT button does.
+        if ((ui_active && webui_close_requested()) || button_pressed()) {
             ui_active = !ui_active;
             if (ui_active) {
                 if (ps_active) { esp_wifi_set_ps(WIFI_PS_NONE); ps_active = false; }
                 ui_active = webui_start();
                 status_led_set(ui_active ? LED_STATE_MAINTENANCE : LED_STATE_RUNNING);
+                ui_failed_at = ui_active ? 0 : esp_log_timestamp() | 1;
                 last_maint_log = 0;
             } else {
                 webui_stop();
@@ -189,6 +194,8 @@ void app_main(void)
             // Jam (active spectrum attack) takes visual priority over a follower alert.
             if (jam)        st = LED_STATE_JAM;
             else if (alert) st = LED_STATE_ALERT;
+            if (ui_failed_at && esp_log_timestamp() - ui_failed_at >= 2000) ui_failed_at = 0;
+            if (ui_failed_at) st = LED_STATE_ERROR;
             status_led_set(st);
 
             bool want_ps = c.sentry_mode && !jam && !alert;

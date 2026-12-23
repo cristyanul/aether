@@ -22,10 +22,14 @@ static const char *TAG = "aether-jam";
 #define LOG_KEY "jlog"
 #define BOOT_KEY "jboot"
 #define JLOG_CAP 16
+// After a pause, the seconds of samples a standing alarm gets before it is judged again: energy alone
+// needs 60 hot seconds to show a jam (jam_core.c), with decoding 12.
+#define JAM_RESUME_SECS 60
 
 static jam_state_t       s_state;
 static SemaphoreHandle_t s_lock;
 static volatile bool     s_wifi_trip;   // mirror for the lock-free ED cadence reader
+static volatile bool     s_paused;
 
 typedef struct { uint8_t count; uint8_t head; jam_event_t e[JLOG_CAP]; } jlog_t;
 static jlog_t   s_log;
@@ -59,6 +63,7 @@ static void journal_append(const jam_status_t *st, uint32_t uptime_ms)
 }
 
 bool jam_detect_wifi_trip(void) { return s_wifi_trip; }
+void jam_detect_set_paused(bool paused) { s_paused = paused; }
 
 void jam_detect_feed_sdr(const jam_sdr_sample_t *sample)
 {
@@ -120,12 +125,20 @@ static void jam_task(void *arg)
     bool abnormal_logged = false;
     static jam_log_t log;
     jam_status_t episode_st = {0};   // latest status of the in-progress episode
+    int resume_secs = 0;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
         // Drained even while off, so nothing counted then reaches the first tick after it.
         jam_wifi_sample_t w; jam_ed_sample_t e;
         sniff_wifi_drain_health(&w);
         decoys_154_drain_ed(&e);
+
+        // Nothing is measured while paused: ten silent seconds would read, and be logged, as a jam that ended.
+        if (s_paused) {
+            s_wifi_trip = false;
+            resume_secs = JAM_RESUME_SECS;
+            continue;
+        }
 
         const aether_cfg_t *cfg = config_get();
         if (!cfg->jam_detect_enabled) {
@@ -147,7 +160,12 @@ static void jam_task(void *arg)
         uint32_t t = now_ms();
         jam_feed_wifi(&s_state, &w, t);
         jam_feed_ed(&s_state, &e, t);
-        jam_tick(&s_state, t);
+        if (resume_secs && jam_active(&s_state)) {
+            resume_secs--;
+        } else {
+            resume_secs = 0;
+            jam_tick(&s_state, t);
+        }
         s_wifi_trip = jam_wifi_trip(&s_state);
         bool now_jammed = jam_active(&s_state);
         jam_status_t st; jam_get_status(&s_state, &st);

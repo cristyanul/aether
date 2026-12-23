@@ -252,6 +252,14 @@ void detector_begin_safe(void)
     }
 }
 
+uint32_t detector_learn_left_s(void)
+{
+    if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return 0;
+    int32_t left = (int32_t)(s_state.safe_until_ms - now_ms());
+    xSemaphoreGive(s_lock);
+    return left > 0 ? ((uint32_t)left + 999u) / 1000u : 0;
+}
+
 static void detector_task(void *arg)
 {
     dc_sighting_t sg;

@@ -1215,6 +1215,31 @@ static void test_only_a_flat_band_is_loud(void) {
     }
 }
 
+// The web page pauses sensing (jam_detect.c): nothing is fed or ticked meanwhile, and after it a standing
+// alarm is fed for 60 s before it is judged again. A jam that goes on must not read as ended, also where
+// decoding says nothing and only 60 hot seconds in a row show it.
+static void test_alarm_outlasts_the_web_page(void) {
+    jam_state_t s; jam_init(&s);
+    jam_begin_safe(&s, 0, 5000);
+    uint32_t t = 0;
+    for (; t < 5000; t += 1000) {
+        jam_ed_sample_t e = esamp(15, -90, 1, 0, 5);
+        jam_feed_ed(&s, &e, t); jam_tick(&s, t);
+    }
+    t = feed_154_jam(&s, t, 90);
+    CHECK(jam_active(&s));
+    t += 600000;
+    for (int i = 0; i < 60; i++, t += 1000) {
+        jam_wifi_sample_t w = wsamp(0, 0);
+        jam_ed_sample_t   e = esamp(15, -60, 1, 30, 0);
+        jam_feed_wifi(&s, &w, t); jam_feed_ed(&s, &e, t);
+    }
+    t = feed_154_jam(&s, t, 30);
+    CHECK(jam_active(&s));
+    feed_healthy(&s, t, 10);
+    CHECK(!jam_active(&s));
+}
+
 int main(void) {
     test_healthy_wifi_never_alarms();
     test_microwave_never_alarms();
@@ -1266,6 +1291,7 @@ int main(void) {
     test_flood_threshold_no_u16_truncation();
     test_status_reports_band_peak_and_duration();
     test_only_2g4_sweeps_count();
+    test_alarm_outlasts_the_web_page();
     if (g_fail) { printf("%d FAILED\n", g_fail); return 1; }
     printf("OK\n");
     return 0;

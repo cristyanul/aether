@@ -96,6 +96,21 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../webui/app.js'), 'utf8')
     assert.strictEqual(page.csvCell('\t-x'), '"\'-x"');
     assert.strictEqual(page.csvCell(-60), -60);   // numbers stay numbers
 
+    // The page is only served while sensing is paused: the jam row holds what was up when it opened.
+    const status = async st => { api['/api/status'] = st; await page.fetchStatus(); };
+    await status({ jam_active: 1, jam_at_open: 1, learn_s: 161, learn_towers: 1, sentinel_connected: 1 });
+    assert.strictEqual(els['jam-status'].textContent, 'Jamming was detected when this page was opened');
+    assert.strictEqual(els['btn-safe'].textContent, 'Learning devices, 2:41 left');
+    assert(els['safe-note'].textContent.includes('hears no devices while this page is open'));
+    await status({ jam_at_open: 0, learn_s: 0, learn_towers: 1, sentinel_connected: 1 });
+    assert.strictEqual(els['jam-status'].textContent, 'Paused');
+    assert.strictEqual(els['btn-safe'].textContent, 'Learning towers, waiting for the first full scan');
+    assert.strictEqual(els['safe-note'].textContent, '');
+    // Without the S3 the tower window never closes: it must not be shown as running.
+    await status({ learn_s: 0, learn_towers: 1, sentinel_connected: 0 });
+    assert.strictEqual(els['btn-safe'].textContent, 'I\'m safe — learn surroundings');
+    assert.strictEqual(els['safe-note'].textContent, 'S3 not connected: "I\'m safe" learns no towers.');
+
     assert.strictEqual(page.jamBand(1), 'Wi-Fi flood or deauth');
     assert.strictEqual(page.jamBand(2), '802.15.4');
     assert.strictEqual(page.jamBand(4), 'SDR');

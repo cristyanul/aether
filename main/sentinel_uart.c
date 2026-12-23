@@ -310,6 +310,14 @@ void sentinel_begin_safe(void)
     }
 }
 
+bool sentinel_lte_learning(void)
+{
+    if (!s_lock || xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) != pdTRUE) return false;
+    bool learning = s_lte.learning;
+    xSemaphoreGive(s_lock);
+    return learning;
+}
+
 bool sentinel_is_own_decoy(const uint8_t addr[6])
 {
     portENTER_CRITICAL(&s_decoy_mux);

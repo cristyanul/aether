@@ -1,5 +1,5 @@
 // Web UI: Wi-Fi SoftAP + HTTP server for live config editing and OTA firmware
-// upload, served from a LittleFS partition. Toggled on/off at runtime via the
+// upload, the page built into the app image. Toggled on/off at runtime via the
 // BOOT button (webui_start / webui_stop) WITHOUT rebooting — the BLE / 802.15.4
 // / Wi-Fi decoys keep running underneath. Bringing the UI up switches Wi-Fi to
 // AP+STA and raises the SoftAP; taking it down returns Wi-Fi to STA-only.
@@ -17,7 +17,6 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
-#include "esp_now.h"
 #if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
 #include "esp_coexist.h"
 #endif
@@ -25,7 +24,6 @@
 #include "esp_ota_ops.h"
 #include "esp_app_format.h"
 #include "esp_app_desc.h"
-#include "esp_littlefs.h"
 #include "cJSON.h"
 
 #include "config.h"
@@ -60,6 +58,10 @@ static int64_t s_epoch_offset_s = 0;
 #define BODY_DEADLINE_MS  10000u
 #define OTA_DEADLINE_MS  180000u
 #define OTA_REFUSED_READ_MS 30000u
+
+static volatile bool s_close_requested;
+// Whether a jam alarm was up when the page was opened: while it is served, Aether cannot tell.
+static bool s_jam_at_open;
 
 // For the large replies, too big for the stack. Only the server task runs handlers, so one is enough.
 static char s_resp[4096];
@@ -151,43 +153,6 @@ static int recv_body(httpd_req_t *req, char *buf, size_t maxlen)
     return (int)total;
 }
 
-static esp_err_t serve_file(httpd_req_t *req, const char *filepath, const char *content_type) {
-    FILE *f = fopen(filepath, "rb");
-    if (!f) {
-        ESP_LOGE(TAG, "Failed to open file: %s", filepath);
-        return httpd_resp_send_404(req);
-    }
-    httpd_resp_set_type(req, content_type);
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    if (fseek(f, 0, SEEK_END) == 0) {
-        long sz = ftell(f);
-        if (sz > 0 && sz <= 32768 && fseek(f, 0, SEEK_SET) == 0) {
-            char *buf = malloc((size_t)sz);
-            if (buf) {
-                size_t got = fread(buf, 1, (size_t)sz, f);
-                fclose(f);
-                esp_err_t err = httpd_resp_send(req, buf, (ssize_t)got);
-                free(buf);
-                return err;
-            }
-        }
-        fseek(f, 0, SEEK_SET);
-    }
-    char chunk[1024];
-    size_t chunksize;
-    do {
-        chunksize = fread(chunk, 1, sizeof(chunk), f);
-        if (chunksize > 0) {
-            if (httpd_resp_send_chunk(req, chunk, chunksize) != ESP_OK) {
-                fclose(f);
-                return ESP_FAIL;
-            }
-        }
-    } while (chunksize != 0);
-    fclose(f);
-    return httpd_resp_send_chunk(req, NULL, 0); // End of stream
-}
-
 // --------------------------------------------------------------- JSON helpers
 static int hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -223,13 +188,29 @@ static esp_err_t save_failed(httpd_req_t *req) {
     httpd_resp_set_status(req, "500 Internal Server Error");
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req,
-        "{\"status\":\"In use now, but not saved: these settings are lost at the next restart.\"}");
+        "{\"status\":\"Not saved: these settings can be lost at the next restart.\"}");
 }
 
 // ------------------------------------------------------------------- handlers
-static esp_err_t index_get(httpd_req_t *req) { return serve_file(req, "/littlefs/index.html", "text/html"); }
-static esp_err_t css_get(httpd_req_t *req)   { return serve_file(req, "/littlefs/app.css", "text/css"); }
-static esp_err_t js_get(httpd_req_t *req)    { return serve_file(req, "/littlefs/app.js", "application/javascript"); }
+// The page, gzipped into the app image by main/CMakeLists.txt.
+#define EMBEDDED(sym, file) \
+    extern const char sym##_start[] asm("_binary_" file "_start"); \
+    extern const char sym##_end[] asm("_binary_" file "_end")
+EMBEDDED(index_gz, "index_html_gz");
+EMBEDDED(css_gz, "app_css_gz");
+EMBEDDED(js_gz, "app_js_gz");
+
+static esp_err_t send_gz(httpd_req_t *req, const char *type, const char *start, const char *end)
+{
+    httpd_resp_set_type(req, type);
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, start, end - start);
+}
+
+static esp_err_t index_get(httpd_req_t *req) { return send_gz(req, "text/html", index_gz_start, index_gz_end); }
+static esp_err_t css_get(httpd_req_t *req)   { return send_gz(req, "text/css", css_gz_start, css_gz_end); }
+static esp_err_t js_get(httpd_req_t *req)    { return send_gz(req, "application/javascript", js_gz_start, js_gz_end); }
 
 static esp_err_t api_config_get(httpd_req_t *req) {
     aether_cfg_t c;
@@ -391,7 +372,7 @@ static esp_err_t api_config_post(httpd_req_t *req) {
 }
 
 static esp_err_t api_status_get(httpd_req_t *req) {
-    char buf[700];
+    char buf[768];
     uint32_t uptime = esp_log_timestamp() / 1000;
     int64_t epoch_s = s_epoch_offset_s > 0 ? (s_epoch_offset_s + (int64_t)uptime) : 0;
     uint32_t heap = esp_get_free_heap_size();
@@ -413,7 +394,8 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         "\"threats\":%lu,\"swarm_default_key\":%u,"
         "\"jam_active\":%u,\"jam_band\":%u,\"jam_peak\":%d,\"jam_rate\":%u,\"jam_dur\":%u,"
         "\"sentinel_connected\":%u,\"lte_anomaly\":%u,\"airtime_mode\":\"%s\","
-        "\"posture\":%u,\"drones\":%u,\"swarm_intel\":%lu,\"ap_open\":%u,\"version\":\"%s\"}",
+        "\"posture\":%u,\"drones\":%u,\"swarm_intel\":%lu,\"ap_open\":%u,\"version\":\"%s\","
+        "\"jam_at_open\":%u,\"learn_s\":%lu,\"learn_towers\":%u}",
         (unsigned long)uptime, (long long)epoch_s, (unsigned long)heap,
         (unsigned long)decoys_ble_rate(),
         (unsigned long)decoys_154_rate(),
@@ -427,7 +409,8 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         (unsigned)ss.connected, (unsigned)ss.lte_anomaly, airtime_mode_name(ab.mode),
         (unsigned)cfg.posture, (unsigned)drone_act,
         (unsigned long)swarm_peer_intel_count(), (unsigned)ap_is_open(),
-        esp_app_get_description()->version);
+        esp_app_get_description()->version,
+        (unsigned)s_jam_at_open, (unsigned long)detector_learn_left_s(), (unsigned)sentinel_lte_learning());
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
 }
@@ -438,6 +421,22 @@ static esp_err_t api_reboot_post(httpd_req_t *req) {
     vTaskDelay(pdMS_TO_TICKS(500));
     esp_restart();
     return ESP_OK;
+}
+
+// The main loop does the closing, as for the BOOT button. The wait lets the answer leave before Wi-Fi does.
+static esp_err_t api_close_post(httpd_req_t *req) {
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, "{\"status\":\"closing\"}");
+    vTaskDelay(pdMS_TO_TICKS(500));
+    s_close_requested = true;
+    return err;
+}
+
+bool webui_close_requested(void)
+{
+    if (!s_close_requested) return false;
+    s_close_requested = false;
+    return true;
 }
 
 // Bytes of image we must buffer before we can read the app descriptor:
@@ -567,7 +566,7 @@ static esp_err_t api_ota_post(httpd_req_t *req)
     // Require: no error, the full declared length, and a validated header.
     if (ok && received == total && header_ok &&
         esp_ota_end(h) == ESP_OK && esp_ota_set_boot_partition(part) == ESP_OK) {
-        httpd_resp_sendstr(req, "OK — rebooting into new firmware");
+        httpd_resp_sendstr(req, "OK — rebooting into new firmware. Press BOOT on Aether to open this page again.");
         ESP_LOGW(TAG, "OTA complete (%d bytes), rebooting", received);
         vTaskDelay(pdMS_TO_TICKS(800));
         esp_restart();
@@ -1121,7 +1120,7 @@ static void http_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.lru_purge_enable = true;
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 28; // default is 8; we register 23 and want headroom
+    cfg.max_uri_handlers = 28; // default is 8; we register 24 and want headroom
     cfg.send_wait_timeout = 10;
     cfg.recv_wait_timeout = 10;
     if (httpd_start(&srv, &cfg) != ESP_OK) {
@@ -1136,6 +1135,7 @@ static void http_start(void)
         { .uri = "/api/config", .method = HTTP_POST, .handler = api_config_post },
         { .uri = "/api/status", .method = HTTP_GET,  .handler = api_status_get },
         { .uri = "/api/reboot", .method = HTTP_POST, .handler = api_reboot_post },
+        { .uri = "/api/close",  .method = HTTP_POST, .handler = api_close_post },
         { .uri = "/api/ota",    .method = HTTP_POST, .handler = api_ota_post },
         { .uri = "/api/threats", .method = HTTP_GET,  .handler = api_threats_get },
         { .uri = "/api/allow",   .method = HTTP_POST, .handler = api_allow_post },
@@ -1164,25 +1164,6 @@ static void http_start(void)
     ESP_LOGW(TAG, "http server up with %d routes", (int)(sizeof(routes) / sizeof(routes[0])));
 }
 
-static void littlefs_mount_once(void)
-{
-    static bool mounted = false;
-    if (mounted) return;
-
-    esp_vfs_littlefs_conf_t conf = {
-        .base_path = "/littlefs",
-        .partition_label = "ui",
-        .format_if_mount_failed = false,
-        .dont_mount = false,
-    };
-    esp_err_t err = esp_vfs_littlefs_register(&conf);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "LittleFS mount failed: %s", esp_err_to_name(err));
-        return;
-    }
-    mounted = true;
-}
-
 // Wi-Fi back to STA and everything webui_start paused running again.
 static void back_to_sensing(void)
 {
@@ -1198,6 +1179,7 @@ static void back_to_sensing(void)
     decoys_154_set_paused(false);
     sniff_ble_start();
     world_sensor_set_frozen(false);
+    jam_detect_set_paused(false);
 }
 
 bool webui_start(void)
@@ -1205,7 +1187,10 @@ bool webui_start(void)
     if (srv != NULL) return true;
     ESP_LOGW(TAG, "Starting Web UI...");
 
-    littlefs_mount_once();
+    // Before anything stops: the page shows it, since no verdict is made while it is served.
+    s_jam_at_open = config_get()->jam_detect_enabled && jam_detect_alert();
+    jam_detect_set_paused(true);
+    s_close_requested = false;   // one that came in as BOOT closed the page must not close this one
 
     // Give the SoftAP uncontested RF on the C6's single 2.4 GHz radio.
     world_sensor_set_frozen(true);
@@ -1216,7 +1201,7 @@ bool webui_start(void)
     vTaskDelay(pdMS_TO_TICKS(250)); // let task_154 cleanly sleep & disable 802.15.4
 
     // Tear down ESP-NOW before stopping Wi-Fi, then start clean pure AP matching IDF example.
-    (void)esp_now_deinit();
+    swarm_transport_stop();
     ESP_ERROR_CHECK(esp_wifi_stop());
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
     if (!wifi_softap_start()) {
