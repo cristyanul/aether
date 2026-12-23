@@ -4,6 +4,7 @@ set(CELL_SCAN "${NOMODEM}/apps/cell_scan/main")
 idf_component_register(
     SRCS
         "main.c"
+        "lte_sched.c"
         "sdr_cfo.c"
         "sdr_spec.c"
         "sdr_tx.c"
@@ -39,6 +40,10 @@ set_source_files_properties(
     PROPERTIES COMPILE_OPTIONS "-O2;-ffast-math"
 )
 
+# scan.c prints two lines per call, and there are now hundreds of calls an hour: main.c drops those.
+set_source_files_properties("${CELL_SCAN}/scan.c" PROPERTIES
+    COMPILE_DEFINITIONS "sdr_console_printf=lte_scan_printf")
+
 # No function on the SDR path may have a large stack frame.
-set_property(SOURCE "main.c" "sdr_cfo.c" "sdr_spec.c" "../../main/cfo_core.c"
+set_property(SOURCE "main.c" "lte_sched.c" "sdr_cfo.c" "sdr_spec.c" "../../main/cfo_core.c"
     APPEND PROPERTY COMPILE_OPTIONS "-Wframe-larger-than=2048")

@@ -13,6 +13,7 @@
 //   5V                                  -> C6 5V (power ONLY ONE board via USB-C!)
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,6 +33,7 @@
 #include <esp_sdr/esp_sdr.h>
 
 #include "board_xtal.h"
+#include "lte_sched.h"
 #include "scan.h"
 #include "sdr_cfo.h"
 #include "sdr_os.h"
@@ -50,7 +52,6 @@ static const char *TAG = "sentinel-s3";
 
 #define HB_PERIOD_MS        2000
 #define SPEC_PERIOD_MS      3000
-#define LTE_PERIOD_MS       180000
 #define DECOY_PERIOD_MS     1500
 #define DECOY_SLOTS         8
 #define DECOY_ANNOUNCE_MS   1000    // a new identity reaches the C6 this long before it is on air
@@ -62,20 +63,16 @@ static const char *TAG = "sentinel-s3";
 #define S3_TX_CAPS_MASK (SENT_TX_CAP_ISM | SENT_TX_CAP_CFO | SENT_TX_CAP_BISTATIC)
 
 // Regional LTE FDD downlink band profiles (0=EU, 1=NA, 2=APAC)
-static const int32_t s_eu_lte_ranges[][2] = {
-    { 1840000, 1880000 }, // B3 (1800)
-    { 2110000, 2200000 }, // B1 (2100)
-    { 2620000, 2690000 }, // B7 (2600)
-};
-static const int32_t s_na_lte_ranges[][2] = {
-    { 1930000, 1990000 }, // B2 (1900)
-    { 2110000, 2155000 }, // B4 (AWS)
-    { 2620000, 2690000 }, // B7 (2600)
-};
-static const int32_t s_apac_lte_ranges[][2] = {
-    { 2110000, 2170000 }, // B1 (2100)
-    { 1805000, 1880000 }, // B3 (1800)
-    { 2620000, 2690000 }, // B7 (2600)
+static const int32_t s_lte_ranges[3][3][2] = {
+    {   // B3 (1800), B1 (2100), B7 (2600)
+        { 1840000, 1880000 }, { 2110000, 2200000 }, { 2620000, 2690000 },
+    },
+    {   // B2 (1900), B4 (AWS), B7 (2600)
+        { 1930000, 1990000 }, { 2110000, 2155000 }, { 2620000, 2690000 },
+    },
+    {   // B1 (2100), B3 (1800), B7 (2600)
+        { 2110000, 2170000 }, { 1805000, 1880000 }, { 2620000, 2690000 },
+    },
 };
 
 static volatile uint8_t s_lte_region = 0;
@@ -101,6 +98,28 @@ static uint8_t region_load(void)
     return (r <= 2) ? r : 0;
 }
 
+static void carriers_save(const lte_sched_list_t *list)
+{
+    nvs_handle_t h;
+    if (nvs_open("sentinel", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_blob(h, "carriers", list, sizeof(*list));
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static bool carriers_load(lte_sched_list_t *list)
+{
+    nvs_handle_t h;
+    size_t len = sizeof(*list);
+    bool ok = false;
+    if (nvs_open("sentinel", NVS_READONLY, &h) == ESP_OK) {
+        ok = nvs_get_blob(h, "carriers", list, &len) == ESP_OK && len == sizeof(*list);
+        nvs_close(h);
+    }
+    return ok;
+}
+
 static const char *region_name(uint8_t r)
 {
     switch (r) {
@@ -120,6 +139,9 @@ static volatile uint8_t  s_mode         = 1;     // 1 = spec only, 2 = LTE + raw
 static volatile int32_t  s_xtal_ppb     = 0;
 static bool              s_xtal_stored  = false;
 static struct cell       s_cells[SCAN_CELLS_MAX];
+static lte_sched_t       s_sched;            // used by the SDR task only, as the two below
+static struct cell       s_best;             // the pass's strongest cell with a MIB, for the crystal
+static bool              s_have_best;
 
 // Symbiosis ISM TX state synced from C6. All zero at boot: silent until the C6 speaks.
 static portMUX_TYPE      s_perm_mux     = portMUX_INITIALIZER_UNLOCKED;
@@ -340,67 +362,102 @@ static void run_spec_once(void)
     }
 }
 
-static void run_lte_scan(void)
+// scan.c's console output (see CMakeLists.txt) without the two lines it prints for every call.
+int lte_scan_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+int lte_scan_printf(const char *fmt, ...)
 {
-    if (!s_lte_ready) return;
+    if (strncmp(fmt, "scan: %ld.%ld - ", 16) == 0 || strncmp(fmt, "scan: %d points", 15) == 0) return 0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = sdr_console_vprintf(fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+// The crystal, from the pass's strongest cell.
+static void measure_crystal(void)
+{
+    if (!s_have_best) return;
+    s_have_best = false;
+    // The measurement searches +-15 kHz only: an unknown crystal starts from the cell's own value.
+    if (!s_xtal_stored && labs(s_best.ppb) <= SCAN_XTAL_MAX_PPB) (void)esp_sdr_set_freq_corr_ppb(s_best.ppb);
+
+    int32_t ppb = 0;
+    int which = -1;
+    if (scan_xtal_measure(&s_best, 1, &ppb, &which) != 0 || labs(ppb) > SCAN_XTAL_MAX_PPB) return;
+    int32_t stored = 0;
+    bool have = (board_xtal_load(&stored) == 0);
+    if (!have || labs(stored - ppb) > 1000) {
+        s_xtal_stored = (board_xtal_store(ppb) == 0);
+    } else {
+        ppb = stored;
+    }
+    s_xtal_ppb = ppb;
+    (void)esp_sdr_set_freq_corr_ppb(ppb);
+    cfo_agg_init(&s_cfo_agg);       // no average may mix the two corrections
+    // Before any CFO measured with it: the C6 would shift such a value a second time.
+    send_hb();
+    ESP_LOGI(TAG, "Crystal calibrated: %ld ppb", (long)ppb);
+}
+
+// One piece of LTE work, if any is due: a known carrier, some points of the sweep or the end of a pass.
+static void lte_step(int64_t *last_spec)
+{
     uint8_t reg = s_lte_region;
-    const int32_t (*ranges)[2] = s_eu_lte_ranges;
-    int nranges = (int)(sizeof(s_eu_lte_ranges) / sizeof(s_eu_lte_ranges[0]));
-    if (reg == 1) {
-        ranges = s_na_lte_ranges;
-        nranges = (int)(sizeof(s_na_lte_ranges) / sizeof(s_na_lte_ranges[0]));
-    } else if (reg == 2) {
-        ranges = s_apac_lte_ranges;
-        nranges = (int)(sizeof(s_apac_lte_ranges) / sizeof(s_apac_lte_ranges[0]));
+    int64_t now = esp_timer_get_time() / 1000LL;
+    if (reg != s_sched.region) {
+        lte_sched_region(&s_sched, reg, s_lte_ranges[reg], 3, (uint32_t)now);
+        s_have_best = false;
+    }
+    if (s_lte_now) {
+        s_lte_now = false;
+        lte_sched_scan_now(&s_sched);
+    }
+    lte_sched_step_t step = lte_sched_next(&s_sched, (uint32_t)now);
+    if (step.kind == LTE_SCHED_IDLE) return;
+    if (lte_sched_spec_first(&s_sched, step, (uint32_t)(now - *last_spec))) {
+        run_spec_once();
+        *last_spec = esp_timer_get_time() / 1000LL;
     }
 
-    int total_cells = 0;
-    for (int b = 0; b < nranges; b++) {
-        // Restore fixed LPF/gain expected by NoModem's scan_run() after sdr_spec_sweep().
-        (void)esp_sdr_rx_set_lpf(0);
-        (void)esp_sdr_rx_set_gain(40);
-        int shifts = s_xtal_stored ? 3 : CS_SHIFTS_WIDE;
-
-        ESP_LOGI(TAG, "LTE band %d/%d (%s, %ld-%ld MHz, shifts=%d)...",
-                 b + 1, nranges, region_name(reg),
-                 (long)(ranges[b][0] / 1000), (long)(ranges[b][1] / 1000), shifts);
-        int n = scan_run(&ranges[b], 1, shifts, s_cells, SCAN_CELLS_MAX);
-        total_cells += n;
-
+    int64_t start = esp_timer_get_time() / 1000LL;
+    // Restore fixed LPF/gain expected by NoModem's scan_run() after sdr_spec_sweep().
+    (void)esp_sdr_rx_set_lpf(0);
+    (void)esp_sdr_rx_set_gain(40);
+    int n = 0;
+    if (step.kind == LTE_SCHED_PASS_END) {
+        measure_crystal();
+    } else {
+        const int32_t range[1][2] = { { step.lo, step.hi } };
+        n = scan_run(range, 1, s_xtal_stored ? 3 : CS_SHIFTS_WIDE, s_cells, SCAN_CELLS_MAX);
         for (int i = 0; i < n; i++) {
-            emit_cell(&s_cells[i]);
-        }
-
-        int32_t ppb = 0;
-        int which = -1;
-        if (n > 0 && scan_xtal_measure(s_cells, n, &ppb, &which) == 0) {
-            if (labs(ppb) <= SCAN_XTAL_MAX_PPB) {
-                int32_t stored = 0;
-                bool have = (board_xtal_load(&stored) == 0);
-                if (!have || labs(stored - ppb) > 1000) {
-                    s_xtal_stored = (board_xtal_store(ppb) == 0);
-                } else {
-                    ppb = stored;
-                }
-                s_xtal_ppb = ppb;
-                (void)esp_sdr_set_freq_corr_ppb(ppb);
-                cfo_agg_init(&s_cfo_agg);       // no average may mix the two corrections
-                // Before any CFO measured with it: the C6 would shift such a value a second time.
-                send_hb();
-                ESP_LOGI(TAG, "Crystal calibrated: %ld ppb", (long)ppb);
+            const struct cell *c = &s_cells[i];
+            if (lte_sched_cell(&s_sched, c->khz, c->pci, (int32_t)lroundf(c->cfo_hz))) emit_cell(c);
+            if (step.kind == LTE_SCHED_CARRIER && c->xtal_ok &&
+                (!s_have_best || c->signal_db > s_best.signal_db)) {
+                s_best = *c;
+                s_have_best = true;
             }
         }
-
-        // Keep spectrum bars live and give the S3 a short breather between bands.
-        s_spec_now = false;
-        run_spec_once();
-        vTaskDelay(pdMS_TO_TICKS(250));
     }
-    // The C6 judges the scan as a whole, so it is told where the scan ends, found or not.
-    char done[16];
-    snprintf(done, sizeof(done), "SCAN,%d", total_cells);
-    emit_frame(done);
-    ESP_LOGI(TAG, "LTE scan complete (%s): %d cell(s) found", region_name(reg), total_cells);
+    // The correction the C6 was told (scan_run changes it for an unknown crystal), and the automatic
+    // filter and gain the other users of the radio had before them.
+    (void)esp_sdr_set_freq_corr_ppb(s_xtal_ppb);
+    (void)esp_sdr_rx_set_lpf(ESP_SDR_RX_LPF_AUTO);
+    (void)esp_sdr_rx_set_gain(ESP_SDR_RX_GAIN_AUTO);
+
+    int64_t end = esp_timer_get_time() / 1000LL;
+    uint32_t sent = lte_sched_done(&s_sched, step, (uint32_t)(end - start), n, (uint32_t)end);
+    if (step.kind == LTE_SCHED_PASS_END) {
+        // The C6 judges the scan as a whole, so it is told where the scan ends, found or not.
+        char done[16];
+        snprintf(done, sizeof(done), "SCAN,%lu", (unsigned long)sent);
+        emit_frame(done);
+        ESP_LOGI(TAG, "LTE pass (%s): %lu cell(s), %d carrier(s)", region_name(reg),
+                 (unsigned long)sent, s_sched.n);
+    }
+    lte_sched_list_t list;
+    if (lte_sched_save(&s_sched, (uint32_t)end, &list)) carriers_save(&list);
 }
 
 static void handle_cmd_line(const char *line)
@@ -437,7 +494,6 @@ static void handle_cmd_line(const char *line)
                 s_lte_region = next;
                 region_save(next);
                 ESP_LOGI(TAG, "LTE region switched to %s", region_name(next));
-                s_lte_now = true;
             }
         }
     } else if (strncmp(buf, "CMD,SAFE", 8) == 0) {
@@ -534,7 +590,6 @@ static void sdr_task(void *arg)
     }
 
     int64_t last_spec  = 0;
-    int64_t last_lte   = 0;
     int64_t last_decoy = 0;
     uint8_t decoy_idx  = 0;
 
@@ -558,8 +613,10 @@ static void sdr_task(void *arg)
     }
 
     if (s_lte_ready) {
-        run_lte_scan();
-        last_lte = esp_timer_get_time() / 1000LL;
+        lte_sched_list_t list;
+        uint8_t reg = s_lte_region;
+        lte_sched_boot(&s_sched, reg, s_lte_ranges[reg], 3, carriers_load(&list) ? &list : NULL,
+                       (uint32_t)(esp_timer_get_time() / 1000LL));
     }
 
     bool cfo_ready = esp_sdr_ready && sdr_cfo_init() == 0;
@@ -567,12 +624,6 @@ static void sdr_task(void *arg)
 
     for (;;) {
         int64_t now = esp_timer_get_time() / 1000LL;
-
-        if (s_lte_now || (s_lte_ready && (now - last_lte >= LTE_PERIOD_MS))) {
-            s_lte_now = false;
-            run_lte_scan();
-            last_lte = esp_timer_get_time() / 1000LL;
-        }
 
         if (s_spec_now || (esp_sdr_ready && (now - last_spec >= SPEC_PERIOD_MS))) {
             s_spec_now = false;
@@ -602,7 +653,7 @@ static void sdr_task(void *arg)
         if (esp_sdr_ready && (now - last_decoy >= DECOY_PERIOD_MS) &&
             tx_permitted(false)) {
             decoy_slot_t *s = &slots[decoy_idx % DECOY_SLOTS];
-            int64_t t = esp_timer_get_time() / 1000LL;   // `now` predates any scan this pass ran
+            int64_t t = esp_timer_get_time() / 1000LL;   // `now` predates the sweep above
             if (t - s->born_ms >= (int64_t)s->life_ms) decoy_new_identity(s, t);
             // A slot just renewed waits: this turn is skipped and it goes out on the next.
             if (esp_timer_get_time() / 1000LL - s->announced_ms >= DECOY_ANNOUNCE_MS) {
@@ -616,6 +667,9 @@ static void sdr_task(void *arg)
             }
             last_decoy = esp_timer_get_time() / 1000LL;
         }
+
+        // One piece per turn, so that all of the above keeps its time.
+        if (s_lte_ready) lte_step(&last_spec);
 
         // Listen whenever there is nothing else to do. The one tick lets core 1's idle task run.
         if (cfo_ready) {
