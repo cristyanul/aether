@@ -500,7 +500,8 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
         }
         if (!r->hopped && r->sig_x10 > any_sig) any_sig = r->sig_x10;
     }
-    if (ref_sig == INT16_MIN) ref_sig = any_sig;   // only flagged ones left: better than no measure
+    bool no_ref = ref_sig == INT16_MIN;
+    if (no_ref) ref_sig = any_sig;   // only flagged ones left: better than no measure
     if (nseen == 0) {   // an empty scan says nothing about where we are
         recompute_summary(s);
         return 0;
@@ -571,7 +572,7 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
                 if (ref_sig > INT16_MIN && r->sig_x10 >= ref_sig + LTE_STRONG_MARGIN_X10) {
                     r->held |= LTE_ANOM_STRONG_UNKNOWN;
                 }
-                if (sus || (!r->returned && s->tac_evidence >= LTE_TAC_EVIDENCE && r->sig_x10 > ref_sig)) {
+                if (sus || (!r->returned && s->tac_evidence >= LTE_TAC_EVIDENCE && (no_ref || r->sig_x10 > ref_sig))) {
                     r->tac_pending = true;
                 }
             }

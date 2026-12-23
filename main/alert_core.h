@@ -56,7 +56,8 @@ typedef struct {
 } alert_queue_t;
 
 // Which of `n` items, oldest first, gives way to a new one: the oldest of the kind with the most of them (at a
-// tie, of the kind that waits longest), so that a stream of one kind cannot push out the others.
+// tie, of the kind that waits longest), so that a stream of one kind cannot push out the others. Jam "started" and
+// "ended" are one kind here.
 int alert_victim(const alert_item_t *it, int n);
 // False when the queue was full and a message was dropped (alert_victim).
 bool alert_queue_push(alert_queue_t *q, uint8_t kind, const char *msg, uint32_t now_ms);

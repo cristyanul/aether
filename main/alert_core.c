@@ -86,12 +86,15 @@ static void drop(alert_queue_t *q, int i)
     memmove(&q->q[i], &q->q[i + 1], (size_t)(q->n - i) * sizeof(q->q[0]));
 }
 
+// A jam's "started" and "ended" come in pairs: counted apart, each would look half as frequent as it is.
+static uint8_t stream(uint8_t kind) { return kind == ALERT_JAM_END ? ALERT_JAM : kind; }
+
 int alert_victim(const alert_item_t *it, int n)
 {
     int victim = 0, most = 0;
     for (int i = 0; i < n; i++) {   // oldest first, so a tie goes to the kind that waits longest
         int same = 0;
-        for (int j = 0; j < n; j++) same += it[j].kind == it[i].kind;
+        for (int j = 0; j < n; j++) same += stream(it[j].kind) == stream(it[i].kind);
         if (same > most) { most = same; victim = i; }
     }
     return victim;

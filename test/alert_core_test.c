@@ -495,6 +495,16 @@ static void test_queue_full_during_post(void) {
     CHECK(alert_queue_find(&fq, &fq.q[3]) != NULL);
 }
 
+// Jam "started" and "ended" are one stream: two of each outnumber two follower alerts.
+static void test_jam_pairs_push_nothing_out(void) {
+    alert_queue_t q = {0};
+    static const uint8_t first[] = { ALERT_FOLLOWER, ALERT_FOLLOWER, ALERT_CELL, ALERT_DRONE };
+    for (int i = 0; i < 4; i++) alert_queue_push(&q, first[i], "x", 0);
+    for (int i = 0; i < 24; i++) alert_queue_push(&q, i % 2 ? ALERT_JAM_END : ALERT_JAM, "jam", 1);
+    CHECK(q.n == ALERT_QUEUE_LEN);
+    for (int i = 0; i < 8; i++) CHECK(q.q[i].kind == (i < 4 ? first[i] : i % 2 ? ALERT_JAM_END : ALERT_JAM));
+}
+
 int main(void) {
     test_first_send_passes();
     test_cooldown_blocks();
@@ -523,6 +533,7 @@ int main(void) {
     test_eight_at_once();
     test_web_ui_in_the_middle();
     test_queue_full_during_post();
+    test_jam_pairs_push_nothing_out();
     if (g_fail) { printf("%d FAILED\n", g_fail); return 1; }
     printf("OK\n");
     return 0;

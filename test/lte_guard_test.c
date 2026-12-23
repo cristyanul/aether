@@ -1567,11 +1567,16 @@ static void test_told_two_at_once(void)
 }
 
 // With every reference cell flagged those are the measure: a weaker cell is not strong, one 15 dB above is.
+// A foreign area code is told at any strength then.
 static void test_no_measure(void)
 {
-    for (int strong = 0; strong < 2; strong++) {
+    static const struct { int sig; uint16_t tac; uint8_t want; } c[] = {
+        { -900, 100, 0 }, { -300, 100, LTE_ANOM_STRONG_UNKNOWN }, { -900, 999, LTE_ANOM_TAC_MISMATCH },
+    };
+    for (int n = 0; n < 3; n++) {
         lte_state_t s;
         int k = settle(&s);
+        for (int j = 0; j < 12; j++, k++) scan_place(&s, k, 1, 6, 100);   // enough history for the area code
         for (int i = 0; i < s.ncells; i++) {
             s.cells[i].baseline = false;
             s.cells[i].anom_flags = LTE_ANOM_FOLLOWING_CELL;
@@ -1579,10 +1584,10 @@ static void test_no_measure(void)
         }
         uint8_t got = 0;
         for (int j = 0; j < 2; j++, k++) {
-            see(&s, 50, 100, strong ? -300 : -900, scan_t(k));
+            see(&s, 50, c[n].tac, c[n].sig, scan_t(k));
             got |= scan_place(&s, k, 1, 6, 100);
         }
-        assert(got == (strong ? LTE_ANOM_STRONG_UNKNOWN : 0));
+        assert(got == c[n].want);
     }
 }
 

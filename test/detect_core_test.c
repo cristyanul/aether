@@ -1384,6 +1384,44 @@ static void test_full_table_across_the_wrap(void) {
     CHECK(s.npeer == DC_PEER_MAX && !first && last);
 }
 
+// A month at a quiet place with a full table: the old records go first, not the people met afterwards.
+static void test_full_table_after_a_month(void) {
+    static dc_state_t s;
+    dc_init(&s);
+    for (int i = 0; i < DC_MAX_DEVICES; i++) {
+        dc_sighting_t o = mk((uint8_t)i, -65, DC_RADIO_BLE);
+        o.id[3] = 0xEE;
+        dc_ingest(&s, &o, 1000);
+    }
+    const uint32_t start = 1000u + 30u * 86400000u;
+    for (uint32_t day = 1; day <= 30; day++) dc_scene_tick(&s, 1000u + day * 86400000u);   // it goes on running
+    s.scene_started_ms = start;
+    bool flagged = false;
+    for (uint32_t sec = 0; sec < 1800; sec++) {
+        uint32_t t = start + sec * 1000u;
+        dc_sighting_t p = mk(0, -65, DC_RADIO_BLE), f = mk(1, -60, DC_RADIO_BLE);
+        p.id[3] = (uint8_t)(sec >> 9); p.id[4] = (uint8_t)(sec >> 1);
+        if (sec % 2 == 0) dc_ingest(&s, &p, t);
+        if (sec % 5 == 0) dc_ingest(&s, &f, t);
+        if (dc_due_scene(&s, t)) dc_scene_tick(&s, t);
+        dc_score(&s, t);
+        dc_threat_t th[16];
+        int n = dc_threats(&s, th, 16);
+        for (int i = 0; i < n; i++) flagged = flagged || memcmp(th[i].id, f.id, 6) == 0;
+    }
+    CHECK(flagged);
+
+    // A record another task stamped a moment after `now` is the newest, not the oldest.
+    dc_init(&s);
+    for (int i = 0; i < DC_MAX_DEVICES; i++) {
+        dc_sighting_t o = mk((uint8_t)i, -65, DC_RADIO_BLE);
+        dc_ingest(&s, &o, i == 40 ? 5003 : i == 50 ? 4000 : 4500);
+    }
+    dc_sighting_t late = mk(40, 0, DC_RADIO_BLE), old = mk(50, 0, DC_RADIO_BLE), add = mk(200, -65, DC_RADIO_BLE);
+    dc_ingest(&s, &add, 5000);
+    CHECK(dc_find(&s, late.id) && !dc_find(&s, old.id) && dc_find(&s, add.id));
+}
+
 // The web page holds learning windows (window_hold.h).
 static void test_a_learning_window_stands_still(void) {
     CHECK(window_held(180000, 10000, 70000) == 240000);    // open: moves by the time that passed
@@ -1395,6 +1433,7 @@ static void test_a_learning_window_stands_still(void) {
 int main(void) {
     test_a_learning_window_stands_still();
     test_full_table_across_the_wrap();
+    test_full_table_after_a_month();
     test_undo_keeps_flag_down_a_chain();
     test_two_undos_do_not_subtract_twice();
     test_ingest_adds_and_updates();

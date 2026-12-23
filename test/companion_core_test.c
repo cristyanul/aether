@@ -207,6 +207,16 @@ static void test_follower_survives_jamming(void)
     assert(had[0] == 21 && had[1] == COMP_ALERTS + 10 && had[2] == COMP_ALERTS);
 }
 
+// "started" and "ended" are one stream: with four kinds in the list it is a jam message that goes.
+static void test_jam_pairs_push_nothing_out(void)
+{
+    static comp_alerts_t a;
+    static const uint8_t first[] = { ALERT_FOLLOWER, ALERT_CELL, ALERT_JAM, ALERT_JAM_END };
+    for (int i = 0; i < 4; i++) comp_alert_add(&a, first[i], "x", (uint32_t)i);
+    for (int i = 0; i < 20; i++) comp_alert_add(&a, i % 2 ? ALERT_JAM_END : ALERT_JAM, "jam", 10);
+    assert(a.kept[0].kind == ALERT_FOLLOWER && a.kept[1].kind == ALERT_CELL && a.number[2] == 23 && a.number[3] == 24);
+}
+
 static void test_phones(void)
 {
     comp_phone_t p[COMP_PHONES] = {0};
@@ -250,6 +260,7 @@ int main(void)
     test_pairing_end();
     test_alerts();
     test_follower_survives_jamming();
+    test_jam_pairs_push_nothing_out();
     test_phones();
     test_link();
     printf("OK\n");

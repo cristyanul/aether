@@ -79,15 +79,22 @@ static bool evict_last(const dc_dev_t *d)
     return (d->flags & DC_F_KEEP) && !d->superseded;
 }
 
+// How long ago a record was heard. One stamped up to a minute after `now_ms` (another task, a replay) counts
+// as heard just now.
+static uint32_t age_ms(const dc_dev_t *d, uint32_t now_ms)
+{
+    return d->last_seen_ms - now_ms <= 60000u ? 0 : now_ms - d->last_seen_ms;
+}
+
 // Evict the stalest record (oldest last_seen) to make room. A DC_F_KEEP record
 // goes only when nothing else is left.
-static dc_dev_t *evict_one(dc_state_t *s)
+static dc_dev_t *evict_one(dc_state_t *s, uint32_t now_ms)
 {
     int oldest = 0;
     for (int i = 1; i < s->ndev; i++) {
         bool keep = evict_last(&s->dev[i]), okeep = evict_last(&s->dev[oldest]);
         if (keep < okeep ||
-            (keep == okeep && (int32_t)(s->dev[i].last_seen_ms - s->dev[oldest].last_seen_ms) < 0)) oldest = i;
+            (keep == okeep && age_ms(&s->dev[i], now_ms) > age_ms(&s->dev[oldest], now_ms))) oldest = i;
     }
     for (int i = 0; i < s->ndev; i++) {                 // the slot gets another device
         if (s->dev[i].heir == oldest + 1) s->dev[i].heir = 0;
@@ -182,7 +189,7 @@ void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
         if (s->ndev < DC_MAX_DEVICES) {
             d = &s->dev[s->ndev++];
         } else {
-            d = evict_one(s);
+            d = evict_one(s, now_ms);
         }
         memset(d, 0, sizeof(*d));
         memcpy(d->id, sg->id, 6);
