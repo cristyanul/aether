@@ -1,7 +1,7 @@
 // The S3 on a simulated clock and band plan. sim_loop() is sdr_task's loop: the spectrum when due, one
 // LTE step, then 100 ms of listening, which the first sweep does without. The costs are assumptions,
-// not measurements: 0.15 s per raster point (vendor README), 0.8 s per cell found, 0.1 s per spectrum
-// report.
+// not measurements: 0.15 s per raster point (vendor README), 0.8 s per cell found, 0.35 s per spectrum
+// report (the estimate in sdr_spec.c, rounded up).
 #pragma once
 
 #include <assert.h>
@@ -9,7 +9,7 @@
 #include "../sentinel_s3/main/lte_sched.h"
 
 #define SPEC_MS     3000u
-#define SPEC_COST   100u
+#define SPEC_COST   350u
 #define DWELL_MS    101u
 #define CELL_COST   800u
 #define MIN         60000u

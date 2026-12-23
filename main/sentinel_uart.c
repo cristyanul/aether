@@ -31,6 +31,7 @@ static const char *TAG = "aether-sent";
 #define LTE_NVS_NS         "aether_lte"
 #define LTE_NVS_BASE_KEY   "base2"
 #define LTE_NVS_OLD_KEY    "base"   // same records, without a frequency
+#define LTE_NVS_SUSP_KEY   "susp"
 
 static SemaphoreHandle_t s_lock;
 static lte_state_t       s_lte;
@@ -64,6 +65,20 @@ static own_decoys_t      s_decoys;
 // Older firmware stored up to 24 records; a smaller buffer would not load them at all.
 #define LTE_STORED_MAX      24
 
+static bool s_base_stored;   // flash holds a baseline
+
+static void lte_save_suspects_unlocked(void)
+{
+    lte_baseline_rec_t recs[LTE_MAX_SUSPECTS] = {0};
+    int n = lte_export_suspects(&s_lte, recs, LTE_MAX_SUSPECTS);
+    nvs_handle_t h;
+    if (nvs_open(LTE_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    if (n > 0) nvs_set_blob(h, LTE_NVS_SUSP_KEY, recs, (size_t)n * sizeof(recs[0]));
+    else       nvs_erase_key(h, LTE_NVS_SUSP_KEY);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
 static void lte_save_baseline_unlocked(void)
 {
     lte_baseline_rec_t recs[LTE_MAX_BASELINE] = {0};
@@ -74,6 +89,7 @@ static void lte_save_baseline_unlocked(void)
         nvs_set_blob(h, LTE_NVS_BASE_KEY, recs, (size_t)n * sizeof(lte_baseline_rec_t));
         nvs_commit(h);
         nvs_close(h);
+        s_base_stored = true;
     }
 }
 
@@ -89,12 +105,17 @@ static int lte_load_baseline_unlocked(uint32_t t)
         sz = sizeof(recs);
         err = nvs_get_blob(h, LTE_NVS_OLD_KEY, recs, &sz);
     }
+    lte_baseline_rec_t susp[LTE_MAX_SUSPECTS];
+    size_t susp_sz = sizeof(susp);
+    if (nvs_get_blob(h, LTE_NVS_SUSP_KEY, susp, &susp_sz) != ESP_OK) susp_sz = 0;
     nvs_close(h);
     if (err != ESP_OK || sz < sizeof(lte_baseline_rec_t)) return 0;
     int count = (int)(sz / sizeof(lte_baseline_rec_t));
     // In older records the frequency's place was padding, so it holds anything.
     for (int i = 0; old && i < count; i++) recs[i].mhz_x10 = 0;
     lte_import_baseline(&s_lte, recs, count, t);
+    lte_import_suspects(&s_lte, susp, (int)(susp_sz / sizeof(susp[0])));
+    s_base_stored = true;
     return count;
 }
 
@@ -318,8 +339,12 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
     }
 
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        // The link was lost: what comes now may be from another place, so no window stays open.
-        if (s_ever_rx && !is_connected_unlocked(t)) s_lte.learning = s_lte.scan_learning = false;
+        // The link was lost: what comes now may be from another place, so no window stays open. Except
+        // the first one: with nothing stored yet there is nothing to protect, so it starts again.
+        if (s_ever_rx && !is_connected_unlocked(t)) {
+            s_lte.learning = s_lte.scan_learning = false;
+            if (!s_base_stored) lte_begin_safe(&s_lte, t, SENT_SAFE_MS);
+        }
         s_last_rx_ms = t;
         s_ever_rx = true;
         s_rx_frames++;
@@ -372,6 +397,7 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
                 break;
         }
         if (save_base) lte_save_baseline_unlocked();
+        if (m->kind == SENT_MSG_SCAN_END && lte_suspects_due(&s_lte, t)) lte_save_suspects_unlocked();
         xSemaphoreGive(s_lock);
     }
 

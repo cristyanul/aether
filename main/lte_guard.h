@@ -15,6 +15,7 @@ extern "C" {
 
 #define LTE_MAX_CELLS    96   // 3 bands x 32 cells; the rest of them remembers where we were
 #define LTE_MAX_BASELINE 16   // also the size of a buffer for stored records
+#define LTE_MAX_SUSPECTS 4    // towers flagged at home that the next boot still doubts
 
 // Anomaly bitmask flags raised on suspicious LTE cells.
 typedef enum {
@@ -59,6 +60,17 @@ typedef struct {
     uint32_t raised_ms[3];  // when each anomaly bit was raised
 } lte_cell_rec_t;
 
+// Compact POD for persisting learned baseline cells across reboots.
+typedef struct {
+    uint8_t  band;
+    uint16_t pci;
+    uint16_t tac;
+    uint32_t plmn;
+    uint32_t cell_id;
+    int16_t  sig_x10;
+    uint16_t mhz_x10;   // sits in what was tail padding: 0 it when reading older records
+} lte_baseline_rec_t;
+
 typedef struct {
     lte_cell_rec_t cells[LTE_MAX_CELLS];
     int            ncells;
@@ -80,6 +92,11 @@ typedef struct {
     uint8_t  circle_was;         // circle before the last progress report
     bool     stored;             // the baseline was loaded, and no move since
     bool     at_home;            // and half of it was on the air in one scan
+    lte_baseline_rec_t suspect[LTE_MAX_SUSPECTS];   // oldest first
+    uint8_t  nsuspects;
+    bool     suspects_dirty;     // changed since it was last handed out to be written
+    bool     suspects_written;
+    uint32_t suspects_ms;        // when
     bool     unconfirmed;        // the reference is as loaded: none of it has been heard yet
     uint8_t  quiet;              // scans left after a move in which no cell is called strange
     uint8_t  short_scans;        // incomplete scans in a row
@@ -117,19 +134,14 @@ bool lte_has_anomaly(const lte_state_t *s);
 // Copy up to `max` cells into out, sorted strongest signal first. Returns count.
 int lte_get_cells(const lte_state_t *s, lte_cell_rec_t *out, int max);
 
-// Compact POD for persisting learned baseline cells across reboots.
-typedef struct {
-    uint8_t  band;
-    uint16_t pci;
-    uint16_t tac;
-    uint32_t plmn;
-    uint32_t cell_id;
-    int16_t  sig_x10;
-    uint16_t mhz_x10;   // sits in what was tail padding: 0 it when reading older records
-} lte_baseline_rec_t;
-
 int  lte_export_baseline(const lte_state_t *s, lte_baseline_rec_t *out, int max);
 void lte_import_baseline(lte_state_t *s, const lte_baseline_rec_t *in, int count, uint32_t now_ms);
+
+// The suspects, stored beside the baseline and loaded after it: a restart must not forgive them.
+int  lte_export_suspects(const lte_state_t *s, lte_baseline_rec_t *out, int max);
+void lte_import_suspects(lte_state_t *s, const lte_baseline_rec_t *in, int count);
+// True when the list changed and is to be written now: at most every 10 minutes.
+bool lte_suspects_due(lte_state_t *s, uint32_t now_ms);
 
 #ifdef __cplusplus
 }

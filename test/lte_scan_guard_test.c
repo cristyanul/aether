@@ -32,6 +32,8 @@ static int      s_moves;
 static uint64_t s_fake_first;               // SCAN frame that carried the fake first, counted from 1
 static uint64_t s_fake_flagged;             // SCAN frame that raised its alarm
 static uint64_t s_flag_el;                  // and when
+static lte_baseline_rec_t s_suspects[LTE_MAX_SUSPECTS];   // as the C6's flash holds them
+static int      s_nsuspects;
 
 static void wire(const char *payload, sentinel_msg_t *m)
 {
@@ -70,6 +72,7 @@ static void on_scan(uint32_t n)
     lte_scan_progress(&C, m.d.scan_end.progress);
     s_alarms |= lte_on_scan_end(&C, m.d.scan_end.ncells, (uint32_t)W.el) & ALARMS;
     s_moves += lte_take_macro_move(&C);
+    if (lte_suspects_due(&C, (uint32_t)W.el)) s_nsuspects = lte_export_suspects(&C, s_suspects, LTE_MAX_SUSPECTS);
     for (int i = 0; i < W.nair; i++) {
         if (W.air[i].pci == FAKE && W.in_scan[i] && !s_fake_first) s_fake_first = (uint64_t)W.scans;
     }
@@ -111,6 +114,7 @@ static void world(void)
     s_alarms = 0;
     s_moves = 0;
     s_fake_first = s_fake_flagged = s_flag_el = 0;
+    s_nsuspects = 0;
 }
 
 // The C6 as after a reboot at home, with the towers it learned there once.
@@ -425,13 +429,14 @@ static void sim_strong_home_tower(int towers)
         lte_sched_list_t l = W.flash;
         lte_init(&C);
         lte_import_baseline(&C, saved, n, 0);
+        lte_import_suspects(&C, s_suspects, s_nsuspects);
         sim_boot(&l, 1000);
         s_alarms = 0;
         sim_run(4 * HOUR);
         alarmed += s_alarms != 0;
     }
     printf("home, %d towers, one 18 dB above, after a reboot: false alarms in %d/200 runs\n", towers, alarmed);
-    assert(alarmed <= 2);
+    assert(alarmed == 0);
 }
 
 // Rebooted elsewhere, where one tower repeats the carrier and PCI of a stored one and no identity gets
@@ -451,7 +456,7 @@ static void on_cell_blind(int i)
 
 static void sim_shared_pci(int stored)   // 1, 2 or 16
 {
-    int home = 0;
+    int home = 0, alarmed = 0;
     for (int run = 0; run < RUNS; run++) {
         seed(40 + stored, run);
         world();
@@ -479,11 +484,127 @@ static void sim_shared_pci(int stored)   // 1, 2 or 16
         W.air[i].pct = 90;
         lte_sched_list_t l = home_list();
         sim_boot(&l, 1000);
+        s_alarms = 0;
         sim_run(4 * HOUR);
         home += s_was_home;
+        alarmed += s_alarms != 0;
     }
-    printf("rebooted elsewhere, one PCI shared, %2d stored: taken for home in %d/200 runs\n", stored, home);
-    assert(home == 0);
+    printf("rebooted elsewhere, one PCI shared, %2d stored: taken for home in %d/200 runs, alarms in %d\n", stored,
+           home, alarmed);
+    // With one stored cell a single PCI match confirms the place (decided), so it is judged by that one.
+    assert(home == 0 && (stored == 1 || alarmed <= 15));
+}
+
+// Powered on at a new place and "I'm safe" pressed soon: the loaded places' cells make room, and the new
+// place is not taken for the loaded one. list: the S3's stored carriers, NULL for none. old_max: how many
+// of 16 stored cells may still be the loaded place's, on average. Pressed while the S3 still goes through
+// the old carriers, the window waits for a scan with cells, but that one may hold few.
+static void sim_safe_elsewhere(const char *name, const int32_t *list, uint32_t from_ms, uint32_t to_ms,
+                               int old_max)
+{
+    static const int32_t unused[6] = { 1852000, 1870000, 2130500, 2175000, 2640000, 2670000 };
+    int old = 0, home = 0, alarmed = 0, stored = 0;
+    for (int run = 0; run < RUNS; run++) {
+        seed(71, run);
+        world();
+        W.on_scan = on_scan_home;
+        s_was_home = false;
+        add_towers(HOME, 100);
+        boot_c6_at_home();
+        int first = W.nair, best = -10000;
+        all_on(0, first, false);
+        add_towers(AWAY, 200);
+        for (int i = first; i < W.nair; i++) {
+            s_tac[i] = 300;
+            if (s_sig[i] > best) best = s_sig[i];
+        }
+        int x = add_tower(unused[rnd() % 6], FAKE);
+        W.air[x].pct = 95;
+        s_sig[x] = best + 180;
+        s_tac[x] = 300;
+        lte_sched_list_t l = { .region = 0, .n = 8 };
+        if (list) memcpy(l.khz, list, sizeof(l.khz));
+        sim_boot(list ? &l : NULL, 1000);
+        s_alarms = 0;
+        sim_run(from_ms + rnd() % (to_ms - from_ms + 1));
+        lte_begin_safe(&C, (uint32_t)W.el, 180000u);
+        sim_run(30 * MIN);
+        lte_baseline_rec_t saved[LTE_MAX_BASELINE];
+        int n = lte_export_baseline(&C, saved, LTE_MAX_BASELINE);
+        for (int i = 0; i < n; i++) old += saved[i].pci < 200;
+        stored += n;
+        sim_run(90 * MIN);
+        home += s_was_home;
+        alarmed += s_alarms != 0;
+    }
+    printf("new place, S3 list %-13s stored %.1f, %.1f of them old, taken for home %d/200, false alarms %d/200\n",
+           name, (double)stored / RUNS, (double)old / RUNS, home, alarmed);
+    assert(old <= old_max * RUNS && stored - old >= RUNS && home == 0 && alarmed <= 10);
+}
+
+// Only one stored tower is left on air. A fake on its carrier is still found.
+static void sim_one_left(int stored)
+{
+    int flagged = 0;
+    for (int run = 0; run < RUNS; run++) {
+        seed(90 + stored, run);
+        world();
+        W.on_cell = on_cell_blind;
+        for (int i = 0; i < stored; i++) add_tower(HOME[i * 2], 100 + i);
+        lte_init(&C);
+        lte_begin_safe(&C, 0, 180000u);
+        for (int i = 0; i < W.nair; i++) on_cell_blind(i);
+        lte_on_scan_end(&C, 0, 1000u);
+        lte_baseline_rec_t saved[LTE_MAX_BASELINE];
+        int n = lte_export_baseline(&C, saved, LTE_MAX_BASELINE);
+        lte_init(&C);
+        lte_import_baseline(&C, saved, n, 0);
+        all_on(1, stored, false);
+        add_tower(HOME[7], 150);
+        lte_sched_list_t l = home_list();
+        sim_boot(&l, 1000);
+        sim_run(3 * HOUR);
+        int x = add_tower(HOME[0], FAKE);
+        W.air[x].pct = 95;
+        s_sig[x] = -300;
+        sim_run(HOUR);
+        flagged += s_fake_flagged != 0;
+    }
+    printf("%d stored, one left on air, a fake on its carrier: flagged in %d/200 runs\n", stored, flagged);
+    assert(flagged >= 185);
+}
+
+// A fake flagged at home stays one after both chips restart.
+static void sim_fake_stays_flagged(void)
+{
+    int first = 0, again = 0;
+    for (int run = 0; run < RUNS; run++) {
+        seed(99, run);
+        world();
+        add_towers(HOME, 100);
+        boot_c6_at_home();
+        lte_baseline_rec_t saved[LTE_MAX_BASELINE];
+        int n = lte_export_baseline(&C, saved, LTE_MAX_BASELINE);
+        lte_sched_list_t l = home_list();
+        sim_boot(&l, 1000);
+        sim_run(2 * HOUR);
+        int x = add_tower(1870000, FAKE);
+        W.air[x].pct = 95;
+        s_sig[x] = -300;
+        s_tac[x] = 999;
+        sim_run(HOUR);
+        first += s_fake_flagged != 0;
+        l = W.flash;
+        lte_init(&C);
+        lte_import_baseline(&C, saved, n, 0);
+        lte_import_suspects(&C, s_suspects, s_nsuspects);
+        sim_boot(&l, 1000);
+        s_fake_flagged = 0;
+        sim_run(2 * HOUR);
+        again += s_fake_flagged != 0;
+    }
+    printf("fake flagged at home in %d/200 runs, again after a restart of both chips in %d/200\n", first, again);
+    assert(first >= 190 && again >= 190);
 }
 
 // The first sweep of an S3 without a list takes longer than the learning window.
@@ -527,6 +648,13 @@ int main(void)
     sim_shared_pci(1);
     sim_shared_pci(2);
     sim_shared_pci(16);
+    sim_safe_elsewhere("empty:", NULL, 5000, 10 * MIN, 1);
+    sim_safe_elsewhere("of the old:", HOME, 10000, 10000, 15);
+    sim_safe_elsewhere("of the old:", HOME, 4 * MIN, 4 * MIN, 1);
+    sim_safe_elsewhere("of the old:", HOME, 10 * MIN, 10 * MIN, 1);
+    sim_safe_elsewhere("of the new:", AWAY, 5000, 5000, 1);
+    for (int m = 2; m <= 4; m++) sim_one_left(m);
+    sim_fake_stays_flagged();
     printf("OK\n");
     return 0;
 }

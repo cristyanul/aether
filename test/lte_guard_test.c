@@ -1384,6 +1384,120 @@ static void test_home_needs_half(void)
     assert(!s.unconfirmed && !s.at_home);
 }
 
+// Pressed before the stored baseline was found here: it is not this place's, so it cannot make it home.
+static void test_safe_elsewhere(void)
+{
+    lte_state_t s;
+    settle(&s);
+    lte_baseline_rec_t saved[LTE_MAX_BASELINE];
+    int n = lte_export_baseline(&s, saved, LTE_MAX_BASELINE);
+    lte_init(&s);
+    lte_import_baseline(&s, saved, n, 0);
+    lte_begin_safe(&s, 0, SAFE_MS);
+    for (int i = 0; i < 6; i++) see(&s, 101 + i, 200, -550 - 30 * i, 1000);
+    lte_on_scan_end(&s, 6, 2000);
+    assert(!s.stored && !s.at_home);
+    // At home the same press leaves it home.
+    lte_init(&s);
+    lte_import_baseline(&s, saved, n, 0);
+    scan_place(&s, 0, 1, 6, 100);
+    assert(s.at_home);
+    lte_begin_safe(&s, scan_t(1), SAFE_MS);
+    assert(s.stored && s.at_home);
+}
+
+// Loaded cells that were never heard are the first to make room, strong as they are.
+static void test_trim_drops_unheard(void)
+{
+    lte_state_t s;
+    lte_baseline_rec_t saved[LTE_MAX_BASELINE];
+    for (int i = 0; i < LTE_MAX_BASELINE; i++) {
+        saved[i] = (lte_baseline_rec_t){ .band = 3, .pci = (uint16_t)(1 + i), .sig_x10 = -300,
+                                         .mhz_x10 = (uint16_t)(18400 + (1 + i) % 3) };
+    }
+    lte_init(&s);
+    lte_import_baseline(&s, saved, LTE_MAX_BASELINE, 0);
+    lte_begin_safe(&s, 0, SAFE_MS);
+    for (int i = 0; i < LTE_MAX_BASELINE; i++) see(&s, 101 + i, 100, -900, 1000u + (uint32_t)i);
+    for (int i = 0; i < LTE_MAX_BASELINE; i++) assert(find(&s, 101 + i)->baseline && !find(&s, 1 + i)->baseline);
+}
+
+// One stored cell left of several: it ends the doubt once the S3 has been over the whole raster.
+static void test_one_cell_left(void)
+{
+    lte_state_t s;
+    lte_baseline_rec_t saved[3];
+    for (int i = 0; i < 3; i++) {
+        saved[i] = (lte_baseline_rec_t){ .band = 3, .pci = (uint16_t)(1 + i), .sig_x10 = -550,
+                                         .mhz_x10 = (uint16_t)(18400 + (1 + i) % 3) };
+    }
+    lte_init(&s);
+    lte_import_baseline(&s, saved, 3, 0);
+    for (int k = 0; k <= 18; k++) {
+        lte_scan_progress(&s, (uint16_t)k);
+        see_blind(&s, 1, -550, scan_t(k));
+        lte_on_scan_end(&s, 1, scan_t(k) + 1000u);
+        assert(s.unconfirmed == (k < 18));   // 17 complete with scan 17, counted from the next
+    }
+}
+
+// SCAN,0 says nothing was heard: the window waits for a scan with cells.
+static void test_learning_ignores_empty_scan(void)
+{
+    lte_state_t s;
+    lte_init(&s);
+    lte_begin_safe(&s, 0, 10000);
+    assert(lte_on_scan_end(&s, 0, 20000) == 0 && s.learning);
+    see(&s, 1, 100, -500, 190000);
+    lte_on_scan_end(&s, 1, 191000);
+    assert(!s.learning && find(&s, 1)->baseline);
+}
+
+// A tower flagged at home is remembered for the next boot, 4 at most, until "I'm safe".
+static void test_suspects(void)
+{
+    lte_state_t s;
+    settle(&s);
+    lte_baseline_rec_t saved[LTE_MAX_BASELINE], sus[LTE_MAX_SUSPECTS];
+    int n = lte_export_baseline(&s, saved, LTE_MAX_BASELINE);
+    lte_init(&s);
+    lte_import_baseline(&s, saved, n, 0);
+    int k = 0;
+    for (; k < 10; k++) assert(scan_place(&s, k, 1, 6, 100) == 0);
+    assert(!lte_suspects_due(&s, scan_t(k)));
+    uint32_t wrote = 0;
+    for (int f = 0; f < 5; f++) {
+        int sig = -300 + 160 * f;   // each one stands out over the one before
+        sentinel_cell_t c = mk_cell(50 + f, 100, sig);
+        if (f == 4) c.mhz_x10 = 18100;   // a frequency nobody else uses
+        lte_ingest_cell(&s, &c, scan_t(k));
+        assert(scan_place(&s, k++, 1, 6, 100) == 0);
+        lte_ingest_cell(&s, &c, scan_t(k));
+        assert(scan_place(&s, k++, 1, 6, 100) == LTE_ANOM_STRONG_UNKNOWN);
+        if (f > 1) continue;
+        // The first change is written at once, the next one 10 minutes later.
+        if (f == 1) assert(!lte_suspects_due(&s, wrote + 600000u - 1));
+        wrote = f ? wrote + 600000u : scan_t(k);
+        assert(lte_suspects_due(&s, wrote) && !lte_suspects_due(&s, wrote + 600000u));
+    }
+    assert(lte_export_suspects(&s, sus, LTE_MAX_SUSPECTS) == LTE_MAX_SUSPECTS);
+    assert(sus[0].pci == 51 && sus[3].pci == 54);   // the oldest made room
+
+    // After a restart it is judged at the first scan, not taken in by the free scans.
+    lte_init(&s);
+    lte_import_baseline(&s, saved, n, 0);
+    lte_import_suspects(&s, sus, 4);
+    sentinel_cell_t c = mk_cell(54, 100, -300);
+    c.mhz_x10 = 18100;
+    lte_ingest_cell(&s, &c, scan_t(0));
+    assert(scan_place(&s, 0, 1, 6, 100) == 0);
+    lte_ingest_cell(&s, &c, scan_t(1));
+    assert(scan_place(&s, 1, 1, 6, 100) == LTE_ANOM_STRONG_UNKNOWN);
+
+    lte_begin_safe(&s, scan_t(2), SAFE_MS);
+    assert(lte_export_suspects(&s, sus, LTE_MAX_SUSPECTS) == 0 && lte_suspects_due(&s, scan_t(2)));
+}
+
 // More cells than the baseline holds: the weakest go, not the first ones found.
 static void test_trim_keeps_strong(void)
 {
@@ -1557,6 +1671,11 @@ int main(void)
     test_learning_gives_up();
     test_home_needs_half();
     test_trim_keeps_strong();
+    test_safe_elsewhere();
+    test_trim_drops_unheard();
+    test_one_cell_left();
+    test_learning_ignores_empty_scan();
+    test_suspects();
     sim_fake_misses_scans(95);
     sim_fake_misses_scans(80);
     sim_fake_misses_scans(60);

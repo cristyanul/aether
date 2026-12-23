@@ -89,7 +89,8 @@ static void test_settled(void)
     printf("settled, 6 h: SCAN every %u..%u ms, every point within %u s, background %.1f %%, gap %u ms\n",
            (unsigned)W.min_iv, (unsigned)W.max_iv, (unsigned)(W.max_unseen / 1000), bg_pct,
            (unsigned)W.max_gap);
-    assert(W.min_iv >= 175000 && W.max_iv <= 185000 && W.scans - scans >= 119);
+    assert(W.min_iv >= 175000 && W.max_iv <= 190000 && W.scans - scans >= 119);
+    assert(100 * (W.listen_ms - listen) > 65 * (W.el - t0));
     assert(W.max_unseen <= HOUR);
     assert(bg_pct <= 15.0);
     assert(W.min_gap >= SPEC_MS && W.max_gap <= 5000);   // the carriers with 4 cells
@@ -99,7 +100,7 @@ static void test_settled(void)
     double b_spec = (3 + 60) * (double)SPEC_COST;
     double b_rest = 180000.0 - 60 * (double)SPEC_COST;
     double b_all = b_lte + b_spec + b_rest + 3 * 250.0;
-    printf("assumed: 0.15 s per point, 0.8 s per cell, 0.1 s per spectrum report, 8 carriers, 20 cells\n");
+    printf("assumed: 0.15 s per point, 0.8 s per cell, 0.35 s per spectrum report, 8 carriers, 20 cells\n");
     printf("shares  LTE / spectrum / listening: today %.0f/%.1f/%.0f %%, settled %.1f/%.1f/%.1f %%\n",
            100 * b_lte / b_all, 100 * b_spec / b_all, 100 * b_rest / b_all,
            100.0 * (double)(W.lte_ms - lte) / all, 100.0 * (double)(W.spec_ms - spec_ms) / all,
@@ -447,7 +448,8 @@ static void test_command_flood(void)
     }
     double pct = 100.0 * (double)(W.listen_ms - listen) / (double)(W.el - t0);
     printf("SCAN_LTE every 5 s for 1 h: %d passes, listening %.1f %%\n", W.scans - scans, pct);
-    assert(W.scans - scans <= 61 && pct >= 55.0);
+    // 50, not more: only the web page sends the command, and sensing is paused while it is open.
+    assert(W.scans - scans <= 61 && pct >= 50.0);
 }
 
 // 24 carriers with 5 cells each: a pass takes long, so they come further apart.
