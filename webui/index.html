@@ -235,7 +235,8 @@
                     <input type="file" id="fw-file" accept=".bin">
                 </div>
                 <button id="btn-ota" class="btn" style="margin-top: 0.5rem;">Upload &amp; Reboot</button>
-                <p id="ota-status" style="margin-top: 0.75rem; color: #a1a1aa; font-size: 0.85rem;"></p>
+                <p id="ota-status" role="status" style="margin-top: 0.75rem; color: #a1a1aa; font-size: 0.85rem;"></p>
+                <p style="margin-top: 0.5rem; color: #a1a1aa; font-size: 0.78rem;">Installed version: <span id="fw-version">—</span></p>
 
                 <button id="btn-reboot" class="btn danger" style="margin-top: 2rem;">Reboot Device</button>
             </div>
@@ -275,6 +276,7 @@
                         <a class="btn" href="/api/pcap" download="aether-capture.pcapng" style="text-decoration:none;text-align:center;">PCAPng</a>
                         <a class="btn" href="/api/events.jsonl" download="aether-events.jsonl" style="text-decoration:none;text-align:center;">JSONL</a>
                     </div>
+                    <p style="margin-top:.4rem;color:#a1a1aa;font-size:0.78rem;">JSONL: drone and fake access point lines come after all other lines, so the file is not sorted by time across the two parts.</p>
                 </details>
             </div>
 

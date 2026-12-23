@@ -11,7 +11,6 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define EVT_JSONL_PATH "/littlefs/events.jsonl"
 #define EVT_JSONL_MAX  32768u
 
 static void jsonl_append(const evlog_entry_t *e)
@@ -20,11 +19,12 @@ static void jsonl_append(const evlog_entry_t *e)
     if (stat("/littlefs", &st) != 0) return; // LittleFS not mounted yet
     char line[192];   // the longest entry, an escaped SSID, is under 150
     if (evlog_format_json(e, line, sizeof(line)) < 0) return;
+    const char *path = evlog_fakeable(e->kind) ? EVENTS_AIR_JSONL_PATH : EVENTS_JSONL_PATH;
     const char *mode = "a";
-    if (stat(EVT_JSONL_PATH, &st) == 0 && (size_t)st.st_size >= EVT_JSONL_MAX) {
+    if (stat(path, &st) == 0 && (size_t)st.st_size >= EVT_JSONL_MAX) {
         mode = "w"; // simple rotation at 32 KB
     }
-    FILE *f = fopen(EVT_JSONL_PATH, mode);
+    FILE *f = fopen(path, mode);
     if (!f) return;
     fprintf(f, "%s\n", line);
     fclose(f);

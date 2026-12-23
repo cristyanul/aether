@@ -12,6 +12,11 @@ void evlog_init(evlog_t *l)
     memset(l, 0, sizeof(*l));
 }
 
+bool evlog_fakeable(uint8_t kind)
+{
+    return kind == EVLOG_DRONE || kind == EVLOG_ROGUE_AP;
+}
+
 // Ring index of the entry `age` places after the oldest.
 static int slot(const evlog_t *l, int age)
 {
@@ -36,7 +41,7 @@ static void make_room(evlog_t *l, uint8_t kind)
 
 void evlog_append(evlog_t *l, const evlog_entry_t *e)
 {
-    if (e->kind == EVLOG_DRONE || e->kind == EVLOG_ROGUE_AP) make_room(l, e->kind);
+    if (evlog_fakeable(e->kind)) make_room(l, e->kind);
     l->e[l->head] = *e;
     l->head = (uint8_t)((l->head + 1) % EVLOG_CAP);
     if (l->count < EVLOG_CAP) l->count++;   // saturate; head wrap overwrites oldest

@@ -191,8 +191,12 @@ document.addEventListener('DOMContentLoaded', () => {
             status.innerText = text || (xhr.status === 200 ? 'Done.' : 'Error ' + xhr.status);
             btn.disabled = false;
         };
+        const started = Date.now();
         xhr.onerror = () => {
-            status.innerText = 'Connection lost before the device answered. The update may not be installed.';
+            // The device gives an upload 180 s; its answer can be lost when it closes mid-upload.
+            status.innerText = Date.now() - started >= 180000
+                ? 'The upload was too slow. Move closer to Aether and try again; the old version is still installed.'
+                : 'Connection lost before the device answered. If the version below has not changed after a minute, try again closer to Aether.';
             btn.disabled = false;
         };
         status.innerText = 'Uploading ' + file.name + ' (' + (file.size / 1024).toFixed(0) + ' KB)...';
@@ -311,6 +315,7 @@ async function fetchStatus() {
         if (warn) warn.style.display = st.swarm_default_key ? '' : 'none';
         const apWarn = document.getElementById('ap-open-warning');
         if (apWarn) apWarn.style.display = st.ap_open ? '' : 'none';
+        if (st.version) document.getElementById('fw-version').textContent = st.version;
         document.getElementById('conn-status').className = 'status-badge';
         document.getElementById('conn-status').innerText = 'Connected';
     } catch (e) {

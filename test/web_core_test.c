@@ -37,10 +37,32 @@ static void test_passwords(void) {
     CHECK(strcmp(web_password_error("parol\xc4\x83""12"), ASCII) == 0);
     CHECK(strcmp(web_password_error("tab\there1"), ASCII) == 0);
     CHECK(strcmp(web_password_error("del\x7fhere1"), ASCII) == 0);
+
+    // A stored password keeps working: only what WPA2 itself cannot take opens the access point.
     CHECK(web_password_wpa2("aether-Ab12"));
-    CHECK(!web_password_wpa2("short"));
+    CHECK(web_password_wpa2("parol\xc4\x83""1"));       // 8 bytes with an accent
+    memset(p, 'a', 61); strcpy(p + 61, "\xc4\x83");
+    CHECK(strlen(p) == 63 && web_password_wpa2(p));
+    memset(p, 'F', 64); p[64] = 0;
+    CHECK(web_password_wpa2(p));
+    p[63] = 'x';
+    CHECK(!web_password_wpa2(p));
+    memset(p, 'a', 65); p[65] = 0;
+    CHECK(!web_password_wpa2(p));
+    CHECK(!web_password_wpa2("1234567"));
     CHECK(!web_password_wpa2(""));
-    CHECK(!web_password_wpa2("parol\xc4\x83""12"));
+}
+
+// Only a refused password opens the access point; anything else is tried once more, then given up.
+static void test_ap_after_error(void) {
+    CHECK(web_ap_after_error(true, false, false) == WEB_AP_OPEN);
+    CHECK(web_ap_after_error(true, false, true) == WEB_AP_OPEN);
+    CHECK(web_ap_after_error(false, false, false) == WEB_AP_RETRY);
+    CHECK(web_ap_after_error(false, false, true) == WEB_AP_GIVE_UP);
+    CHECK(web_ap_after_error(false, true, false) == WEB_AP_RETRY);
+    CHECK(web_ap_after_error(false, true, true) == WEB_AP_GIVE_UP);
+    CHECK(web_ap_after_error(true, true, false) == WEB_AP_RETRY);    // nothing left to open
+    CHECK(web_ap_after_error(true, true, true) == WEB_AP_GIVE_UP);
 }
 
 // Just enough of a JSON reader to say whether a reply parses.
@@ -108,6 +130,7 @@ static void test_radar_json(void) {
 int main(void) {
     test_request_allowed();
     test_passwords();
+    test_ap_after_error();
     test_radar_json();
     if (g_fail) { printf("%d FAILED\n", g_fail); return 1; }
     printf("OK\n");

@@ -59,12 +59,13 @@ static int64_t s_epoch_offset_s = 0;
 // it webui_stop and the BOOT button.
 #define BODY_DEADLINE_MS  10000u
 #define OTA_DEADLINE_MS  180000u
+#define OTA_REFUSED_READ_MS 30000u
 
 // For the large replies, too big for the stack. Only the server task runs handlers, so one is enough.
 static char s_resp[4096];
 
 // ---------------------------------------------------------------- Wi-Fi SoftAP
-static void wifi_softap_start(void)
+static bool wifi_softap_start(void)
 {
     aether_cfg_t cfg;
     config_snapshot(&cfg);
@@ -84,19 +85,25 @@ static void wifi_softap_start(void)
         wc.ap.authmode = WIFI_AUTH_OPEN; // nothing WPA2 would take
     }
 
-    esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &wc);
-    if (err != ESP_OK && wc.ap.authmode != WIFI_AUTH_OPEN) {
-        // Better an open access point with its warning than a restart at every button press.
-        ESP_LOGE(TAG, "Wi-Fi refused the SoftAP password (%s)", esp_err_to_name(err));
-        memset(wc.ap.password, 0, sizeof(wc.ap.password));
-        wc.ap.authmode = WIFI_AUTH_OPEN;
-        err = esp_wifi_set_config(WIFI_IF_AP, &wc);
+    esp_err_t err;
+    bool retried = false;
+    while ((err = esp_wifi_set_config(WIFI_IF_AP, &wc)) != ESP_OK) {
+        ESP_LOGE(TAG, "SoftAP configuration failed: %s", esp_err_to_name(err));
+        web_ap_next_t next = web_ap_after_error(err == ESP_ERR_WIFI_PASSWORD,
+                                                wc.ap.authmode == WIFI_AUTH_OPEN, retried);
+        if (next == WEB_AP_GIVE_UP) return false;
+        if (next == WEB_AP_RETRY) {
+            retried = true;
+        } else {
+            memset(wc.ap.password, 0, sizeof(wc.ap.password));
+            wc.ap.authmode = WIFI_AUTH_OPEN;
+        }
     }
-    ESP_ERROR_CHECK(err);
 
     ESP_LOGW(TAG, "SoftAP up: SSID='%s' auth=%s  ->  http://192.168.4.1/",
              cfg.softap_ssid,
              wc.ap.authmode == WIFI_AUTH_OPEN ? "open" : "wpa2");
+    return true;
 }
 
 // The running access point, not the stored password: a new password applies only at the next webui_start.
@@ -215,7 +222,8 @@ static esp_err_t send_cjson(httpd_req_t *req, cJSON *root) {
 static esp_err_t save_failed(httpd_req_t *req) {
     httpd_resp_set_status(req, "500 Internal Server Error");
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"status\":\"Could not save the settings\"}");
+    return httpd_resp_sendstr(req,
+        "{\"status\":\"In use now, but not saved: these settings are lost at the next restart.\"}");
 }
 
 // ------------------------------------------------------------------- handlers
@@ -383,7 +391,7 @@ static esp_err_t api_config_post(httpd_req_t *req) {
 }
 
 static esp_err_t api_status_get(httpd_req_t *req) {
-    char buf[600];
+    char buf[700];
     uint32_t uptime = esp_log_timestamp() / 1000;
     int64_t epoch_s = s_epoch_offset_s > 0 ? (s_epoch_offset_s + (int64_t)uptime) : 0;
     uint32_t heap = esp_get_free_heap_size();
@@ -405,7 +413,7 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         "\"threats\":%lu,\"swarm_default_key\":%u,"
         "\"jam_active\":%u,\"jam_band\":%u,\"jam_peak\":%d,\"jam_rate\":%u,\"jam_dur\":%u,"
         "\"sentinel_connected\":%u,\"lte_anomaly\":%u,\"airtime_mode\":\"%s\","
-        "\"posture\":%u,\"drones\":%u,\"swarm_intel\":%lu,\"ap_open\":%u}",
+        "\"posture\":%u,\"drones\":%u,\"swarm_intel\":%lu,\"ap_open\":%u,\"version\":\"%s\"}",
         (unsigned long)uptime, (long long)epoch_s, (unsigned long)heap,
         (unsigned long)decoys_ble_rate(),
         (unsigned long)decoys_154_rate(),
@@ -418,7 +426,8 @@ static esp_err_t api_status_get(httpd_req_t *req) {
         (unsigned)js.peak_rate, (unsigned)js.duration_s,
         (unsigned)ss.connected, (unsigned)ss.lte_anomaly, airtime_mode_name(ab.mode),
         (unsigned)cfg.posture, (unsigned)drone_act,
-        (unsigned long)swarm_peer_intel_count(), (unsigned)ap_is_open());
+        (unsigned long)swarm_peer_intel_count(), (unsigned)ap_is_open(),
+        esp_app_get_description()->version);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
 }
@@ -438,10 +447,12 @@ static esp_err_t api_reboot_post(httpd_req_t *req) {
                          sizeof(esp_app_desc_t))
 
 // Every refusal and failure of an upload: the page must get the text, so the rest is read before closing.
-static esp_err_t ota_fail(httpd_req_t *req, httpd_err_code_t code, const char *msg, uint32_t start_ms)
+static esp_err_t ota_fail(httpd_req_t *req, httpd_err_code_t code, const char *msg)
 {
     httpd_resp_send_err(req, code, msg);
-    drain(req, start_ms, OTA_DEADLINE_MS);
+    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+    // Longer than any image can be: not worth the server's time.
+    if (!part || req->content_len <= part->size) drain(req, esp_log_timestamp(), OTA_REFUSED_READ_MS);
     return ESP_FAIL;
 }
 
@@ -459,7 +470,7 @@ static esp_err_t api_ota_post(httpd_req_t *req)
         ESP_LOGW(TAG, "OTA rejected: SoftAP is open (set a WPA2 password first)");
         return ota_fail(req, HTTPD_403_FORBIDDEN,
             "OTA is disabled on an open access point. Set a SoftAP password of 8 to 63 "
-            "characters, switch the web UI off and on with the BOOT button, then retry.", start);
+            "characters, switch the web UI off and on with the BOOT button, then retry.");
     }
 
     status_led_set(LED_STATE_OTA);
@@ -467,25 +478,25 @@ static esp_err_t api_ota_post(httpd_req_t *req)
     int total = req->content_len;
     if (total <= 0) {
         status_led_set(LED_STATE_ERROR);
-        return ota_fail(req, HTTPD_400_BAD_REQUEST, "empty upload", start);
+        return ota_fail(req, HTTPD_400_BAD_REQUEST, "empty upload");
     }
 
     const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
     if (!part) {
         status_led_set(LED_STATE_ERROR);
-        return ota_fail(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no OTA partition", start);
+        return ota_fail(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no OTA partition");
     }
     if ((uint32_t)total > part->size) {
         status_led_set(LED_STATE_ERROR);
         ESP_LOGE(TAG, "OTA image %d > partition %s (%lu)", total, part->label, (unsigned long)part->size);
-        return ota_fail(req, HTTPD_400_BAD_REQUEST, "image too large for partition", start);
+        return ota_fail(req, HTTPD_400_BAD_REQUEST, "image too large for partition");
     }
     ESP_LOGW(TAG, "OTA -> %s (%d bytes incoming)", part->label, total);
 
     esp_ota_handle_t h;
     if (esp_ota_begin(part, total, &h) != ESP_OK) {
         status_led_set(LED_STATE_ERROR);
-        return ota_fail(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ota_begin failed", start);
+        return ota_fail(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ota_begin failed");
     }
 
     char    buf[1024];
@@ -494,6 +505,7 @@ static esp_err_t api_ota_post(httpd_req_t *req)
     int     received = 0;
     int     next_pct = 10;
     bool    ok = true;
+    bool    too_slow = false;
     bool    header_ok = false;
 
     while (received < total) {
@@ -502,6 +514,7 @@ static esp_err_t api_ota_post(httpd_req_t *req)
         int r = recv_some(req, buf, want, start, OTA_DEADLINE_MS);
         if (r <= 0) {
             ESP_LOGE(TAG, "OTA recv error %d at %d/%d", r, received, total);
+            too_slow = r == HTTPD_SOCK_ERR_TIMEOUT || esp_log_timestamp() - start >= OTA_DEADLINE_MS;
             ok = false;
             break;
         }
@@ -563,7 +576,11 @@ static esp_err_t api_ota_post(httpd_req_t *req)
         status_led_set(LED_STATE_ERROR);
         ESP_LOGE(TAG, "OTA aborted (received %d/%d, ok=%d, header_ok=%d)",
                  received, total, ok, header_ok);
-        return ota_fail(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OTA failed", start);
+        if (too_slow) {
+            return ota_fail(req, HTTPD_408_REQ_TIMEOUT, "The upload was too slow. Move closer to Aether "
+                            "and try again; the old version is still installed.");
+        }
+        return ota_fail(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OTA failed");
     }
     return ESP_OK;
 }
@@ -954,9 +971,25 @@ static esp_err_t api_pcap_get(httpd_req_t *req) {
     return err;
 }
 
+// Both event files, one after the other; every line carries its boot and uptime.
 static esp_err_t api_events_jsonl_get(httpd_req_t *req) {
+    static const char *const paths[] = { EVENTS_JSONL_PATH, EVENTS_AIR_JSONL_PATH };
+    httpd_resp_set_type(req, "application/x-ndjson");
     httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"aether-events.jsonl\"");
-    return serve_file(req, "/littlefs/events.jsonl", "application/x-ndjson");
+    char chunk[1024];
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(paths[i], "rb");
+        if (!f) continue;   // nothing of this sort recorded yet
+        size_t n;
+        while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+            if (httpd_resp_send_chunk(req, chunk, n) != ESP_OK) {
+                fclose(f);
+                return ESP_FAIL;
+            }
+        }
+        fclose(f);
+    }
+    return httpd_resp_send_chunk(req, NULL, 0);
 }
 
 static httpd_handle_t srv = NULL;
@@ -1150,9 +1183,26 @@ static void littlefs_mount_once(void)
     mounted = true;
 }
 
-void webui_start(void)
+// Wi-Fi back to STA and everything webui_start paused running again.
+static void back_to_sensing(void)
 {
-    if (srv != NULL) return;
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+    esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
+#endif
+    ESP_ERROR_CHECK(esp_wifi_stop());
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    swarm_init();
+    esp_wifi_set_promiscuous(true);
+    decoys_wifi_set_paused(false);
+    decoys_154_set_paused(false);
+    sniff_ble_start();
+    world_sensor_set_frozen(false);
+}
+
+bool webui_start(void)
+{
+    if (srv != NULL) return true;
     ESP_LOGW(TAG, "Starting Web UI...");
 
     littlefs_mount_once();
@@ -1169,7 +1219,10 @@ void webui_start(void)
     (void)esp_now_deinit();
     ESP_ERROR_CHECK(esp_wifi_stop());
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
-    wifi_softap_start();
+    if (!wifi_softap_start()) {
+        back_to_sensing();
+        return false;
+    }
     ESP_ERROR_CHECK(esp_wifi_start());
     esp_wifi_set_max_tx_power(78); // 19.5 dBm (matches IDF softAP example)
     esp_wifi_set_ps(WIFI_PS_NONE);
@@ -1188,6 +1241,8 @@ void webui_start(void)
              (int)chk.ap.ssid_len, (const char *)chk.ap.ssid,
              ch, (int)pwr, (int)chk.ap.authmode);
     http_start();
+    if (!srv) back_to_sensing();
+    return srv != NULL;
 }
 
 void webui_stop(void)
@@ -1204,16 +1259,5 @@ void webui_stop(void)
     s_ws_fds[1] = -1;
     httpd_stop(srv);
     srv = NULL;
-#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
-    esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
-#endif
-    ESP_ERROR_CHECK(esp_wifi_stop());
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_start());
-    swarm_init();
-    esp_wifi_set_promiscuous(true);
-    decoys_wifi_set_paused(false);
-    decoys_154_set_paused(false);
-    sniff_ble_start();
-    world_sensor_set_frozen(false);
+    back_to_sensing();
 }

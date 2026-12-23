@@ -157,6 +157,11 @@ static int in_order(const evlog_t *l) {
     return 1;
 }
 
+static void test_which_kinds_anyone_can_fake(void) {
+    for (int k = EVLOG_NONE; k <= EVLOG_ROGUE_AP; k++)
+        CHECK(evlog_fakeable((uint8_t)k) == (k == EVLOG_DRONE || k == EVLOG_ROGUE_AP));
+}
+
 static void test_fakeable_kinds_hold_eight_slots(void) {
     evlog_t l; evlog_init(&l);
     uint16_t t = 0;
@@ -267,6 +272,7 @@ int main(void) {
     test_cell_anomaly_round_trips();
     test_drone_and_rogue_ap_round_trip();
     test_rate_bucket();
+    test_which_kinds_anyone_can_fake();
     test_fakeable_kinds_hold_eight_slots();
     test_full_log_keeps_other_kinds();
     test_old_log_with_more_than_eight();

@@ -45,6 +45,9 @@ typedef struct {
     evlog_entry_t e[EVLOG_CAP];
 } evlog_t;
 
+// True for the kinds anyone nearby can fake: capped in the log and kept in their own file.
+bool evlog_fakeable(uint8_t kind);
+
 void evlog_init(evlog_t *l);
 void evlog_append(evlog_t *l, const evlog_entry_t *e);
 // Copy up to `max` entries, newest-first, into out. Returns the number copied.

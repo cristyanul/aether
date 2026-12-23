@@ -8,6 +8,11 @@
 // a glance. Call events_start() once at boot; producers call events_record_*.
 void events_start(void);
 
+// The same entries as JSON lines on LittleFS. Drones and fake access points have their own file, so a
+// flood of them cannot rotate everything else away. Each file starts over at 32 KB.
+#define EVENTS_JSONL_PATH     "/littlefs/events.jsonl"
+#define EVENTS_AIR_JSONL_PATH "/littlefs/events_air.jsonl"
+
 void events_record_jam(uint8_t band, int8_t peak_energy, uint16_t peak_rate, uint16_t duration_s);
 void events_record_follower(uint8_t radio, uint8_t tracker_kind, int8_t rssi, uint16_t minutes);
 void events_record_kind_alert(uint8_t tracker_kind, uint8_t present, uint8_t baseline);

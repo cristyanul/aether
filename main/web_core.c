@@ -26,8 +26,15 @@ const char *web_password_error(const char *pass)
 
 bool web_password_wpa2(const char *pass)
 {
-    if (strlen(pass) == 64) return strspn(pass, "0123456789abcdefABCDEF") == 64;
-    return !web_password_error(pass);
+    size_t len = strlen(pass);
+    if (len == 64) return strspn(pass, "0123456789abcdefABCDEF") == 64;
+    return len >= 8 && len < 64;
+}
+
+web_ap_next_t web_ap_after_error(bool password_refused, bool is_open, bool retried)
+{
+    if (password_refused && !is_open) return WEB_AP_OPEN;
+    return retried ? WEB_AP_GIVE_UP : WEB_AP_RETRY;
 }
 
 // Appends one piece only if `keep` bytes stay free after it.

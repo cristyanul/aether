@@ -107,6 +107,9 @@ void app_main(void)
 
     wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
+    // Nothing reads a Wi-Fi configuration back after a restart (config.c keeps Aether's own), so the
+    // driver need not store one: fewer flash writes and no NVS errors from Wi-Fi.
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_start());
 
@@ -143,8 +146,8 @@ void app_main(void)
             ui_active = !ui_active;
             if (ui_active) {
                 if (ps_active) { esp_wifi_set_ps(WIFI_PS_NONE); ps_active = false; }
-                webui_start();
-                status_led_set(LED_STATE_MAINTENANCE);
+                ui_active = webui_start();
+                status_led_set(ui_active ? LED_STATE_MAINTENANCE : LED_STATE_RUNNING);
                 last_maint_log = 0;
             } else {
                 webui_stop();
