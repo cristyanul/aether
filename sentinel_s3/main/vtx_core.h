@@ -5,6 +5,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+// What the S3 is tuned to for the bursts, and what it reports for any control link: the C6 takes another
+// frequency for another drone, and a link that hops has none of its own.
+#define FHSS_MHZ        2440
 #define FHSS_BURSTS     14
 #define FHSS_GAP_US     3100    // least time between two bursts: longer than any Bluetooth packet (2.9 ms)
 #define FHSS_SWEEPS     5       // channels are collected over this many sweeps

@@ -82,6 +82,7 @@ In quiet air the page's "CFO listening" share should be about 25 % (39 % of 67 %
 - A stranger who stays close to you through 3 changes of surroundings is flagged like a follower. In a crowd this now happens more often, because Aether no longer forgets these people: with 80 around, of whom 15 % stay 2 to 5 minutes, up to 23 in 10 minutes instead of up to 12 (one-time simulation).
 - Somebody can make the surroundings look unchanged by sending fixed addresses nearby. A follower is then not found. What you can notice is only silence: no follower and no trace of one, although you moved through busy, different places. With the S3, a move that changes the cell towers still counts as a change of surroundings.
 - When many devices are flagged at once, the page shows the 20 most important and says how many there are. The log and the alerts take the most important first: 10 at once, then one every 6 s. Trackers and other devices take turns, because a tracker kind is easily faked. Followers that stopped being flagged before their turn are counted under "Event timeline".
+- After a long time of following, a device that goes away and returns within about 20 minutes is shown on the page at once, but not logged or alerted a second time.
 - Somebody who sends many made-up addresses (50 new ones a second) does not hide a follower that was already near you in two scenes of 45 s (same test). One that comes during such a flood can be missed.
 - Tapping "Trust" on a device that has already left the table stores it as a fixed address, even if it changes.
 - After a restart of the C6, one decoy of its own S3 may be counted once.
@@ -160,8 +161,9 @@ Switching jam detection off during an alarm sends no "ended" alert.
   - Strong links (25 dB above the noise in 1 MHz) are found in 95 % of runs within 40 s at 150 to 500 packets a second, 50 s at 100 and 79 s at 50.
   - Weak links (18 dB) take longer: 171 s at 500 packets a second, 95 s at 333, 43 to 46 s at 150 and 250, 56 s at 100, 82 s at 50. Below about 16 dB they are missed.
   - Under a phone call or a busy Bluetooth connection that is stronger than the link, it takes about 100 to 160 s.
+  - A control link is always shown at 2440 MHz, the middle of the range the S3 looks at. It has no frequency of its own. It stays one entry, but when it is not heard for 2 minutes it is logged and alerted again: about 0.7 times an hour for a strong link at 50 packets a second, 7 times for a weak one at 500 (one-time simulation).
   - **Not found:** the fast ELRS modes that change channel every 2 to 4 ms (F1000, F500, D500, D250), and control links of other makers whose channels lie on whole MHz.
-- Bluetooth and Zigbee hop or share channels too, but on whole MHz. Phone calls (also with 40 or 20 channels next to busy Wi-Fi), music, game controllers, Bluetooth Low Energy connections and three Zigbee networks raised a false drone alarm in at most 3 of 2,000 runs of 11 minutes each (same simulation). It allows the 150 kHz of frequency error that the Bluetooth specification permits. A device outside the specification can raise more.
+- Bluetooth and Zigbee hop or share channels too, but on whole MHz. Phone calls (also with 40 or 20 channels next to busy Wi-Fi), music, game controllers, Bluetooth Low Energy connections and three Zigbee networks raised a false drone alarm in at most 3 of 2,000 runs of 11 minutes each (same simulation). It allows the 150 kHz of frequency error that the Bluetooth specification permits. A device outside the specification can raise more. A Bluetooth Low Energy link at 2 Mbit/s whose frequency error stays near the edge of its tolerance (about 175 to 200 kHz, both crystals together) can still raise a control link alarm.
 - Remote ID over Wi-Fi is read to the end of the frame, but only while the C6 is on the drone's channel.
 - A wide video signal at medium strength (about -45 to -55 dBm on the S3's uncalibrated scale) can be missed when the S3's converter noise is high. That noise is not measured (one-time simulation).
 - "Known drone name or maker" is a guess from the network name or address. A camera or gimbal of a drone maker can trigger it.
@@ -173,7 +175,7 @@ Switching jam detection off during an alarm sends no "ended" alert.
 - After a failed join Aether waits longer each time, up to 15 minutes. So a false network can delay the real one by that much. Too little memory delays an alert in the same way.
 - With `http` instead of `https`, everyone on that network can read the alert. Certificate dates are not checked. Servers with rare certificate authorities fail.
 - Up to 8 alerts wait. An alert is given up after 5 failed sends. A restart loses them.
-- A jammer switched on and off on purpose can cause up to about 240 messages an hour (one-time simulation; the code allows at most 600). That can use up the daily allowance of a free alert service.
+- A jammer switched on and off on purpose can cause up to about 320 messages an hour (one-time simulation; the code allows at most 600). That can use up the daily allowance of a free alert service.
 - Open and hidden networks are not supported. An iPhone hotspot stops announcing its name a while after its settings page is closed.
 
 ### Phone companion over Bluetooth

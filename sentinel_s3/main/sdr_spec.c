@@ -220,11 +220,10 @@ static bool detect_elrs_fhss(sentinel_vtx_t *hit)
 {
     if (!hit) return false;
     stage_gain(FHSS_STAGE);
-    if (!tune(2440)) return false;
+    if (!tune(FHSS_MHZ)) return false;
 
     fhss_begin(&s_fhss);
     int8_t best_dbm = -98;
-    uint16_t best_mhz = 2440;
     bool over = false;
     const float *psd = s_scratch->psd;
 
@@ -253,14 +252,13 @@ static bool detect_elrs_fhss(sentinel_vtx_t *hit)
             fhss_no_burst(&s_fhss);
         } else if (fhss_burst(&s_fhss, khz) && pwr_to_dbm(power) > best_dbm) {
             best_dbm = pwr_to_dbm(power);
-            best_mhz = (uint16_t)(2440 + khz / 1000);
         }
     }
 
     s_lo_next[FHSS_STAGE] = over;
 
     if (fhss_found(&s_fhss)) {
-        hit->mhz      = best_mhz;
+        hit->mhz      = FHSS_MHZ;
         hit->bw_mhz   = 2;
         hit->peak_dbm = best_dbm;
         hit->kind     = 3; // 3 = RC/FHSS (ELRS narrowband hop)

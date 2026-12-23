@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "drone_detect.h"
 #include "spec_core.h"
 #include "../sentinel_s3/main/vtx_core.h"
 
@@ -145,6 +146,42 @@ static int cmp(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+typedef struct { uint32_t key[4]; double phase[4]; int off[4]; } air_t;
+
+static air_t new_air(const scene_t *s)
+{
+    air_t a;
+    for (int i = 0; i < 4; i++) {
+        a.key[i] = (uint32_t)(unit() * 4294967296.0);
+        a.phase[i] = unit() * 3;
+        // Both crystals. The Bluetooth specification allows 150 kHz; the S3's own may add about 24.
+        a.off[i] = (int)((2 * unit() - 1) * (s->link[i].plan == ELRS ? 50 : 174));
+    }
+    return a;
+}
+
+// One sweep at time t: true when it reports a control link.
+static bool sweep(fhss_t *f, const scene_t *s, const air_t *a, double t)
+{
+    fhss_begin(f);
+    for (int b = 0; b < FHSS_BURSTS; b++) {
+        double at = t + fhss_at_us[b] * 1e-6 + unit() * 1e-4;
+        int i = 0, mhz = 0;
+        for (; i < 4 && s->link[i].period > 0; i++) {
+            if ((mhz = on_air(&s->link[i], at + a->phase[i], a->key[i]))) break;
+        }
+        look_t l = {0};
+        if (mhz >= FIRST && mhz < FIRST + CHANS) {
+            l = s_look[s->link[i].kind][mhz - FIRST][(int)(unit() * LOOKS)];
+        }
+        if (l.ok) (void)fhss_burst(f, l.khz + a->off[i]);
+        else fhss_no_burst(f);
+    }
+    return fhss_found(f);
+}
+
+static double next_sweep(void) { return SWEEP_S - 0.1 + 0.2 * unit(); }
+
 // Runs of 11 minutes with a report, of RUNS. *p95: seconds after which 95 % of all runs had one, 0 if fewer did.
 static int runs_found(const scene_t *s, double *p95)
 {
@@ -152,32 +189,10 @@ static int runs_found(const scene_t *s, double *p95)
     int found = 0;
     for (int run = 0; run < RUNS; run++) {
         fhss_t f = {0};
-        uint32_t key[4];
-        double phase[4];
-        int off[4];
-        for (int i = 0; i < 4; i++) {
-            key[i] = (uint32_t)(unit() * 4294967296.0);
-            phase[i] = unit() * 3;
-            // Both crystals. The Bluetooth specification allows 150 kHz; the S3's own may add about 24.
-            off[i] = (int)((2 * unit() - 1) * (s->link[i].plan == ELRS ? 50 : 174));
-        }
+        air_t a = new_air(s);
         double t = 0;
-        for (int w = 0; w < SWEEPS; w++, t += SWEEP_S - 0.1 + 0.2 * unit()) {
-            fhss_begin(&f);
-            for (int b = 0; b < FHSS_BURSTS; b++) {
-                double at = t + fhss_at_us[b] * 1e-6 + unit() * 1e-4;
-                int i = 0, mhz = 0;
-                for (; i < 4 && s->link[i].period > 0; i++) {
-                    if ((mhz = on_air(&s->link[i], at + phase[i], key[i]))) break;
-                }
-                look_t l = {0};
-                if (mhz >= FIRST && mhz < FIRST + CHANS) {
-                    l = s_look[s->link[i].kind][mhz - FIRST][(int)(unit() * LOOKS)];
-                }
-                if (l.ok) (void)fhss_burst(&f, l.khz + off[i]);
-                else fhss_no_burst(&f);
-            }
-            if (fhss_found(&f)) {
+        for (int w = 0; w < SWEEPS; w++, t += next_sweep()) {
+            if (sweep(&f, s, &a, t)) {
                 after[found++] = t + SWEEP_S;
                 break;
             }
@@ -242,6 +257,30 @@ static void test_control_links(void)
     for (int i = 0; i < 6; i++) {
         assert(runs_found(&s_elrs[i], &p95) == RUNS);
         assert(p95 > 0 && p95 <= limit[i]);
+    }
+}
+
+// The C6's side: a link that hops for an hour is one drone, and new only once. Slow links (100 and 50 Hz) can go
+// unheard for more than DRONE_STALE_MS, and then count as new again: 0.04 and 0.7 times an hour (500 hours each).
+static void test_one_link_is_one_drone(void)
+{
+    static drone_state_t d;
+    for (int i = 0; i < 6; i++) {
+        fhss_t f = {0};
+        air_t a = new_air(&s_elrs[i]);
+        int fresh = 0, reports = 0;
+        double quiet = 0, last = 0;
+        drone_init(&d);
+        for (double t = 0; t < 3600; t += next_sweep()) {
+            if (!sweep(&f, &s_elrs[i], &a, t)) continue;
+            if (reports++ && t - last > quiet) quiet = t - last;
+            last = t;
+            fresh += drone_ingest_vtx(&d, FHSS_MHZ, 2, -40, 3, (uint32_t)(t * 1000) + 1);
+        }
+        printf("  %s for an hour: %d reports, %.0f s apart at most, %d drones, %d new\n", s_elrs[i].name, reports,
+               quiet, d.ntracks, fresh);
+        assert(d.ntracks == 1);
+        assert(fresh == 1 || i >= 4);
     }
 }
 
@@ -338,6 +377,7 @@ int main(void)
     take_looks(25, KINDS);
     printf("25 dB:\n");
     test_control_links();
+    test_one_link_is_one_drone();
     test_bluetooth_and_zigbee();
     test_harder_links();
     test_spots();
