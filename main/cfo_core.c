@@ -28,16 +28,22 @@
 #define FIR_HALF      5
 #define TURN_STEPS    512
 #define TAIL_MARGIN   0.9f                  // see tail_bits_ok
+#define MIX_MAX       ((MAX_SYM + 2) * SPS) // a packet and a symbol on each side
+// Keeps a hot loop's registers its own: inlined into the scan, the S3 build spills them to the stack.
+#define HOT           __attribute__((noinline))
 
+// For one fit step, by the three bits around a symbol: the cos and sin of the turn that takes the carrier
+// and those bits out of each sample position, and what the bits add to the data phase and to its slope (in
+// units of pi/2), summed over the samples of a block's first and of its second symbol.
 typedef struct {
-    float re[8][3 * SPS], im[8][3 * SPS];   // conjugated waveforms, offset already in them
-    int   n0;                               // first sample of symbol 0
-} tmpl_t;
+    float c[8][SPS], s[8][SPS];
+    float p[2][8], d[2][8];
+} step_tab_t;
 
 struct cfo_work {
-    tmpl_t  tmpl;
-    float   re[CFO_WIN_MAX], im[CFO_WIN_MAX];   // channel-filtered samples
     float   disc[CFO_WIN_MAX];                  // phase step over one symbol, radians
+    float   zr[MIX_MAX], zi[MIX_MAX];           // the packet's samples with the carrier taken out
+    step_tab_t tab;
     float   pwr[GATE_BLOCKS], sorted[GATE_BLOCKS];
     uint8_t active[GATE_BLOCKS];
     uint8_t bit[MAX_SYM];
@@ -179,24 +185,8 @@ static void init_cos(void)
     }
 }
 
-// Gaussian (BT 0.5) filtered unit symbol pulse starting at 0, and its integral up to x.
+// Gaussian (BT 0.5) filtered unit symbol pulse starting at 0.
 #define PULSE_SIGMA 0.26501f                // sqrt(ln 2) / (2 pi 0.5), in symbols
-
-static float pulse(float x)
-{
-    const float k = 1.0f / (1.41421356f * PULSE_SIGMA);
-    return 0.5f * (erff(x * k) - erff((x - 1.0f) * k));
-}
-
-static float pulse_int(float x)
-{
-    const float k = 1.0f / (1.41421356f * PULSE_SIGMA);
-    const float a = PULSE_SIGMA * 0.79788456f;                  // sigma * sqrt(2/pi)
-    float u = x - 1.0f;
-    float hi = x * erff(x * k) + a * expf(-x * x * k * k);
-    float lo = u * erff(u * k) + a * expf(-u * u * k * k);
-    return 0.5f * (hi - lo) + 0.5f;
-}
 
 // ---- packet bits -----------------------------------------------------------
 
@@ -252,7 +242,10 @@ static bool energy_gate(const int16_t *iq, size_t n, cfo_work_t *w)
             float i = (float)iq[2 * s], q = (float)iq[2 * s + 1];
             sum += i * i + q * q;
         }
-        float p = sum / (float)(end - (size_t)b * GATE_BLK);
+        size_t len = end - (size_t)b * GATE_BLK;
+        // A product, not a division, for whole blocks (the S3 has no divide instruction). Same result:
+        // the length is a power of two.
+        float p = len == GATE_BLK ? sum * (1.0f / (float)GATE_BLK) : sum / (float)len;
         w->pwr[b] = p;
         int k = b;
         for (; k > 0 && w->sorted[k - 1] > p; k--) w->sorted[k] = w->sorted[k - 1];
@@ -270,40 +263,95 @@ static bool energy_gate(const int16_t *iq, size_t n, cfo_work_t *w)
     return any;
 }
 
-// Channel filter (about +/-0.65 MHz) and discriminator, only where the gate is open.
-static void filter_active(const int16_t *iq, int n, cfo_work_t *w)
+// atan2 to within 2e-5 rad (Abramowitz and Stegun 4.4.49), a fraction of the cost of atan2f. Zero for 0, 0.
+static float atan2_fast(float y, float x)
+{
+    float ax = fabsf(x), ay = fabsf(y);
+    float hi = ax > ay ? ax : ay, lo = ax > ay ? ay : ax;
+    if (hi == 0.0f) return 0.0f;
+    float z = lo / hi, z2 = z * z;
+    float a = z * (0.9998660f + z2 * (-0.3302995f + z2 * (0.1801410f + z2 * (-0.0851330f + z2 * 0.0208351f))));
+    if (ay > ax) a = 0.5f * PI_F - a;
+    if (x < 0.0f) a = PI_F - a;
+    return y < 0.0f ? -a : a;
+}
+
+// Channel filter (about +/-0.65 MHz) for samples [from, to) into re, im. Symmetric, so each pair of taps
+// is added first; written out so the compiler keeps the taps in registers.
+static void channel_filter(const int16_t *iq, int n, int from, int to, float *re, float *im)
 {
     static const float H[FIR_HALF + 1] = {
         -0.00475670f, -0.01092434f, 0.00334822f, 0.09779121f, 0.25026577f, 0.32855167f
     };
-    for (int s = 0; s < n; s++) {
-        float re = 0.0f, im = 0.0f;
-        if (w->active[s / GATE_BLK]) {
+    const float h0 = H[0], h1 = H[1], h2 = H[2], h3 = H[3], h4 = H[4], h5 = H[5];
+    for (int m = from; m < to; m++) {
+        const int16_t *x = iq + 2 * m;
+        float i, q;
+        if (m >= FIR_HALF && m + FIR_HALF < n) {
+#define PAIR(k, c) ((float)(x[(c) - 2 * (k)] + x[(c) + 2 * (k)]))
+            i = h5 * (float)x[0] + h4 * PAIR(1, 0) + h3 * PAIR(2, 0) + h2 * PAIR(3, 0) + h1 * PAIR(4, 0)
+              + h0 * PAIR(5, 0);
+            q = h5 * (float)x[1] + h4 * PAIR(1, 1) + h3 * PAIR(2, 1) + h2 * PAIR(3, 1) + h1 * PAIR(4, 1)
+              + h0 * PAIR(5, 1);
+#undef PAIR
+        } else {                                  // window edge: the taps outside have no sample
+            i = q = 0.0f;
             for (int k = -FIR_HALF; k <= FIR_HALF; k++) {
-                int m = s + k;
-                if (m < 0 || m >= n) continue;
+                if (m + k < 0 || m + k >= n) continue;
                 float h = H[FIR_HALF - (k < 0 ? -k : k)];
-                re += h * (float)iq[2 * m];
-                im += h * (float)iq[2 * m + 1];
+                i += h * (float)x[2 * k];
+                q += h * (float)x[2 * k + 1];
             }
         }
-        w->re[s] = re;
-        w->im[s] = im;
+        *re++ = i;
+        *im++ = q;
     }
-    for (int s = 0; s < n; s++) {
+}
+
+// Discriminator of block b: zero where the gate is closed, and at samples that would need a filtered
+// sample from a closed block.
+static HOT void disc_block(const int16_t *iq, int n, int b, cfo_work_t *w)
+{
+    int first = b * GATE_BLK, end = first + GATE_BLK < n ? first + GATE_BLK : n;
+    if (!w->active[b]) {
+        memset(&w->disc[first], 0, (size_t)(end - first) * sizeof(w->disc[0]));
+        return;
+    }
+    // Filtered samples from first - SPS/2 to end + SPS/2: the block, and SPS/2 of each neighbour.
+    float re[GATE_BLK + SPS] = { 0 }, im[GATE_BLK + SPS] = { 0 };
+    int lo = b > 0 && w->active[b - 1] ? first - SPS / 2 : first;
+    int hi = end < n && w->active[b + 1] ? (end + SPS / 2 < n ? end + SPS / 2 : n) : end;
+    channel_filter(iq, n, lo, hi, &re[lo - first + SPS / 2], &im[lo - first + SPS / 2]);
+    for (int s = first; s < end; s++) {
         float d = 0.0f;
-        if (w->active[s / GATE_BLK] && s >= SPS / 2 && s + SPS / 2 < n) {
-            int a = s - SPS / 2, b = s + SPS / 2;
-            d = atan2f(w->im[b] * w->re[a] - w->re[b] * w->im[a],
-                       w->re[b] * w->re[a] + w->im[b] * w->im[a]);
+        if (s >= SPS / 2 && s + SPS / 2 < n) {
+            int a = s - first, c = a + SPS;                   // samples s - SPS/2 and s + SPS/2
+            d = atan2_fast(im[c] * re[a] - re[c] * im[a], re[c] * re[a] + im[c] * im[a]);
         }
         w->disc[s] = d;
     }
 }
 
+// Cheap rejection that loses nothing: false only when aa_match would find two errors or more. With at
+// most one bit on the wrong side of the level, of any disjoint pairs of a one and a zero at most one can
+// have the one not above the zero.
+static inline bool aa_possible(const float *disc)
+{
+    static const uint8_t PAIR[8][2] = {                       // index of a one, of a zero
+        { 1, 0 }, { 2, 3 }, { 4, 5 }, { 7, 8 }, { 13, 14 }, { 16, 17 }, { 19, 18 }, { 23, 22 },
+    };
+    int inverted = 0;
+#pragma GCC unroll 8
+    for (int k = 0; k < 8; k++) {
+        inverted += !(disc[SPS * PAIR[k][0]] > disc[SPS * PAIR[k][1]]);
+        if (inverted > 1) return false;
+    }
+    return true;
+}
+
 // Bit errors of an access address whose first symbol is centred on sample s. The decision level is
 // halfway between the mean of the ones and the mean of the zeros, so no offset has to be known.
-static int aa_match(const float *disc, int s, float *level, float *contrast)
+static HOT int aa_match(const float *disc, int s, float *level, float *contrast)
 {
     float one = 0.0f, zero = 0.0f;
     for (int k = 0; k < 32; k++) {
@@ -322,41 +370,69 @@ static int aa_match(const float *disc, int s, float *level, float *contrast)
     return errs;
 }
 
-// Noncoherent decision over three symbols: correlate with all eight neighbour patterns and keep the
-// middle bit of the best one. About 2 dB better than the discriminator, which matters for the MAC.
-static void make_templates(tmpl_t *t, float t0, float f)
+// Data phase templates, without carrier: cos and sin of pi/2 (a0 q(u) - q(u - 1) + a2 q(u - 2)) at
+// u = i / SPS, q = pulse_int, for (a0, a2) = (-1,-1), (1,-1), (-1,1), (1,1). The other four patterns of
+// three bits are these phases negated. Symbols start on whole samples here, so they never change.
+static const float TPL[3 * SPS][4][2] = {
+    { { 0.98624194f, -0.16530831f }, { 0.98624456f, 0.16529267f }, { 0.98624194f, -0.16530831f }, { 0.98624456f, 0.16529267f } },
+    { { 0.90842855f, -0.41804016f }, { 0.90866775f, 0.41751996f }, { 0.90842855f, -0.41804016f }, { 0.90866775f, 0.41751996f } },
+    { { 0.70373092f, -0.71046661f }, { 0.71046661f, 0.70373092f }, { 0.70373092f, -0.71046661f }, { 0.71046661f, 0.70373092f } },
+    { { 0.38241893f, -0.92398905f }, { 0.45251923f, 0.89175464f }, { 0.38241911f, -0.92398897f }, { 0.45251906f, 0.89175473f } },
+    { { -0.00000793f, -1.00000000f }, { 0.32606049f, 0.94534891f }, { 0.00000793f, -1.00000000f }, { 0.32604549f, 0.94535408f } },
+    { { -0.38268352f, -0.92387950f }, { 0.45277442f, 0.89162511f }, { -0.38215448f, -0.92409845f }, { 0.45226383f, 0.89188420f } },
+    { { -0.70710678f, -0.70710678f }, { 0.71381031f, 0.70033909f }, { -0.70033909f, -0.71381031f }, { 0.70710678f, 0.70710678f } },
+    { { -0.92387950f, -0.38268352f }, { 0.92409845f, 0.38215448f }, { -0.89162511f, -0.45277442f }, { 0.89188420f, 0.45226383f } },
+    { { -1.00000000f, -0.00000793f }, { 1.00000000f, -0.00000793f }, { -0.94534891f, -0.32606049f }, { 0.94535408f, 0.32604549f } },
+    { { -0.92398905f, 0.38241893f }, { 0.92398897f, -0.38241911f }, { -0.89175464f, -0.45251923f }, { 0.89175473f, 0.45251906f } },
+    { { -0.71046661f, 0.70373092f }, { 0.71046661f, -0.70373092f }, { -0.70373092f, -0.71046661f }, { 0.70373092f, 0.71046661f } },
+    { { -0.41804016f, 0.90842855f }, { 0.41804016f, -0.90842855f }, { -0.41751996f, -0.90866775f }, { 0.41751996f, 0.90866775f } },
+};
+
+// zr/zi[k], for k in [from, to): sample t0 - SPS + k turned back by f cycles per symbol, zero outside the
+// window. The phase origin is free: only magnitudes of sums are used.
+static void mix_down(const int16_t *iq, int n, int t0, float f, int from, int to, cfo_work_t *w)
 {
-    t->n0 = (int)ceilf(t0);
-    for (int i = 0; i < 3 * SPS; i++) {
-        float u = ((float)(t->n0 - t0) + (float)i) / (float)SPS;
-        float q0 = pulse_int(u), q1 = pulse_int(u - 1.0f), q2 = pulse_int(u - 2.0f);
-        for (int p = 0; p < 8; p++) {
-            float ph = 0.5f * PI_F * ((p & 1 ? q0 : -q0) + (p & 2 ? q1 : -q1) + (p & 4 ? q2 : -q2))
-                     + 2.0f * PI_F * f * (float)i / (float)SPS;
-            t->re[p][i] = cosf(ph);
-            t->im[p][i] = -sinf(ph);
+    float step = -2.0f * PI_F * f / (float)SPS;
+    float cs = cosf(step), ss = sinf(step);
+    float cr = cosf(step * (float)from), ci = sinf(step * (float)from);
+    for (int k = from; k < to; k++) {
+        int m = t0 - SPS + k;
+        float x = 0.0f, y = 0.0f;
+        if (m >= 0 && m < n) {
+            x = (float)iq[2 * m];
+            y = (float)iq[2 * m + 1];
         }
+        w->zr[k] = x * cr - y * ci;
+        w->zi[k] = x * ci + y * cr;
+        float t = cr * cs - ci * ss;              // the rotor drifts by parts in 1e4 over a packet
+        ci = cr * ss + ci * cs;
+        cr = t;
     }
 }
 
-static uint8_t decide_bit(const int16_t *iq, int n, const tmpl_t *t, int k)
+// Noncoherent decision over three symbols: correlate with all eight neighbour patterns and keep the
+// middle bit of the best one. About 2 dB better than the discriminator, which matters for the MAC.
+// A pattern and its complement have conjugate templates, so they share all four sums.
+static HOT uint8_t decide_bit(const cfo_work_t *w, int k)
 {
-    int first = t->n0 + SPS * (k - 1);
-    float best[2] = { -1.0f, -1.0f };
-    for (int p = 0; p < 8; p++) {
-        float cr = 0.0f, ci = 0.0f;
+    const float *zr = &w->zr[SPS * k], *zi = &w->zi[SPS * k];      // the three symbols around symbol k
+    float best0 = -1.0f, best1 = -1.0f;
+    for (int p = 0; p < 4; p += 2) {
+        float ar = 0, ai = 0, br = 0, bi = 0, cr = 0, ci = 0, dr = 0, di = 0;
         for (int i = 0; i < 3 * SPS; i++) {
-            int m = first + i;
-            if (m < 0 || m >= n) continue;
-            float x = (float)iq[2 * m], y = (float)iq[2 * m + 1];
-            cr += x * t->re[p][i] - y * t->im[p][i];
-            ci += x * t->im[p][i] + y * t->re[p][i];
+            float x = zr[i], y = zi[i];
+            float c = TPL[i][p][0], s = TPL[i][p][1];
+            ar += x * c; ai += y * c; br += x * s; bi += y * s;
+            c = TPL[i][p + 1][0]; s = TPL[i][p + 1][1];
+            cr += x * c; ci += y * c; dr += x * s; di += y * s;
         }
-        float e = cr * cr + ci * ci;
-        int mid = (p >> 1) & 1;
-        if (e > best[mid]) best[mid] = e;
+        float e;
+        e = (ar + bi) * (ar + bi) + (ai - br) * (ai - br); if (e > best0) best0 = e;
+        e = (cr + di) * (cr + di) + (ci - dr) * (ci - dr); if (e > best0) best0 = e;
+        e = (ar - bi) * (ar - bi) + (ai + br) * (ai + br); if (e > best1) best1 = e;
+        e = (cr - di) * (cr - di) + (ci + dr) * (ci + dr); if (e > best1) best1 = e;
     }
-    return best[1] > best[0];
+    return best1 > best0;
 }
 
 // ---- estimator -------------------------------------------------------------
@@ -371,26 +447,46 @@ typedef struct {
     float power;      // mean |iq|^2 over the samples used
 } fit_t;
 
-static float wrap_pi(float a) { return a - 2.0f * PI_F * floorf(a / (2.0f * PI_F) + 0.5f); }
+// floorf is a call on the S3, the cast and compare are not.
+static float wrap_pi(float a)
+{
+    float v = a * (0.5f / PI_F) + 0.5f;
+    int k = (int)v;
+    k -= (float)k > v;
+    return a - 2.0f * PI_F * (float)k;
+}
 
 // The waveform seen from a first sample n0. The sample grid repeats every symbol, so the pulse is
 // needed at only 4 x 3 points.
 typedef struct {
     int   n0;
     int   m0[SPS];                 // symbol in which sample n0 + i falls
+    int   split;                   // how many of the SPS samples from n0 fall in symbol m0[0]
     float q[SPS][3], dq[SPS][3];   // pulse integral and pulse of symbols m-1, m, m+1
 } grid_t;
 
 static void make_grid(grid_t *g, float t0, int n0)
 {
+    const float k = 1.0f / (1.41421356f * PULSE_SIGMA);
+    const float a = PULSE_SIGMA * 0.79788456f;                  // sigma * sqrt(2/pi)
     g->n0 = n0;
+    g->split = 0;
     for (int i = 0; i < SPS; i++) {
         float t = ((float)(n0 + i) - t0) / (float)SPS;
         g->m0[i] = (int)floorf(t);
+        g->split += g->m0[i] == g->m0[0];
         float frac = t - (float)g->m0[i];
+        // With x = frac + 1 - j the pulse of symbol m-1+j needs the same two terms at x and at x - 1:
+        // four points serve all three symbols.
+        float e[4], f[4];
+        for (int p = 0; p < 4; p++) {
+            float x = frac + 1.0f - (float)p;
+            e[p] = erff(x * k);
+            f[p] = x * e[p] + a * expf(-x * x * k * k);
+        }
         for (int j = 0; j < 3; j++) {
-            g->q[i][j] = pulse_int(frac + 1.0f - (float)j);
-            g->dq[i][j] = pulse(frac + 1.0f - (float)j);
+            g->q[i][j] = 0.5f * (f[j] - f[j + 1]) + 0.5f;
+            g->dq[i][j] = 0.5f * (e[j] - e[j + 1]);
         }
     }
 }
@@ -431,18 +527,168 @@ static void sum_bits(cfo_work_t *w, int nsym)
     for (int k = 0; k < nsym; k++) w->cum[k + 1] = (int16_t)(w->cum[k] + (w->bit[k] ? 1 : -1));
 }
 
+// The sums of one symbol block, derotated, the slow way: each sample from scratch. For the ends of the
+// packet, where a neighbour bit is missing.
+typedef struct {
+    float phase;          // of the derotated sum
+    float ref, dref;      // mean data phase and mean slope
+    float power;          // sum of |iq|^2
+} blk_t;
+
+static void edge_block(const int16_t *iq, int nsym, const cfo_work_t *w, const grid_t *g, const fit_t *ft,
+                       int b, blk_t *o)
+{
+    float yr = 0.0f, yi = 0.0f;
+    *o = (blk_t){ 0 };
+    for (int i = 0; i < SPS; i++) {
+        int s = g->n0 + SPS * b + i;
+        float ph, dph;
+        data_phase(w, g, nsym, b, i, &ph, &dph);
+        o->ref += ph;
+        o->dref += dph;
+        derotate(iq, s, ft, ph, &yr, &yi);
+        float x = (float)iq[2 * s], y = (float)iq[2 * s + 1];
+        o->power += x * x + y * y;
+    }
+    o->ref *= 1.0f / (float)SPS;
+    o->dref *= 1.0f / (float)SPS;
+    o->phase = atan2_fast(yi, yr);
+}
+
+// The pulse part of the data phase repeats from symbol to symbol, and so does the carrier's turn within
+// one: both go into a table once per step.
+static void make_step_tab(step_tab_t *t, const grid_t *g, const fit_t *ft)
+{
+    memset(t->p, 0, sizeof(t->p));
+    memset(t->d, 0, sizeof(t->d));
+    for (int i = 0; i < SPS; i++) {
+        float carrier = 2.0f * PI_F * ft->f * (float)i / (float)SPS;
+        float cc = cosf(carrier), sc = sinf(carrier);
+        for (int pat = 0; pat < 4; pat++) {                    // 7 - pat is the complement: all negated
+            float p = 0.0f, d = 0.0f;
+            for (int j = 0; j < 3; j++) {
+                float a = (pat >> j) & 1 ? 1.0f : -1.0f;
+                p += a * g->q[i][j];
+                d += a * g->dq[i][j];
+            }
+            float data = ft->g * 0.5f * PI_F * p;
+            float cd = cosf(data), sd = sinf(data);
+            t->c[pat][i] = cc * cd - sc * sd;
+            t->s[pat][i] = sc * cd + cc * sd;
+            t->c[7 - pat][i] = cc * cd + sc * sd;
+            t->s[7 - pat][i] = sc * cd - cc * sd;
+            int later = i >= g->split;
+            t->p[later][pat] += p;
+            t->d[later][pat] += d;
+            t->p[later][7 - pat] -= p;
+            t->d[later][7 - pat] -= d;
+        }
+    }
+}
+
+// edge_block for a block that has all its neighbour bits, from the tables. The block straddles at most two
+// symbols: the samples of the second are a whole data symbol ahead, which is turned back once for all of
+// them, and what the whole block has in common is subtracted from the angle of the sum.
+static HOT void inner_block(const int16_t *iq, const cfo_work_t *w, const grid_t *g, const fit_t *ft,
+                            float ce, float se, int b, blk_t *o)
+{
+    const step_tab_t *t = &w->tab;
+    int m = g->m0[0] + b;                                      // symbol of the first sample
+    unsigned win = (unsigned)(w->bit[m - 1] | w->bit[m] << 1 | w->bit[m + 1] << 2 | w->bit[m + 2] << 3);
+    unsigned pat0 = win & 7u, pat1 = win >> 1;
+    const int16_t *x = iq + 2 * (g->n0 + SPS * b);
+    float yr[2] = { 0 }, yi[2] = { 0 }, power = 0.0f;
+    int i = 0;
+    for (int later = 0; later < 2; later++) {
+        const float *c = t->c[later ? pat1 : pat0], *s = t->s[later ? pat1 : pat0];
+        float r = 0.0f, q = 0.0f;
+        for (int end = later ? SPS : g->split; i < end; i++) {
+            float re = (float)x[2 * i], im = (float)x[2 * i + 1];
+            r += re * c[i] + im * s[i];
+            q += im * c[i] - re * s[i];
+            power += re * re + im * im;
+        }
+        yr[later] = r;
+        yi[later] = q;
+    }
+    float a = win & 1u ? 1.0f : -1.0f;                         // the bit the second symbol's sum has more
+    float sum_r = yr[0] + ce * yr[1] + a * se * yi[1];
+    float sum_i = yi[0] + ce * yi[1] - a * se * yr[1];
+    float common = 2.0f * PI_F * ft->f * (((float)g->n0 - ft->t0) / (float)SPS + (float)b)
+                 + ft->g * 0.5f * PI_F * (float)w->cum[m - 1];
+    o->phase = atan2_fast(sum_i, sum_r) - common;
+    o->ref = 0.5f * PI_F * ((float)w->cum[m - 1]
+                            + (t->p[0][pat0] + t->p[1][pat1] + (float)(SPS - g->split) * a) * (1.0f / (float)SPS));
+    o->dref = 0.5f * PI_F * (t->d[0][pat0] + t->d[1][pat1]) * (1.0f / (float)SPS);
+    o->power = power;
+}
+
 // The fit's columns for block b, each centred by mean[]: time, data phase, its slope (symbol timing)
 // and time squared (drift). Time runs over -0.5..0.5 to keep float sums well conditioned, and is zero
 // in the middle, so the linear coefficient is the offset there whatever the drift.
 #define FIT_COLS 4
 
-static void fit_row(const cfo_work_t *w, int b, int nb, const float *mean, float *x)
+static void fit_row(const cfo_work_t *w, int b, int nb, float per_nb, const float *mean, float *x)
 {
-    float t = ((float)b - 0.5f * (float)(nb - 1)) / (float)nb;
+    float t = ((float)b - 0.5f * (float)(nb - 1)) * per_nb;    // per_nb = 1 / nb
     x[0] = t - mean[0];
     x[1] = w->ref[b] - mean[1];
     x[2] = w->dref[b] - mean[2];
     x[3] = t * t - mean[3];
+}
+
+// Least squares of the block phases w->ph (mean my) on the fit's columns. var_t: the time entry of the
+// inverse of the normal matrix. false: a column the others already explain.
+static HOT bool solve_fit(const cfo_work_t *w, int nb, float my, float *coef, float *out_sse, float *out_rmax,
+                          float *var_t)
+{
+    float per_nb = 1.0f / (float)nb;
+    float mean[FIT_COLS] = { 0 }, x[FIT_COLS];
+    const float zero[FIT_COLS] = { 0 };
+    for (int b = 0; b < nb; b++) {
+        fit_row(w, b, nb, per_nb, zero, x);
+        for (int i = 0; i < FIT_COLS; i++) mean[i] += x[i];
+    }
+    for (int i = 0; i < FIT_COLS; i++) mean[i] *= per_nb;
+
+    // Normal equations on centred columns, which removes the constant. The two right-hand sides give
+    // the coefficients and the time column of the inverse, for the variance.
+    float m[FIT_COLS][FIT_COLS + 2] = { { 0 } };
+    for (int b = 0; b < nb; b++) {
+        fit_row(w, b, nb, per_nb, mean, x);
+        for (int i = 0; i < FIT_COLS; i++) {
+            for (int j = i; j < FIT_COLS; j++) m[i][j] += x[i] * x[j];
+            m[i][FIT_COLS] += x[i] * (w->ph[b] - my);
+        }
+    }
+    for (int i = 1; i < FIT_COLS; i++) {          // symmetric
+        for (int j = 0; j < i; j++) m[i][j] = m[j][i];
+    }
+    m[0][FIT_COLS + 1] = 1.0f;
+    float diag[FIT_COLS];
+    for (int i = 0; i < FIT_COLS; i++) diag[i] = m[i][i];
+    for (int i = 0; i < FIT_COLS; i++) {          // Gauss-Jordan, no pivoting: positive definite
+        if (!(m[i][i] > 1e-4f * diag[i])) return false;       // a column the others already explain
+        for (int r = 0; r < FIT_COLS; r++) {
+            if (r == i) continue;
+            float k = m[r][i] / m[i][i];
+            for (int j = i; j < FIT_COLS + 2; j++) m[r][j] -= k * m[i][j];
+        }
+    }
+    for (int i = 0; i < FIT_COLS; i++) coef[i] = m[i][FIT_COLS] / m[i][i];
+
+    float sse = 0.0f, rmax = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        fit_row(w, b, nb, per_nb, mean, x);
+        float e = w->ph[b] - my;
+        for (int i = 0; i < FIT_COLS; i++) e -= coef[i] * x[i];
+        sse += e * e;
+        if (fabsf(e) > rmax) rmax = fabsf(e);
+    }
+    *out_sse = sse;
+    *out_rmax = rmax;
+    *var_t = m[0][FIT_COLS + 1] / m[0][0];
+    return true;
 }
 
 // One Gauss-Newton step of phase = c + 2 pi (f t + drift t^2 / 2) + g * data(t - timing). Demodulates
@@ -461,73 +707,31 @@ static bool fit_step(const int16_t *iq, int n, int nsym, cfo_work_t *w, fit_t *f
     grid_t g;
     make_grid(&g, ft->t0, n0);
 
+    make_step_tab(&w->tab, &g, ft);
+    float ce = cosf(ft->g * 0.5f * PI_F), se = sinf(ft->g * 0.5f * PI_F);       // one data symbol
     float prev = 0.0f, power = 0.0f;
     float my = 0.0f;
     for (int b = 0; b < nb; b++) {
-        float yr = 0.0f, yi = 0.0f, rsum = 0.0f, dsum = 0.0f;
-        for (int i = 0; i < SPS; i++) {
-            int s = n0 + SPS * b + i;
-            float ph, dph;
-            data_phase(w, &g, nsym, b, i, &ph, &dph);
-            rsum += ph;
-            dsum += dph;
-            derotate(iq, s, ft, ph, &yr, &yi);
-            float x = (float)iq[2 * s], y = (float)iq[2 * s + 1];
-            power += x * x + y * y;
-        }
-        float arg = atan2f(yi, yr);
-        prev = b ? prev + wrap_pi(arg - prev) : arg;
+        int m = g.m0[0] + b;
+        blk_t o;
+        if (m >= 1 && m + 2 < nsym) inner_block(iq, w, &g, ft, ce, se, b, &o);
+        else edge_block(iq, nsym, w, &g, ft, b, &o);
+        prev = b ? prev + wrap_pi(o.phase - prev) : wrap_pi(o.phase);
         w->ph[b] = prev;
-        w->ref[b] = rsum / (float)SPS;
-        w->dref[b] = dsum / (float)SPS;
+        w->ref[b] = o.ref;
+        w->dref[b] = o.dref;
         my += prev;
+        power += o.power;
     }
     my /= (float)nb;
 
-    float mean[FIT_COLS] = { 0 }, x[FIT_COLS];
-    const float zero[FIT_COLS] = { 0 };
-    for (int b = 0; b < nb; b++) {
-        fit_row(w, b, nb, zero, x);
-        for (int i = 0; i < FIT_COLS; i++) mean[i] += x[i] / (float)nb;
-    }
-
-    // Normal equations on centred columns, which removes the constant. The two right-hand sides give
-    // the coefficients and the time column of the inverse, for the variance.
-    float m[FIT_COLS][FIT_COLS + 2] = { { 0 } };
-    for (int b = 0; b < nb; b++) {
-        fit_row(w, b, nb, mean, x);
-        for (int i = 0; i < FIT_COLS; i++) {
-            for (int j = 0; j < FIT_COLS; j++) m[i][j] += x[i] * x[j];
-            m[i][FIT_COLS] += x[i] * (w->ph[b] - my);
-        }
-    }
-    m[0][FIT_COLS + 1] = 1.0f;
-    float diag[FIT_COLS];
-    for (int i = 0; i < FIT_COLS; i++) diag[i] = m[i][i];
-    for (int i = 0; i < FIT_COLS; i++) {          // Gauss-Jordan, no pivoting: positive definite
-        if (!(m[i][i] > 1e-4f * diag[i])) return false;       // a column the others already explain
-        for (int r = 0; r < FIT_COLS; r++) {
-            if (r == i) continue;
-            float k = m[r][i] / m[i][i];
-            for (int j = i; j < FIT_COLS + 2; j++) m[r][j] -= k * m[i][j];
-        }
-    }
-    float coef[FIT_COLS];
-    for (int i = 0; i < FIT_COLS; i++) coef[i] = m[i][FIT_COLS] / m[i][i];
-
-    float sse = 0.0f, rmax = 0.0f;
-    for (int b = 0; b < nb; b++) {
-        fit_row(w, b, nb, mean, x);
-        float e = w->ph[b] - my;
-        for (int i = 0; i < FIT_COLS; i++) e -= coef[i] * x[i];
-        sse += e * e;
-        if (fabsf(e) > rmax) rmax = fabsf(e);
-    }
+    float coef[FIT_COLS], sse, rmax, var_t;
+    if (!solve_fit(w, nb, my, coef, &sse, &rmax, &var_t)) return false;
 
     float ct = coef[0] / (float)nb, cr = coef[1], cd = coef[2];      // ct: radians per symbol
     ft->res_var = sse / (float)(nb - FIT_COLS - 1);
     ft->res_max = rmax;
-    ft->var_f = ft->res_var * (m[0][FIT_COLS + 1] / m[0][0]) / ((float)nb * (float)nb)
+    ft->var_f = ft->res_var * var_t / ((float)nb * (float)nb)
                 / (4.0f * PI_F * PI_F);
     ft->power = power / (float)(nb * SPS);
     ft->f += ct / (2.0f * PI_F);
@@ -603,8 +807,9 @@ static int decode(const int16_t *iq, int n, int s, float level, uint8_t channel,
     for (int k = 0; k < AA_SYM; k++) w->bit[k] = (0xAAu >> k) & 1u;
     for (int k = 0; k < 32; k++) w->bit[AA_SYM + k] = (BLE_ADV_AA >> k) & 1u;
 
-    make_templates(&w->tmpl, t0, f);
-    for (int k = HDR_SYM; k < ADDR_END_SYM; k++) w->bit[k] = decide_bit(iq, n, &w->tmpl, k);
+    int mixed = SPS * (ADDR_END_SYM + 2);          // decide_bit(k) reads up to SPS * (k + 3)
+    mix_down(iq, n, (int)t0, f, SPS * HDR_SYM, mixed, w);
+    for (int k = HDR_SYM; k < ADDR_END_SYM; k++) w->bit[k] = decide_bit(w, k);
 
     uint8_t pdu[2 + 37 + 3];
     pack_bits(&w->bit[HDR_SYM], 8, pdu);
@@ -615,7 +820,8 @@ static int decode(const int16_t *iq, int n, int s, float level, uint8_t channel,
     // About one sample of slack for the coarse timing. Anything shorter goes the header-only way.
     bool whole = t0 + (float)(nsym * SPS) <= (float)(n + 1);
     if (whole) {
-        for (int k = ADDR_END_SYM; k < nsym; k++) w->bit[k] = decide_bit(iq, n, &w->tmpl, k);
+        mix_down(iq, n, (int)t0, f, mixed, SPS * (nsym + 2), w);
+        for (int k = ADDR_END_SYM; k < nsym; k++) w->bit[k] = decide_bit(w, k);
         pack_bits(&w->bit[HDR_SYM], 2 + len + 3, pdu);
         dewhiten(pdu, 2 + len + 3, channel);
         uint32_t rx = 0;                          // sent from bit 23 down
@@ -654,12 +860,25 @@ int cfo_scan_ble(const int16_t *iq, size_t n, uint8_t channel, cfo_hit_t *out, i
     if (n < (ADDR_END_SYM - 1) * SPS || !energy_gate(iq, n, w)) return 0;
 
     init_cos();
-    filter_active(iq, (int)n, w);
 
     int found = 0;
     int last = (int)n - 31 * SPS;                 // last start with all 32 symbols inside
+    int ready = 0;                                // blocks before this have their discriminator, or are past
     for (int s = 0; s < last && found < max; s++) {
-        if (!w->active[s / GATE_BLK]) continue;
+        if (!w->active[s / GATE_BLK]) {
+            s = (s / GATE_BLK + 1) * GATE_BLK - 1;
+            continue;
+        }
+        // The discriminator is made only as far as the search looks: what a decoded packet covers is
+        // skipped. aa_match at s .. s + SPS - 1 reads up to s + 32 * SPS - 1.
+        int need = (s + 32 * SPS - 1 < (int)n ? s + 32 * SPS - 1 : (int)n - 1) / GATE_BLK;
+        if (need >= ready) {
+            for (int b = ready > s / GATE_BLK ? ready : s / GATE_BLK; b <= need; b++) {
+                disc_block(iq, (int)n, b, w);
+            }
+            ready = need + 1;
+        }
+        if (!aa_possible(&w->disc[s])) continue;
         float level, contrast;
         int errs = aa_match(w->disc, s, &level, &contrast);
         if (errs > 1) continue;
@@ -667,6 +886,7 @@ int cfo_scan_ble(const int16_t *iq, size_t n, uint8_t channel, cfo_hit_t *out, i
         int best = s;
         for (int k = s + 1; k < s + SPS && k < last; k++) {
             float l, c;
+            if (!aa_possible(&w->disc[k])) continue;
             int e = aa_match(w->disc, k, &l, &c);
             if (e < errs || (e == errs && c > contrast)) {
                 best = k; errs = e; level = l; contrast = c;

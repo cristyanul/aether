@@ -56,7 +56,7 @@ static void check_input(int kind)
 
 // ---- one synthetic packet ----------------------------------------------------
 
-#define MAX_BITS 128                         // preamble, address, header, AdvA, CRC
+#define MAX_BITS 376                         // preamble, address, header, AdvA, 31 data bytes, CRC
 
 static float pulse_int(float x)              // Gaussian BT 0.5 symbol, integrated; as in the host test
 {
@@ -65,19 +65,21 @@ static float pulse_int(float x)              // Gaussian BT 0.5 symbol, integrat
     return 0.5f * (x * erff(x * k) + a * expf(-x * x * k * k) - u * erff(u * k) - a * expf(-u * u * k * k)) + 0.5f;
 }
 
-static int make_bits(const uint8_t *mac, uint8_t *bit)
+static int make_bits(const uint8_t *mac, int data, uint8_t *bit)
 {
-    uint8_t pdu[2 + 6 + 3] = { 0x42, 6 };
+    uint8_t pdu[2 + 37 + 3] = { 0x42, (uint8_t)(6 + data) };
+    int n = 8 + data;                        // header, AdvA, data
     for (int i = 0; i < 6; i++) pdu[2 + i] = mac[5 - i];
+    for (int i = 0; i < data; i++) pdu[8 + i] = (uint8_t)rnd();
     uint32_t crc = 0xAAAAAA;
-    for (int i = 0; i < 8 * 8; i++) {
+    for (int i = 0; i < n * 8; i++) {
         uint32_t fb = (crc ^ (uint32_t)(pdu[i / 8] >> (i % 8))) & 1u;
         crc >>= 1;
         if (fb) crc ^= 0xDA6000;
     }
-    pdu[8] = (uint8_t)crc; pdu[9] = (uint8_t)(crc >> 8); pdu[10] = (uint8_t)(crc >> 16);
+    pdu[n++] = (uint8_t)crc; pdu[n++] = (uint8_t)(crc >> 8); pdu[n++] = (uint8_t)(crc >> 16);
     uint8_t lfsr = 0x40 | 37;
-    for (int i = 0; i < 11 * 8; i++) {
+    for (int i = 0; i < n * 8; i++) {
         uint8_t out = (lfsr >> 6) & 1u;
         pdu[i / 8] ^= (uint8_t)(out << (i % 8));
         lfsr = (uint8_t)(((lfsr << 1) & 0x7F) | out);
@@ -86,7 +88,7 @@ static int make_bits(const uint8_t *mac, uint8_t *bit)
     int k = 0;
     for (int i = 0; i < 8; i++) bit[k++] = (0xAA >> i) & 1;
     for (int i = 0; i < 32; i++) bit[k++] = (0x8E89BED6u >> i) & 1u;
-    for (int i = 0; i < 11 * 8; i++) bit[k++] = (pdu[i / 8] >> (i % 8)) & 1;
+    for (int i = 0; i < n * 8; i++) bit[k++] = (pdu[i / 8] >> (i % 8)) & 1;
     return k;
 }
 
@@ -99,10 +101,10 @@ static uint32_t *span_word(size_t s)
     return s < UNIT ? &s_bank[0][(START + s) % CFO_RING_WORDS] : &s_bank[s / UNIT][START + s % UNIT - 1000u];
 }
 
-static void make_capture(const uint8_t *mac, float amp)
+static void make_capture(const uint8_t *mac, int data, float amp)
 {
     static uint8_t bit[MAX_BITS];
-    int nbits = make_bits(mac, bit);
+    int nbits = make_bits(mac, data, bit);
     float sum = 0.0f;                        // of +/-1 over the bits before `from`
     int from = 0;
     for (size_t s = 0; s < RAW; s++) {
@@ -179,12 +181,27 @@ static void portable_channels(uint32_t *h37, uint32_t *h38)
     }
 }
 
-// One dwell step of sdr_cfo.c. amp 0: nothing on air.
-static void run_window(float amp)
+// Both channels of one window, as sdr_cfo.c scans them. Returns the hits on 37.
+static int scan_window(const char *name, const int16_t *ch37, const int16_t *ch38, cfo_hit_t *h37)
+{
+    cfo_work_t *work = (cfo_work_t *)s_bank[2];
+    assert(cfo_work_size() <= sizeof(s_bank[2]));
+    cfo_hit_t h38[4];
+    uint32_t t0 = esp_cpu_get_cycle_count();
+    int n37 = cfo_scan_ble(ch37, CFO_WIN_MAX, 37, h37, 4, work);
+    int n38 = cfo_scan_ble(ch38, CFO_WIN_MAX, 38, h38, 4, work);
+    uint32_t scan = instr_since(t0);
+    assert(n38 == 0);
+    printf("%s: scan of both channels %lu instr\n", name, (unsigned long)scan);
+    return n37;
+}
+
+// One dwell step of sdr_cfo.c. amp 0: nothing on air; else a packet with `data` bytes after AdvA.
+static void run_window(const char *name, int data, float amp)
 {
     static const uint8_t mac[6] = { 0xC0, 0x11, 0x22, 0x33, 0x44, 0x55 };
     int16_t *ch37 = (int16_t *)s_bank[1], *ch38 = ch37 + 2 * CFO_WIN_MAX;
-    make_capture(mac, amp);
+    make_capture(mac, data, amp);
     uint32_t want37 = 0, want38 = 0;
     portable_channels(&want37, &want38);
 
@@ -193,22 +210,32 @@ static void run_window(float amp)
     uint32_t ddc = instr_since(t0);
     assert(n == CFO_WIN_MAX);
     assert(mix_in(0, ch37, n) == want37 && mix_in(0, ch38, n) == want38);   // read in place, written behind
+    printf("%s: down-conversion %lu instr (%.2f per raw sample)\n", name, (unsigned long)ddc, (double)ddc / RAW);
 
-    cfo_work_t *work = (cfo_work_t *)s_bank[2];
-    assert(cfo_work_size() <= sizeof(s_bank[2]));
-    cfo_hit_t h37[4], h38[4];
-    t0 = esp_cpu_get_cycle_count();
-    int n37 = cfo_scan_ble(ch37, n, 37, h37, 4, work);
-    int n38 = cfo_scan_ble(ch38, n, 38, h38, 4, work);
-    uint32_t scan = instr_since(t0);
-
-    assert(n38 == 0 && n37 == (amp > 0.0f));
+    cfo_hit_t h37[4];
+    int n37 = scan_window(name, ch37, ch38, h37);
+    assert(n37 == (amp > 0.0f));
     if (n37) {
         assert(h37[0].crc_ok && memcmp(h37[0].mac, mac, 6) == 0);
-        printf("packet: cfo=%ld Hz sigma=%u\n", (long)h37[0].cfo_hz, h37[0].sigma_hz);
+        printf("%s: cfo=%ld Hz sigma=%u\n", name, (long)h37[0].cfo_hz, h37[0].sigma_hz);
     }
-    printf("%s window: down-conversion %lu instr (%.2f per raw sample), scan of both channels %lu instr\n",
-           amp > 0.0f ? "one-packet" : "empty", (unsigned long)ddc, (double)ddc / RAW, (unsigned long)scan);
+}
+
+// Channel noise at about the level a quiet down-converted capture has, without BLE: `loud` blocks of
+// 64 samples carry it 20 dB up, as a Wi-Fi frame or another foreign transmitter would.
+static void run_burst(const char *name, int first, int blocks, int second)
+{
+    int16_t *ch37 = (int16_t *)s_bank[1], *ch38 = ch37 + 2 * CFO_WIN_MAX;
+    for (int s = 0; s < (int)CFO_WIN_MAX; s++) {
+        int b = s / 64, loud = (b >= first && b < first + blocks) || (b >= second && b < second + blocks);
+        for (int k = 0; k < 4; k++) {        // I and Q of both channels
+            uint32_t r = rnd();
+            int v = (int)(r & 31u) + (int)((r >> 8) & 31u) + (int)((r >> 16) & 31u) + (int)(r >> 27) - 62;
+            (k < 2 ? ch37 : ch38)[2 * s + (k & 1)] = (int16_t)(v * (k < 2 && loud ? 40 : 4));
+        }
+    }
+    cfo_hit_t h37[4];
+    assert(scan_window(name, ch37, ch38, h37) == 0);
 }
 
 void app_main(void)
@@ -227,8 +254,12 @@ void app_main(void)
            (double)portable / RAW);
     assert(vector * 2 < portable);           // or the agreement above compared the portable code with itself
 
-    run_window(0.0f);
-    run_window(200.0f);
+    run_window("quiet", 0, 0.0f);
+    run_window("short packet", 0, 200.0f);   // builds the cosine table, as the first packet after boot does
+    run_window("short packet", 0, 200.0f);
+    run_window("full packet", 31, 200.0f);
+    run_burst("3 open blocks", 30, 1, -1);               // one loud block opens its neighbours too
+    run_burst("2/3 open blocks", 10, 22, 40);            // Wi-Fi-like: 48 of 72
 
     printf("S3_CORE_TEST OK\n");
     fflush(stdout);
