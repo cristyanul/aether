@@ -1,6 +1,7 @@
 #include "jam_core.h"
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 
 static int g_fail;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); g_fail++; } } while (0)
@@ -330,20 +331,24 @@ static void test_sdr_cellular_jam_asserts(void) {
     jam_state_t s; jam_init(&s);
     jam_begin_safe(&s, 0, 5000);
     uint32_t t = 0;
-    for (int i = 0; i < 5; i++) {
-        jam_sdr_sample_t r = { .center_mhz = 1860, .peak_dbm = -88, .floor_dbm = -98, .valid = true };
+    for (int i = 0; i < 5; i++) {                  // Band 3, towers from -88 to -62 dBm
+        jam_sdr_sample_t r = { .center_mhz = 1860, .peak_dbm = (int8_t)(i == 2 ? -62 : -88),
+                               .floor_dbm = -98, .valid = true };
         jam_feed_sdr(&s, &r, t); jam_tick(&s, t); t += 1000;
     }
-    jam_tick(&s, t); t += 1000;
-    // Cellular Band 3 barrage jump: -88 -> -42 dBm
-    for (int i = 0; i < 3; i++) {
-        jam_sdr_sample_t r = { .center_mhz = 1860, .peak_dbm = -42, .floor_dbm = -95, .valid = true };
-        jam_feed_sdr(&s, &r, t); jam_tick(&s, t); t += 1000;
+    for (int i = 0; i < 30; i++, t += 1000) {      // 17 dB above the loudest: not a jam
+        jam_sdr_sample_t r = { .center_mhz = 1860, .peak_dbm = -45, .floor_dbm = -95, .valid = true };
+        jam_feed_sdr(&s, &r, t); jam_tick(&s, t);
     }
-    CHECK(jam_active(&s));
+    CHECK(!jam_active(&s));
+    for (int i = 1; i <= 12; i++, t += 1000) {
+        jam_sdr_sample_t r = { .center_mhz = 1860, .peak_dbm = -40, .floor_dbm = -95, .valid = true };
+        jam_feed_sdr(&s, &r, t); jam_tick(&s, t);
+        CHECK(jam_active(&s) == (i >= 12));        // the 10th sweep trips, two more assert
+    }
     jam_status_t st; jam_get_status(&s, &st);
     CHECK(st.band & JAM_BAND_SDR);
-    CHECK(st.peak_energy == -42);
+    CHECK(st.peak_energy == -40);
 }
 
 // ---- real sample rates, and nothing transmitted ----
@@ -387,13 +392,21 @@ static bool held_at(int source, uint32_t age) {
     jam_wifi_sample_t w = wsamp(300, 0);
     jam_ed_sample_t   e = esamp(15, -30, 1, 30, 0), none = esamp(15, -90, 0, 0, 0);
     jam_sdr_sample_t  r = { .center_mhz = 2440, .peak_dbm = -25, .floor_dbm = -95, .valid = true };
-    if (source == 0) jam_feed_sdr(&s, &r, t);
+    if (source == 0) {                                    // nothing decoded, two loud sweeps before
+        for (int i = 0; i < 24; i++, t += 1000) {
+            jam_wifi_sample_t lost = wsamp(0, 0);
+            jam_feed_wifi(&s, &lost, t);
+            if (i >= 18 && i % 3 == 0) jam_feed_sdr(&s, &r, t);
+            jam_tick(&s, t);
+        }
+        jam_feed_sdr(&s, &r, t);
+    }
     if (source == 1) jam_feed_ed(&s, &e, t);
     if (source == 2) jam_feed_wifi(&s, &w, t);
     jam_tick(&s, t);
     jam_feed_ed(&s, &none, t + age);                      // no ED result is not a newer sample
     jam_tick(&s, t + age);
-    CHECK(s.assert_secs == 0 || s.assert_secs == 1);      // a held sample never counts again
+    CHECK(s.assert_secs <= 1);                            // a held sample never counts again
     return s.clear_secs == 0;
 }
 
@@ -407,8 +420,8 @@ static void test_sdr_every_third_tick_jams(void) {
     jam_state_t s;
     uint32_t t = learn_place(&s, 120);
     int at = 0;
-    for (int i = 1; i <= 10; i++, t += 1000) {
-        jam_wifi_sample_t w = wsamp(12, 0);
+    for (int i = 1; i <= 40; i++, t += 1000) {
+        jam_wifi_sample_t w = wsamp(0, 0);
         jam_ed_sample_t   e = esamp(15, -90, 1, 0, 0);
         jam_sdr_sample_t  r = { .center_mhz = 2440, .peak_dbm = -25, .floor_dbm = -95, .valid = true };
         jam_feed_wifi(&s, &w, t); jam_feed_ed(&s, &e, t);
@@ -416,7 +429,7 @@ static void test_sdr_every_third_tick_jams(void) {
         jam_tick(&s, t);
         if (!at && jam_active(&s)) at = i;
     }
-    CHECK(at >= 7 && at <= 10);                           // the third sample, not before
+    CHECK(at >= 20 && at <= 40);                          // decoding has to collapse first
     CHECK(s.band == JAM_BAND_SDR);
 }
 
@@ -435,7 +448,7 @@ static void test_silent_jam_with_decoding_collapsed(void) {
     jam_state_t s;
     uint32_t t = learn_place(&s, 120);
     int at = silent_run(&s, &t, 30, 0, true, -30);
-    CHECK(at >= 8 && at <= 15);
+    CHECK(at >= 20 && at <= 40);
     CHECK(s.band == JAM_BAND_154);
 
     t = learn_place(&s, 120);
@@ -482,7 +495,7 @@ static void test_not_sniffing_is_not_silence(void) {
         bool on = (t / 1000) % 2;
         silent_sec(&s, &t, on ? 12 : 0, on, -90);
     }
-    CHECK(silent_run(&s, &t, 30, 2, true, -30));          // 2 of 12 frames/s is a collapse, 2 of 6 is not
+    CHECK(silent_run(&s, &t, 40, 1, true, -30));          // 1 of 12 frames/s is a collapse, 1 of 6 is not
 }
 
 // A jam found through blocked transmissions makes Aether stop transmitting: the alarm must hold.
@@ -501,7 +514,268 @@ static void test_alarm_holds_when_transmissions_stop(void) {
     }
 }
 
+// ---- places as the radios see them ----
+
+static uint32_t rx;
+static uint32_t r32(void) { rx ^= rx << 13; rx ^= rx >> 17; rx ^= rx << 5; return rx; }
+static double uni(void) { return (r32() >> 8) / 16777216.0; }
+static bool chance(double p) { return uni() < p; }
+static int poisson(double m) {
+    double l = exp(-m), p = 1;
+    int k = 0;
+    do { k++; p *= uni(); } while (p > l);
+    return k - 1;
+}
+
+// One second of the Silent sniffer: four 250 ms dwells on weighted channels (decoys_wifi.c), ten
+// beacons a second from each access point. `aps`: 1 = one on channel 6, 6 = two each on 1, 6, 11.
+// `keep`: the share of beacons that still gets through.
+static uint16_t hop_frames(int aps, double keep) {
+    int n = 0;
+    for (int d = 0; d < 4; d++) {
+        int r = (int)(r32() % 100), ch = r < 30 ? 1 : r < 60 ? 6 : r < 85 ? 11 : 1 + (int)(r32() % 13);
+        int here = aps == 6 ? (ch == 1 || ch == 6 || ch == 11 ? 2 : 0) : ch == 6;
+        if (here) n += poisson(2.44 * here * keep);
+    }
+    return (uint16_t)n;
+}
+
+// The peak of one S3 sweep: `centres` of its three hear an emitter on air a share `duty` of the
+// time, four captures each, which see it independently or all at the same moment.
+static int8_t sweep_peak(double duty, int centres, int level, bool same_moment) {
+    int best = -90;
+    for (int c = 0; c < centres; c++) {
+        int hits = 0;
+        if (same_moment) hits = chance(duty) ? 4 : 0;
+        else for (int b = 0; b < 4; b++) hits += chance(duty);
+        int v = hits ? level + (int)lround(10 * log10(hits / 4.0)) : -90;
+        if (v > best) best = v;
+    }
+    return (int8_t)best;
+}
+
+// Aether's radios around one jam core: a 1 Hz tick, a sweep every 3.2 s, an ED result every 1.04 s
+// on the next 802.15.4 channel each time (idle) or on a random one (transmitting).
+typedef struct {
+    jam_state_t s;
+    uint32_t t, sweep_at, ed_at;
+    int ch;
+    unsigned unlearned;                     // bit i: channel 11+i gets no ED result while learning
+    int alarms;
+    bool was;
+} sim_t;
+
+typedef struct {
+    int frames;                             // this second's decoded frames
+    bool sent, txing;                       // decoys allowed; 15.4 transmissions, all blocked
+    int sweep;                              // peak dBm, 0 = no S3
+    int ed;                                 // dBm, 0 = no 15.4
+} sec_t;
+
+static void sim_sec(sim_t *m, sec_t a) {
+    jam_wifi_sample_t w = wsamp((uint16_t)a.frames, 0);
+    w.sent = a.sent;
+    jam_feed_wifi(&m->s, &w, m->t);
+    if (a.sweep && m->t >= m->sweep_at) {
+        jam_sdr_sample_t r = { .center_mhz = 2440, .peak_dbm = (int8_t)a.sweep, .floor_dbm = -95, .valid = true };
+        jam_feed_sdr(&m->s, &r, m->t);
+        m->sweep_at += 3200;
+    }
+    if (a.ed && m->t >= m->ed_at) {
+        int ch = a.txing ? 11 + (int)(r32() % 16) : 11 + (m->ch++ % 16);
+        bool none = m->s.learning && (m->unlearned & (1u << (ch - 11)));
+        jam_ed_sample_t e = esamp((uint8_t)ch, (int8_t)a.ed, !none, a.txing ? 8 : 0, 0);
+        jam_feed_ed(&m->s, &e, m->t);
+        m->ed_at += 1040;
+    }
+    jam_tick(&m->s, m->t);
+    bool j = jam_active(&m->s);
+    m->alarms += j && !m->was;
+    m->was = j;
+    m->t += 1000;
+}
+
+static void sim_start(sim_t *m, uint32_t seed) {
+    memset(m, 0, sizeof(*m));
+    rx = seed * 2654435761u + 1;
+    jam_init(&m->s);
+    jam_begin_safe(&m->s, 0, 180000);
+}
+
+// Seconds until the alarm under a full-band jammer: nothing decoded, energy everywhere. 0 = none.
+static int jammed_after(sim_t *m, int secs, int ed, int sweep) {
+    for (int i = 1; i <= secs; i++) {
+        sim_sec(m, (sec_t){ .ed = ed, .sweep = sweep });
+        if (jam_active(&m->s)) return i;
+    }
+    return 0;
+}
+
+static void test_healthy_wifi_never_alarms(void) {
+    static const struct { double learned, duty; int centres, level; bool sent; } c[] = {
+        { .02, .02, 2, -40, false },        // idle router
+        { .05, .05, 3, -30, true },         // own transmissions
+        { .02, .12, 2, -40, false },        // video call
+        { .02, .30, 2, -30, false },        // hotspot
+        { .02, .60, 2, -40, false },        // download
+    };
+    for (int k = 0; k < 5; k++)
+    for (int same = 0; same < 2; same++)
+    for (int aps = 1; aps <= 6; aps += 5) {
+        int runs = 0;
+        for (uint32_t run = 1; run <= 100; run++) {
+            sim_t m;
+            sim_start(&m, run * 97u + (uint32_t)(k * 8 + same * 2 + aps));
+            for (int i = 0; i < 180 + 14400; i++) {
+                double d = i < 180 ? c[k].learned : c[k].duty;
+                sim_sec(&m, (sec_t){ .frames = hop_frames(aps, 1), .sent = c[k].sent,
+                                     .sweep = sweep_peak(d, c[k].centres, c[k].level, same) });
+            }
+            runs += m.alarms > 0;
+        }
+        if (runs > 1) printf("healthy case %d same=%d aps=%d: %d runs alarm\n", k, same, aps, runs);
+        CHECK(runs <= 1);
+    }
+}
+
+static void test_microwave_never_alarms(void) {
+    static const double keep[] = { .5, .3 };
+    for (int k = 0; k < 2; k++)
+    for (int same = 0; same < 2; same++)
+    for (int aps = 1; aps <= 6; aps += 5) {
+        int runs = 0;
+        for (uint32_t run = 1; run <= 100; run++) {
+            sim_t m;
+            sim_start(&m, run * 89u + (uint32_t)(k * 8 + same * 2 + aps));
+            for (int i = 0; i < 180 + 1800; i++) {
+                bool on = i >= 180;
+                sim_sec(&m, (sec_t){ .frames = hop_frames(aps, on ? keep[k] : 1),
+                                     .sweep = sweep_peak(on ? .5 : .02, 3, -30, same),
+                                     .ed = on && chance(.5) ? -40 : -100 });
+            }
+            runs += m.alarms > 0;
+        }
+        if (runs > 1) printf("microwave keep=%.1f same=%d aps=%d: %d runs alarm\n", keep[k], same, aps, runs);
+        CHECK(runs <= 1);
+    }
+}
+
+static void test_train_after_the_office_never_alarms(void) {
+    int runs = 0;
+    for (uint32_t run = 1; run <= 100; run++) {
+        sim_t m;
+        sim_start(&m, run * 83u);
+        for (int i = 0; i < 180 + 3600; i++) {
+            bool train = i >= 180;
+            sim_sec(&m, (sec_t){ .frames = poisson(train ? 6 : 40),
+                                 .sweep = train && chance(.6) ? -40 : -90,
+                                 .ed = train && chance(.6) ? -60 : -100 });
+        }
+        runs += m.alarms > 0;
+    }
+    if (runs > 1) printf("train: %d runs alarm\n", runs);
+    CHECK(runs <= 1);
+}
+
+static void test_hopping_sniffer_with_one_ap_never_alarms(void) {
+    int runs = 0;
+    for (uint32_t run = 1; run <= 100; run++) {
+        sim_t m;
+        sim_start(&m, run * 79u);
+        for (int i = 0; i < 180 + 3600; i++) {
+            bool up = i >= 180;
+            sim_sec(&m, (sec_t){ .frames = hop_frames(1, 1), .sweep = up ? -40 : -90, .ed = up ? -30 : -100 });
+        }
+        runs += m.alarms > 0;
+    }
+    if (runs > 1) printf("one hopping AP: %d runs alarm\n", runs);
+    CHECK(runs <= 1);
+}
+
+static void test_busier_place_then_a_jammer(void) {
+    for (uint32_t run = 1; run <= 100; run++)
+    for (int stay = 60; stay <= 1860; stay += 1800) {
+        sim_t m;
+        sim_start(&m, run * 73u);
+        for (int i = 0; i < 180 + stay; i++)
+            sim_sec(&m, (sec_t){ .frames = poisson(i < 180 ? 6 : 40), .sweep = -90, .ed = -100 });
+        CHECK(!m.alarms);
+        int at = jammed_after(&m, 60, -30, 0);
+        CHECK(at > 0 && at <= 40);
+    }
+}
+
+// The ED walk alone, then the sweeps alone: each must find a jammer by itself.
+static void test_silent_jammer_is_found(void) {
+    static const unsigned unlearned[] = { 0, 1u << 6, 0xAAAAu };
+    for (int k = 0; k < 3; k++)
+    for (uint32_t run = 1; run <= 100; run++) {
+        sim_t m;
+        sim_start(&m, run * 71u);
+        m.unlearned = unlearned[k];
+        for (int i = 0; i < 180; i++) sim_sec(&m, (sec_t){ .frames = hop_frames(6, 1), .ed = -100 });
+        int at = jammed_after(&m, 60, -30, 0);
+        CHECK(at > 0 && at <= 40);
+    }
+}
+
+static void test_sdr_only_jammer_is_found(void) {
+    for (int aps = 1; aps <= 6; aps += 5)
+    for (uint32_t run = 1; run <= 100; run++) {
+        sim_t m;
+        sim_start(&m, run * 67u);
+        for (int i = 0; i < 180; i++)
+            sim_sec(&m, (sec_t){ .frames = hop_frames(aps, 1), .sweep = sweep_peak(.02, 3, -40, false) });
+        int at = jammed_after(&m, 60, 0, -25);
+        CHECK(at > 0 && at <= 40);
+    }
+    sim_t m;                                        // 0.2 frames/s: the long rule
+    sim_start(&m, 5);
+    for (int i = 0; i < 180; i++) sim_sec(&m, (sec_t){ .frames = i % 5 == 0, .sweep = -90 });
+    int at = jammed_after(&m, 120, 0, -25);
+    CHECK(at > 60 && at <= 90);
+
+    sim_start(&m, 5);                               // ... which Aether's own transmissions reset
+    for (int i = 0; i < 180 + 600; i++)
+        sim_sec(&m, (sec_t){ .frames = i < 180 && i % 5 == 0, .sent = i % 30 == 0, .sweep = i < 180 ? -90 : -25 });
+    CHECK(!m.alarms);
+}
+
+static void test_one_steady_jammer_is_one_alarm(void) {
+    for (int cloak = 0; cloak < 2; cloak++)
+    for (uint32_t run = 1; run <= 20; run++) {
+        sim_t m;
+        sim_start(&m, run * 61u);
+        for (int i = 0; i < 180 + 3600; i++) {
+            bool jam = i >= 180, tx = cloak && !jam_active(&m.s);    // the alarm pauses transmissions
+            sim_sec(&m, (sec_t){ .frames = jam ? 0 : hop_frames(6, 1), .sent = tx, .txing = jam && tx,
+                                 .sweep = jam ? -25 : -90, .ed = jam ? -30 : -100 });
+        }
+        CHECK(m.alarms == 1 && jam_active(&m.s));
+    }
+}
+
+static void test_journal_takes_one_entry_a_minute(void) {
+    jam_log_gate_t g = {0};
+    CHECK(jam_log_due(&g, JAM_BAND_154, 1000));
+    CHECK(!jam_log_due(&g, JAM_BAND_154, 60999));
+    CHECK(jam_log_due(&g, JAM_BAND_SDR, 2000));            // another kind of alarm
+    CHECK(jam_log_due(&g, JAM_BAND_154, 61000));
+    CHECK(jam_log_due(&g, JAM_BAND_154, 3600000));         // the first after a real pause
+    CHECK(jam_log_due(&g, JAM_BAND_WIFI, 0xFFFFFFF0u));
+    CHECK(!jam_log_due(&g, JAM_BAND_WIFI, 10u));           // across the clock's wrap
+}
+
 int main(void) {
+    test_healthy_wifi_never_alarms();
+    test_microwave_never_alarms();
+    test_train_after_the_office_never_alarms();
+    test_hopping_sniffer_with_one_ap_never_alarms();
+    test_busier_place_then_a_jammer();
+    test_silent_jammer_is_found();
+    test_sdr_only_jammer_is_found();
+    test_one_steady_jammer_is_one_alarm();
+    test_journal_takes_one_entry_a_minute();
     test_held_samples_expire();
     test_sdr_every_third_tick_jams();
     test_one_loud_sdr_sample_never_jams();

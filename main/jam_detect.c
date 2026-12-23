@@ -4,6 +4,10 @@
 #include "decoys_154.h"
 #include "events.h"
 #include "remote_alert.h"
+#include "airtime_arb.h"
+#include "detector.h"
+#include "sentinel_uart.h"
+#include "world_sensor.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -99,23 +103,29 @@ static void jam_task(void *arg)
 {
     bool was_jammed = false;
     bool abnormal_logged = false;
+    static jam_log_gate_t log_gate;
     jam_status_t episode_st = {0};   // latest status of the in-progress episode
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
-        if (!config_get()->jam_detect_enabled) {
-            // Toggled off: clear any standing verdict so the UI/LED don't show a
-            // stale "jammed" until the feature is re-enabled.
-            s_wifi_trip = false;
-            if (was_jammed) {
-                if (xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) { jam_reset(&s_state); xSemaphoreGive(s_lock); }
-                was_jammed = false;
-            }
-            continue;
-        }
-
+        // Drained even while off, so nothing counted then reaches the first tick after it.
         jam_wifi_sample_t w; jam_ed_sample_t e;
         sniff_wifi_drain_health(&w);
         decoys_154_drain_ed(&e);
+
+        const aether_cfg_t *cfg = config_get();
+        if (!cfg->jam_detect_enabled) {
+            // Toggled off: no verdict stays on the UI/LED, and nothing fed meanwhile is kept.
+            s_wifi_trip = false;
+            was_jammed = false;
+            if (xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) { jam_reset(&s_state); xSemaphoreGive(s_lock); }
+            continue;
+        }
+
+        // The same gate the decoy engines transmit behind.
+        airtime_budget_t ab = airtime_compute_posture((aether_posture_t)cfg->posture, cfg->airtime_adaptive,
+                                                      was_jammed, detector_alert(), sentinel_lte_anomaly(),
+                                                      world_sensor_drone_active());
+        w.sent = ab.allow_tx && !ab.pause_nonessential_tx;
 
         if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) continue;
         uint32_t t = now_ms();
@@ -144,9 +154,11 @@ static void jam_task(void *arg)
             // peak energy/rate and duration (at the rising edge duration is just 1 s).
             ESP_LOGW(TAG, "jamming cleared (band=%u ED_peak=%ddBm wifi_rate=%u/s dur=%us)",
                      episode_st.band, episode_st.peak_energy, episode_st.peak_rate, episode_st.duration_s);
-            journal_append(&episode_st, t);
-            events_record_jam(episode_st.band, episode_st.peak_energy,
-                              episode_st.peak_rate, episode_st.duration_s);
+            if (jam_log_due(&log_gate, episode_st.band, t)) {
+                journal_append(&episode_st, t);
+                events_record_jam(episode_st.band, episode_st.peak_energy,
+                                  episode_st.peak_rate, episode_st.duration_s);
+            }
             remote_alert_jam(episode_st.band, episode_st.peak_energy,
                              episode_st.peak_rate, episode_st.duration_s);
         }

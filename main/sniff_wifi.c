@@ -99,6 +99,7 @@ void sniff_wifi_drain_health(jam_wifi_sample_t *out)
     out->channel       = ch;
     bool on = false;   // off while the web page is served or a scan runs
     out->sniffing      = esp_wifi_get_promiscuous(&on) == ESP_OK && on;
+    out->sent          = false;   // jam_detect knows whether Aether may transmit
 }
 
 void sniff_wifi_start(void)

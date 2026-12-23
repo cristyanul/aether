@@ -46,6 +46,7 @@ static volatile uint32_t s_thread_rate = 0;// last-second Thread frames/s
 static volatile int8_t   s_ed_power;     // last ED reading (dBm)
 static volatile uint8_t  s_ed_chan;      // channel of last ED reading
 static volatile uint8_t  s_ed_fresh;     // 1 if a fresh ED result since last drain
+static volatile uint8_t  s_ed_pending;   // 1 while a started ED has not reported
 // Per-interval TX-health for the jam detector. Incremented alongside s_skip/s_done,
 // reset ONLY by decoys_154_drain_ed (NOT by the task's 1-second log reset) so the
 // drain sees a clean interval regardless of the log cadence.
@@ -80,6 +81,19 @@ void esp_ieee802154_energy_detect_done(int8_t power)
 {
     s_ed_power = power;
     s_ed_fresh = 1;
+    s_ed_pending = 0;
+}
+
+// Start an energy measurement and wait for it: esp_ieee802154_sleep() and the next transmission
+// cancel a running one. A wait under one tick is no wait, and the first tick may end at once.
+static bool measure_energy(uint8_t ch, uint32_t symbols)
+{
+    s_ed_pending = 1;
+    if (esp_ieee802154_energy_detect(symbols) != ESP_OK) return false;
+    s_ed_chan = ch;
+    vTaskDelay(2);                      // at least one full tick
+    if (s_ed_pending) vTaskDelay(1);
+    return true;
 }
 
 // Lock-free ring buffer for promiscuously sniffed 802.15.4 PAN IDs (ISR -> task).
@@ -259,21 +273,20 @@ static void task_154(void *arg)
             static uint8_t s_rx_ch = 11;
             static uint32_t s_ed_idle_last = 0;
             last_ch = s_rx_ch;
-            s_rx_ch = (s_rx_ch >= 26) ? 11 : (uint8_t)(s_rx_ch + 1);
             esp_ieee802154_set_channel(last_ch);
             esp_ieee802154_receive();
             vTaskDelay(pdMS_TO_TICKS(40));
             drain_rx_pans();
+            // The channel moves on once per energy measurement, so every one gets measured.
+            bool next_ch = !cfg->jam_detect_enabled;
             if (cfg->jam_detect_enabled) {
                 uint32_t nowt = esp_log_timestamp();
                 if (nowt - s_ed_idle_last >= 1000u) {
-                    if (esp_ieee802154_energy_detect(16) == ESP_OK) {
-                        s_ed_chan = last_ch;
-                        s_ed_idle_last = nowt;
-                        vTaskDelay(pdMS_TO_TICKS(3));
-                    }
+                    if (measure_energy(last_ch, 16)) s_ed_idle_last = nowt;
+                    next_ch = true;
                 }
             }
+            if (next_ch) s_rx_ch = (s_rx_ch >= 26) ? 11 : (uint8_t)(s_rx_ch + 1);
             esp_ieee802154_sleep();
             vTaskDelay(pdMS_TO_TICKS(460));
             continue;
@@ -362,11 +375,7 @@ static void task_154(void *arg)
             uint32_t period = jam_detect_wifi_trip() ? 250u : 1000u;
             if (nowt - s_ed_last >= period) {
                 esp_ieee802154_set_channel(last_ch);
-                if (esp_ieee802154_energy_detect(128) == ESP_OK) {  // async; result via callback
-                    s_ed_chan = last_ch;
-                    s_ed_last = nowt;
-                    vTaskDelay(pdMS_TO_TICKS(3));   // let the ~2 ms ED complete before next TX
-                }
+                if (measure_energy(last_ch, 128)) s_ed_last = nowt;
             }
         }
     }

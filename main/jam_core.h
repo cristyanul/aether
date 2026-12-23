@@ -9,7 +9,7 @@ extern "C" {
 #define JAM_ED_CHANS 16   // 802.15.4 channels 11..26 -> index 0..15
 #define JAM_WIFI_CHANS 14 // 2.4 GHz Wi-Fi channels 1..14 -> index 0..13
 #define JAM_SDR_BANDS  4  // coarse SDR bands: 0=B3(1800), 1=B1(2100), 2=ISM(2400), 3=B7(2600)
-#define JAM_DECODE_SECS 8 // sniffing seconds that show whether Wi-Fi decoding has collapsed
+#define JAM_DECODE_SECS 24 // sniffing seconds that show whether Wi-Fi decoding has collapsed
 
 // Samples arrive at their own rates (SDR about every 3 s), so the latest of each source is
 // held until a newer one arrives or it grows too old (jam_core.c).
@@ -25,6 +25,7 @@ typedef struct {
     uint16_t deauth_frames; // deauth (0xC0) + disassoc (0xA0) frames this interval
     uint8_t  channel;       // channel the sniffer was on (for logging only)
     bool     sniffing;      // promiscuous mode was on: no frames means nothing was decoded
+    bool     sent;          // Aether's own transmissions were allowed this second
 } jam_wifi_sample_t;
 
 // One 802.15.4 energy + TX-health sample, drained from task_154 each tick.
@@ -78,12 +79,17 @@ typedef struct {
     uint32_t          sdr_at;
     bool              sdr_held, sdr_fresh;
 
-    // Wi-Fi decoding: the learned mean is base_frames / base_secs; recent[] is a ring
+    // Wi-Fi decoding: recent[] is a ring of sniffing seconds; usual is their slow mean,
+    // started from the learned one (base_frames / base_secs)
     uint32_t base_frames;
     uint32_t base_secs;
+    float    usual;
     uint16_t recent[JAM_DECODE_SECS];
+    uint32_t recent_at[JAM_DECODE_SECS];
     uint8_t  recent_n, recent_i;
-    uint8_t  ed_hot;             // consecutive ED samples with energy up and nothing transmitted
+    uint8_t  ed_hot;             // consecutive hot ED samples with no transmission getting through
+    uint8_t  sdr_loud;           // consecutive loud sweeps of one band
+    uint8_t  sdr_loud_quiet;     // ... of them since Aether last transmitted
 
     // verdict state machine
     uint8_t  assert_secs;
@@ -107,6 +113,9 @@ void jam_tick(jam_state_t *s, uint32_t now_ms);
 // verdict doesn't persist across a disable.
 void jam_reset(jam_state_t *s);
 bool jam_active(const jam_state_t *s);
+// The journal takes at most one entry a minute for one kind (band mask) of alarm.
+typedef struct { uint32_t at[8]; uint8_t set; } jam_log_gate_t;
+bool jam_log_due(jam_log_gate_t *g, uint8_t band, uint32_t now_ms);
 bool jam_wifi_trip(const jam_state_t *s);
 void jam_get_status(const jam_state_t *s, jam_status_t *out);
 
