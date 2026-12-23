@@ -55,8 +55,10 @@ typedef struct {
     uint32_t join_at_ms;                      // no join before this, while either of the two
 } alert_queue_t;
 
-// False when the queue was full and a message was dropped: the oldest of the kind with the most waiting (at
-// a tie, of the kind that waits longest), so that a stream of one kind cannot push out the others.
+// Which of `n` items, oldest first, gives way to a new one: the oldest of the kind with the most of them (at a
+// tie, of the kind that waits longest), so that a stream of one kind cannot push out the others.
+int alert_victim(const alert_item_t *it, int n);
+// False when the queue was full and a message was dropped (alert_victim).
 bool alert_queue_push(alert_queue_t *q, uint8_t kind, const char *msg, uint32_t now_ms);
 alert_item_t *alert_queue_due(alert_queue_t *q, uint32_t now_ms);   // oldest item due now, or NULL
 // Success removes the item. Failure: retry after 60, 120, 240, 480 s, dropped after the 5th.

@@ -58,9 +58,16 @@ const char *comp_end_name(comp_end_t e)
     }
 }
 
-void comp_alert_add(comp_alerts_t *a, const char *msg, uint32_t now_ms)
+void comp_alert_add(comp_alerts_t *a, uint8_t kind, const char *msg, uint32_t now_ms)
 {
-    alert_item_t *it = &a->kept[a->last++ % COMP_ALERTS];
+    if (a->n == COMP_ALERTS) {
+        int v = alert_victim(a->kept, a->n--);
+        memmove(&a->kept[v], &a->kept[v + 1], (size_t)(a->n - v) * sizeof(a->kept[0]));
+        memmove(&a->number[v], &a->number[v + 1], (size_t)(a->n - v) * sizeof(a->number[0]));
+    }
+    a->number[a->n] = ++a->last;
+    alert_item_t *it = &a->kept[a->n++];
+    it->kind = kind;
     size_t len = strnlen(msg, sizeof(it->msg) - 1);   // no printf: the caller holds a spinlock
     memcpy(it->msg, msg, len);
     it->msg[len] = '\0';
@@ -69,14 +76,14 @@ void comp_alert_add(comp_alerts_t *a, const char *msg, uint32_t now_ms)
 
 uint32_t comp_alert_next(const comp_alerts_t *a, uint32_t got)
 {
-    uint32_t oldest = a->last > COMP_ALERTS ? a->last - COMP_ALERTS + 1 : 1;
-    uint32_t n = got + 1 > oldest ? got + 1 : oldest;
-    return n <= a->last ? n : 0;
+    for (int i = 0; i < a->n; i++) if (a->number[i] > got) return a->number[i];
+    return 0;
 }
 
 const alert_item_t *comp_alert(const comp_alerts_t *a, uint32_t number)
 {
-    return &a->kept[(number - 1) % COMP_ALERTS];
+    for (int i = 0; i < a->n; i++) if (a->number[i] == number) return &a->kept[i];
+    return NULL;
 }
 
 void comp_alert_text(const alert_item_t *it, uint32_t number, uint32_t now_ms, char *out, size_t n)

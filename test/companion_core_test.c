@@ -159,7 +159,7 @@ static void test_alerts(void)
     char out[ALERT_TEXT_LEN];
     assert(comp_alert_next(&a, 0) == 0);   // there is nothing: no placeholder goes to anybody
 
-    comp_alert_add(&a, "Follower", 1000);
+    comp_alert_add(&a, ALERT_FOLLOWER, "Follower", 1000);
     assert(comp_alert_next(&a, 0) == 1 && comp_alert_next(&a, 1) == 0);
     comp_alert_text(comp_alert(&a, 1), 1, 1000 + 120000, out, sizeof(out));
     assert(strcmp(out, "#1 Follower") == 0);
@@ -167,10 +167,10 @@ static void test_alerts(void)
     assert(strcmp(out, "#1 Follower (12 min ago)") == 0);
 
     // Two close together both wait, oldest first.
-    comp_alert_add(&a, "Jamming", 1001);
+    comp_alert_add(&a, ALERT_FOLLOWER, "Jamming", 1001);
     assert(comp_alert_next(&a, 0) == 1 && comp_alert_next(&a, 1) == 2);
     // The last four are kept.
-    for (int i = 3; i <= 7; i++) comp_alert_add(&a, i == 7 ? "seventh" : "x", 2000);
+    for (int i = 3; i <= 7; i++) comp_alert_add(&a, ALERT_FOLLOWER, i == 7 ? "seventh" : "x", 2000);
     assert(comp_alert_next(&a, 0) == 4 && comp_alert_next(&a, 5) == 6 && comp_alert_next(&a, 7) == 0);
     comp_alert_text(comp_alert(&a, 7), 7, 2000, out, sizeof(out));
     assert(strcmp(out, "#7 seventh") == 0);
@@ -178,9 +178,33 @@ static void test_alerts(void)
     char longest[300];
     memset(longest, 'm', sizeof(longest) - 1);
     longest[sizeof(longest) - 1] = '\0';
-    comp_alert_add(&a, longest, 0);
+    comp_alert_add(&a, ALERT_FOLLOWER, longest, 0);
     comp_alert_text(comp_alert(&a, 8), 8, 600000, out, sizeof(out));
     assert(strstr(out, " (10 min ago)") && strncmp(out, "#8 mmm", 6) == 0);
+}
+
+static void test_follower_survives_jamming(void)
+{
+    static comp_alerts_t a;
+    // Phone 0 is there all the time, phone 1 from the tenth jam message on, phone 2 only at the end.
+    uint32_t got[3] = {0};
+    int followers[3] = {0}, had[3] = {0};
+    comp_alert_add(&a, ALERT_FOLLOWER, "Follower", 0);
+    for (int i = 0; i <= 20; i++) {
+        if (i) comp_alert_add(&a, i % 2 ? ALERT_JAM : ALERT_JAM_END, "jam", (uint32_t)i);
+        assert(comp_alert(&a, a.last) && comp_alert(&a, a.last)->created_ms == (uint32_t)i);   // the newest is kept
+        for (int p = 0; p < 3; p++) {
+            if (i < p * 10) continue;
+            for (uint32_t n; (n = comp_alert_next(&a, got[p])) != 0; got[p] = n) {
+                assert(n > got[p] && comp_alert(&a, n)->created_ms == n - 1);
+                followers[p] += comp_alert(&a, n)->kind == ALERT_FOLLOWER;
+                had[p]++;
+            }
+        }
+    }
+    assert(a.last == 21 && a.n == COMP_ALERTS && !comp_alert(&a, 2));
+    for (int p = 0; p < 3; p++) assert(followers[p] == 1 && got[p] == 21);
+    assert(had[0] == 21 && had[1] == COMP_ALERTS + 10 && had[2] == COMP_ALERTS);
 }
 
 static void test_phones(void)
@@ -225,6 +249,7 @@ int main(void)
     test_pairing_window();
     test_pairing_end();
     test_alerts();
+    test_follower_survives_jamming();
     test_phones();
     test_link();
     printf("OK\n");

@@ -86,24 +86,21 @@ static void drop(alert_queue_t *q, int i)
     memmove(&q->q[i], &q->q[i + 1], (size_t)(q->n - i) * sizeof(q->q[0]));
 }
 
-static int waiting_of(const alert_queue_t *q, uint8_t kind)
+int alert_victim(const alert_item_t *it, int n)
 {
-    int n = 0;
-    for (int i = 0; i < q->n; i++) n += q->q[i].kind == kind;
-    return n;
+    int victim = 0, most = 0;
+    for (int i = 0; i < n; i++) {   // oldest first, so a tie goes to the kind that waits longest
+        int same = 0;
+        for (int j = 0; j < n; j++) same += it[j].kind == it[i].kind;
+        if (same > most) { most = same; victim = i; }
+    }
+    return victim;
 }
 
 bool alert_queue_push(alert_queue_t *q, uint8_t kind, const char *msg, uint32_t now_ms)
 {
     bool room = q->n < ALERT_QUEUE_LEN;
-    if (!room) {
-        int victim = 0, most = 0;
-        for (int i = 0; i < q->n; i++) {   // oldest first, so a tie goes to the kind that waits longest
-            int n = waiting_of(q, q->q[i].kind);
-            if (n > most) { most = n; victim = i; }
-        }
-        drop(q, victim);
-    }
+    if (!room) drop(q, alert_victim(q->q, q->n));
     alert_item_t *it = &q->q[q->n++];
     snprintf(it->msg, sizeof(it->msg), "%s", msg);
     it->kind = kind;

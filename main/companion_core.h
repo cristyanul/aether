@@ -52,14 +52,15 @@ void        comp_unsaved(comp_t *c);   // a new phone paired and its bond is not
 const char *comp_mode_name(comp_mode_t m);
 const char *comp_end_name(comp_end_t e);   // "" for none
 
-// Alerts for the phones: the last few, numbered from 1 since the start, in RAM.
+// Alerts for the phones: a few, oldest first, numbered from 1 since the start, in RAM. When full, one gives way
+// (alert_victim), never the newest.
 #define COMP_ALERTS 4
-typedef struct { uint32_t last; alert_item_t kept[COMP_ALERTS]; } comp_alerts_t;
+typedef struct { uint32_t last; int n; uint32_t number[COMP_ALERTS]; alert_item_t kept[COMP_ALERTS]; } comp_alerts_t;
 
-void     comp_alert_add(comp_alerts_t *a, const char *msg, uint32_t now_ms);
+void     comp_alert_add(comp_alerts_t *a, uint8_t kind, const char *msg, uint32_t now_ms);
 // The number of the oldest kept alert that a phone which has had `got` still lacks, 0 when none.
 uint32_t comp_alert_next(const comp_alerts_t *a, uint32_t got);
-const alert_item_t *comp_alert(const comp_alerts_t *a, uint32_t number);   // of a kept one
+const alert_item_t *comp_alert(const comp_alerts_t *a, uint32_t number);   // NULL when not kept
 // "#7 text (12 min ago)"; the age is left out up to 2 minutes.
 void     comp_alert_text(const alert_item_t *it, uint32_t number, uint32_t now_ms, char *out, size_t n);
 

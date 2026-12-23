@@ -139,7 +139,7 @@ static void delivery_task(void *arg)
         // Once in a series of failed joins, when the page starts to say so: the page need not be open.
         if (failed < ALERT_JOIN_FAILS_SHOWN && s_queue.join_fails >= ALERT_JOIN_FAILS_SHOWN &&
             ble_companion_wanted()) {
-            ble_companion_notify("Aether could not join your Wi-Fi");
+            ble_companion_notify(ALERT_KIND_COUNT, "Aether could not join your Wi-Fi");
         }
     }
 }
@@ -175,7 +175,7 @@ static void raise_alert(uint8_t kind, const char *msg)
         }
     }
     unlock();
-    if (send && ble_companion_wanted()) ble_companion_notify(msg);
+    if (send && ble_companion_wanted()) ble_companion_notify(kind, msg);
 }
 
 static const char *trk_name(uint8_t k)

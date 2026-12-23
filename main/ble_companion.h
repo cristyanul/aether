@@ -21,7 +21,7 @@ void ble_companion_init(void);        // GATT, security, bond storage; before th
 bool ble_companion_supported(void);   // this build has an instance for it
 bool ble_companion_wanted(void);      // enabled and supported: the decoys leave the last instance alone
 void ble_companion_tick(void);        // starts or stops advertising to match the config; from the BLE task
-void ble_companion_notify(const char *msg);   // keeps the alert and notifies a paired subscriber; any task
+void ble_companion_notify(uint8_t kind, const char *msg);   // alert_kind_t; keeps the alert and notifies a paired subscriber; any task
 
 void ble_companion_set_page_open(bool open);   // pairing mode waits until the web page is closed
 void ble_companion_pair(void);                 // "Pair a phone": 5 minutes from the closing of the page

@@ -527,11 +527,11 @@ void ble_companion_tick(void)
     xSemaphoreTake(s_ticked, pdMS_TO_TICKS(1000));
 }
 
-void ble_companion_notify(const char *msg)
+void ble_companion_notify(uint8_t kind, const char *msg)
 {
     if (!s_ready) return;
     portENTER_CRITICAL(&s_alerts_mux);
-    comp_alert_add(&s_alerts, msg, now_ms());
+    comp_alert_add(&s_alerts, kind, msg, now_ms());
     portEXIT_CRITICAL(&s_alerts_mux);
     ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_notify_ev);
 }
@@ -568,7 +568,7 @@ void ble_companion_init(void) {}
 bool ble_companion_supported(void) { return false; }
 bool ble_companion_wanted(void) { return false; }
 void ble_companion_tick(void) {}
-void ble_companion_notify(const char *msg) { (void)msg; }
+void ble_companion_notify(uint8_t kind, const char *msg) { (void)kind; (void)msg; }
 void ble_companion_set_page_open(bool open) { (void)open; }
 void ble_companion_pair(void) {}
 bool ble_companion_forget_all(void) { return false; }
