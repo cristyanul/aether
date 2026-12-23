@@ -32,7 +32,7 @@
 // Decoding has collapsed when the recent sniffing seconds hold a tenth of what is usual here.
 #define JAM_DECODE_MEAN_MIN 2     // usual frames/s below which decoding says nothing
 #define JAM_DECODE_AGE_MS 60000u  // older seconds do not count
-#define JAM_DECODE_VALID   12     // fewer seconds than this say nothing
+#define JAM_DECODE_VALID   JAM_DECODE_SECS   // fewer seconds than this say nothing
 #define JAM_DECODE_PART    10     // collapsed: at most 1/10 of usual
 #define JAM_DECODE_TAU    300     // seconds: how fast "usual" follows the place
 // Wi-Fi attack detection (ESP32-C6 noise_floor is a constant; see jam_core.h).

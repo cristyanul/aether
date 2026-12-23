@@ -427,7 +427,7 @@ static void test_sdr_every_third_tick_jams(void) {
             if (!at && jam_active(&s)) at = i;
         }
         if (ed_on) CHECK(!at);                             // quiet 802.15.4 channels: no jammer
-        else CHECK(at >= 20 && at <= 40 && s.band == JAM_BAND_SDR);
+        else CHECK(at >= 10 && at <= 40 && s.band == JAM_BAND_SDR);
     }
 }
 
@@ -447,7 +447,7 @@ static void test_silent_jam_with_decoding_collapsed(void) {
     jam_state_t s;
     uint32_t t = learn_place(&s, 120);
     int at = silent_run(&s, &t, 30, 0, true, -30);
-    CHECK(at >= 20 && at <= 40);
+    CHECK(at >= 10 && at <= 40);
     CHECK(s.band == JAM_BAND_154);
 
     t = learn_place(&s, 120);
@@ -529,10 +529,14 @@ static int poisson(double m) {
 // One second of the Silent sniffer: four 250 ms dwells on weighted channels (decoys_wifi.c), ten
 // beacons a second from each access point. `aps`: 1 = one on channel 6, 3 or 6 = shared by 1, 6, 11.
 // `keep`: the share of beacons that still gets through.
+// While an alert waits for its network, every 4th hop is one of all channels in turn.
+static bool s_alert_waits;
 static uint16_t hop_frames(int aps, double keep) {
+    static uint32_t hop;
     int n = 0;
     for (int d = 0; d < 4; d++) {
         int r = (int)(r32() % 100), ch = r < 30 ? 1 : r < 60 ? 6 : r < 85 ? 11 : 1 + (int)(r32() % 13);
+        if (s_alert_waits && hop++ % 4 == 0) ch = 1 + (int)(hop / 4 % 13);
         int here = aps == 1 ? ch == 6 : ch == 1 || ch == 6 || ch == 11 ? aps / 3 : 0;
         if (here) n += poisson(2.44 * here * keep);
     }
@@ -678,9 +682,10 @@ static void test_train_after_the_office_never_alarms(void) {
     CHECK(runs <= 1);
 }
 
-static void test_hopping_sniffer_with_one_ap_never_alarms(void) {
+// The scene that sets a lower limit to JAM_DECODE_SECS.
+static void hopping_sniffer_with_one_ap(uint32_t n) {
     int runs = 0;
-    for (uint32_t run = 1; run <= 100; run++) {
+    for (uint32_t run = 1; run <= n; run++) {
         sim_t m;
         sim_start(&m, run * 79u);
         for (int i = 0; i < 180 + 3600; i++) {
@@ -689,8 +694,15 @@ static void test_hopping_sniffer_with_one_ap_never_alarms(void) {
         }
         runs += m.alarms > 0;
     }
-    if (runs > 1) printf("one hopping AP: %d runs alarm\n", runs);
-    CHECK(runs <= 1);
+    if (runs > (int)n / 100) printf("one hopping AP, alert waits %d: %d of %u runs alarm\n", s_alert_waits, runs, n);
+    CHECK(runs <= (int)n / 100);
+}
+
+static void test_hopping_sniffer_with_one_ap_never_alarms(void) {
+    hopping_sniffer_with_one_ap(100);
+    s_alert_waits = true;
+    hopping_sniffer_with_one_ap(1000);
+    s_alert_waits = false;
 }
 
 static void test_busier_place_then_a_jammer(void) {
@@ -709,6 +721,7 @@ static void test_busier_place_then_a_jammer(void) {
 // The ED walk alone, then the sweeps alone: each must find a jammer by itself.
 static void test_silent_jammer_is_found(void) {
     static const unsigned unlearned[] = { 0, 1u << 6, 0xAAAAu };
+    int sum = 0;
     for (int k = 0; k < 3; k++)
     for (uint32_t run = 1; run <= 100; run++) {
         sim_t m;
@@ -717,10 +730,13 @@ static void test_silent_jammer_is_found(void) {
         for (int i = 0; i < 180; i++) sim_sec(&m, (sec_t){ .frames = hop_frames(6, 1), .ed = -100 });
         int at = jammed_after(&m, 60, -30, 0);
         CHECK(at > 0 && at <= 40);
+        sum += at;
     }
+    CHECK(sum <= 20 * 300);                         // on average
 }
 
 static void test_sdr_only_jammer_is_found(void) {
+    int sum = 0;
     for (int aps = 1; aps <= 6; aps += 5)
     for (uint32_t run = 1; run <= 100; run++) {
         sim_t m;
@@ -729,7 +745,9 @@ static void test_sdr_only_jammer_is_found(void) {
             sim_sec(&m, (sec_t){ .frames = hop_frames(aps, 1), .sweep = sweep_peak(.02, 3, -40, false) });
         int at = jammed_after(&m, 60, 0, -25);
         CHECK(at > 0 && at <= 40);
+        sum += at;
     }
+    CHECK(sum <= 20 * 200);                         // on average
     sim_t m;                                        // 0.2 frames/s: the long rule
     sim_start(&m, 5);
     for (int i = 0; i < 180; i++) sim_sec(&m, (sec_t){ .frames = i % 5 == 0, .sweep = -90 });

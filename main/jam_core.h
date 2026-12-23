@@ -8,7 +8,9 @@ extern "C" {
 
 #define JAM_ED_CHANS 16   // 802.15.4 channels 11..26 -> index 0..15
 #define JAM_WIFI_CHANS 14 // 2.4 GHz Wi-Fi channels 1..14 -> index 0..13
-#define JAM_DECODE_SECS 24 // sniffing seconds that show whether Wi-Fi decoding has collapsed
+// Sniffing seconds that show whether Wi-Fi decoding has collapsed. Shorter finds a jammer sooner, but one access
+// point on one channel is missed more often by chance (test_hopping_sniffer_with_one_ap_never_alarms).
+#define JAM_DECODE_SECS 12
 
 // Samples arrive at their own rates (SDR about every 3 s), so the latest of each source is
 // held until a newer one arrives or it grows too old (jam_core.c).
