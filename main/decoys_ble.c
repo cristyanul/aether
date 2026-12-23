@@ -7,6 +7,8 @@
 //     CONFIG_BT_NIMBLE_MAX_EXT_ADV_INSTANCES *concurrent* legacy-PDU advertising
 //     sets, each with its own MAC, rotated round-robin.
 //
+// While the phone companion (ble_companion.c) is on, it has the last instance.
+//
 // Decoys are NON-CONNECTABLE and never shaped like Apple Continuity / Microsoft
 // Swift Pair / Google Fast Pair, so they create realistic presence without
 // popping pairing dialogs on bystanders' devices.
@@ -112,6 +114,17 @@ static void build_decoy_fields(struct ble_hs_adv_fields *f, uint8_t *mfg)
 #endif
 }
 
+// The posture gate both advertising paths obey.
+static airtime_budget_t current_airtime(const aether_cfg_t *cfg)
+{
+    return airtime_compute_posture((aether_posture_t)cfg->posture,
+                                   cfg->airtime_adaptive,
+                                   jam_detect_alert(),
+                                   detector_alert(),
+                                   sentinel_lte_anomaly(),
+                                   world_sensor_drone_active());
+}
+
 #ifdef CONFIG_BT_NIMBLE_EXT_ADV
 // =========================================================================
 // BLE 5 path: several CONCURRENT extended-advertising instances
@@ -187,6 +200,28 @@ static int refresh_instance(uint8_t instance)
     return ble_gap_ext_adv_start(instance, 0, 0);  // duration 0 = forever
 }
 
+static uint8_t s_decoys = AETHER_INSTANCES;   // the instances below this are the decoys'
+
+// The companion takes the last instance while it is on; one it has given back is set up again.
+static void companion_step(void)
+{
+    ble_companion_tick();
+    uint8_t n = AETHER_INSTANCES - (ble_companion_wanted() ? 1 : 0);
+    if (n > s_decoys && configure_instance(n - 1) != 0) return;   // tried again at the next switch
+    s_decoys = n;
+}
+
+// Waits without keeping the companion waiting, however slow the decoys are set.
+static void decoy_wait(uint32_t ms)
+{
+    do {
+        uint32_t step = ms < 500 ? ms : 500;
+        companion_step();
+        vTaskDelay(pdMS_TO_TICKS(step));
+        ms -= step;
+    } while (ms);
+}
+
 static void aether_run(void)
 {
     for (uint8_t i = 0; i < AETHER_INSTANCES; i++) {
@@ -208,26 +243,21 @@ static void aether_run(void)
         // host stay up, so re-enabling resumes instantly without a reboot).
         if (!cfg->ble_enabled) {
             if (advertising) {
-                for (uint8_t i = 0; i < AETHER_INSTANCES; i++) {
+                for (uint8_t i = 0; i < s_decoys; i++) {
                     ble_gap_ext_adv_stop(i);
                 }
                 advertising = false;
                 s_rate = 0;
                 ESP_LOGW(TAG, "BLE decoys disabled; advertising stopped");
             }
-            vTaskDelay(pdMS_TO_TICKS(500));
+            decoy_wait(500);
             continue;
         }
 
-        airtime_budget_t ab = airtime_compute_posture((aether_posture_t)cfg->posture,
-                                                      cfg->airtime_adaptive,
-                                                      jam_detect_alert(),
-                                                      detector_alert(),
-                                                      sentinel_lte_anomaly(),
-                                                      world_sensor_drone_active());
+        airtime_budget_t ab = current_airtime(cfg);
         if (!ab.allow_tx || ab.pause_nonessential_tx) {
             if (advertising) {
-                for (uint8_t i = 0; i < AETHER_INSTANCES; i++) {
+                for (uint8_t i = 0; i < s_decoys; i++) {
                     ble_gap_ext_adv_stop(i);
                 }
                 advertising = false;
@@ -235,19 +265,20 @@ static void aether_run(void)
             }
         } else {
             advertising = true;
+            if (inst >= s_decoys) inst = 0;
             if (refresh_instance(inst) == 0) {
                 ok++;
             } else {
                 fail++;
             }
-            inst = (inst + 1) % AETHER_INSTANCES;
+            inst = (inst + 1) % s_decoys;
         }
 
         uint32_t now = esp_log_timestamp();
         if (now - t0 >= 1000) {
             s_rate = ok;
             ESP_LOGW(TAG, "rate: %lu refreshes/sec, %d live instances (fail=%lu, mode=%s)",
-                     (unsigned long)ok, AETHER_INSTANCES, (unsigned long)fail,
+                     (unsigned long)ok, s_decoys, (unsigned long)fail,
                      airtime_mode_name(ab.mode));
             ok = 0;
             fail = 0;
@@ -260,7 +291,7 @@ static void aether_run(void)
         // Pacing is modulated by both breathing density and adaptive RF coexistence.
         uint32_t wait_ms = profiles_scale_interval(cfg->ble_refresh_ms, 1);
         wait_ms = airtime_scale_ms(wait_ms, ab.ble_scale_pct, 1, 60000);
-        vTaskDelay(pdMS_TO_TICKS(wait_ms));
+        decoy_wait(wait_ms);
     }
 }
 
@@ -303,8 +334,9 @@ static void aether_run(void)
     for (;;) {
         const aether_cfg_t *cfg = config_get();
 
-        // Live toggle: stop advertising and idle while disabled.
-        if (!cfg->ble_enabled) {
+        // Live toggle and posture gate: stop advertising and idle.
+        airtime_budget_t ab = current_airtime(cfg);
+        if (!cfg->ble_enabled || !ab.allow_tx || ab.pause_nonessential_tx) {
             ble_gap_adv_stop();
             s_rate = 0;
             vTaskDelay(pdMS_TO_TICKS(500));

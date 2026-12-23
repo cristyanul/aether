@@ -29,7 +29,6 @@ typedef struct {
     bool     ieee154_enabled;
     uint32_t ieee154_chan_mask; // bit c set => use channel c (valid 11..26)
     uint16_t ieee154_beacon_ms; // interval between fake beacons (ms)
-    bool     ieee154_respond;   // also answer beacon requests (keeps RX on)
     bool     thread_enabled;    // also emit a coherent fake Thread/Matter home (needs ieee154_enabled)
 
     // ---- Wi-Fi decoys ----
@@ -56,13 +55,18 @@ typedef struct {
     bool     alert_enabled;      // POST a notification on a follower/jam
     char     alert_webhook[128]; // destination URL (ntfy/Slack/any); empty = disabled
 
+    // Home network or phone hotspot that alerts leave over; empty name = none. WPA2 or newer only.
+    char     sta_ssid[33];
+    char     sta_pass[65];
+
     // ---- S3 SDR Sentinel & Adaptive RF Coexistence ----
     bool     sentinel_enabled;   // listen for paired ESP32-S3 SDR Sentinel over UART
-    bool     s3_ism_tx_enabled;  // allow S3 guarded 2.4 GHz ISM TX (CFO decoys, CSS, bistatic)
+    bool     s3_ism_tx_enabled;  // allow S3 guarded 2.4 GHz ISM TX (CFO decoys, bistatic, self-test)
     bool     airtime_adaptive;   // throttle decoy TX under threat/jam for RX dwell
     uint8_t  posture;            // aether_posture_t (0=silent, 1=reactive, 2=cloak, 3=full)
     uint8_t  lte_region;         // 0=EU (B3/B1/B7), 1=NA (B2/B4/B7), 2=APAC (B1/B3/B7)
-    bool     companion_ble_enabled; // expose BLE GATT companion status/posture service
+    bool     companion_ble_enabled; // the phone companion over BLE (ble_companion.h)
+    uint32_t companion_pin;         // its pairing passkey, 100000..999999; random at first boot, never logged
     bool     sentry_mode;           // duty-cycled low-power mode when idle without alerts
 } aether_cfg_t;
 
@@ -78,6 +82,9 @@ void config_snapshot(aether_cfg_t *out);
 
 // Thread-safe sanitize, update in-RAM copy, and persist to NVS.
 esp_err_t config_apply_and_save(const aether_cfg_t *next);
+
+// A random companion PIN, 100000..999999.
+uint32_t config_new_pin(void);
 
 // True if the fleet swarm key is still the built-in compile-time default (which is
 // public). Swarm authenticity is meaningless until a per-fleet key is set.

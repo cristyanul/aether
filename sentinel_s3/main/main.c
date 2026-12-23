@@ -1,10 +1,12 @@
 // sentinel_s3 — Dual-Core ESP32-S3 SDR Sentinel for Aether (ESP32-C6).
 //
 // Integrates:
-//   1. NoModem receive-only LTE cell scanner (PSS/SSS/PBCH/MIB/SIB1 + xtal cal)
-//      — zero TX code linked (enforced at build time by no_tx.cmake).
+//   1. NoModem LTE cell scanner (PSS/SSS/PBCH/MIB/SIB1 + xtal cal). LTE is receive-only.
 //   2. Raw-I/Q 40 MS/s 128-pt Hann FFT 2.4 GHz spectrum analyzer + VTX/FHSS detector
 //      + out-of-band 2375 / 2505 MHz FPV checks.
+//   3. BLE carrier offset listening on advertising channels 37 and 38.
+//   4. 2.4 GHz transmission (decoys, bistatic ping, self-test), only while the C6's posture and switch
+//      allow it. No LTE transmit code may be linked: ism_tx_only.cmake checks the image after the build.
 //
 // Wiring to ESP32-C6 Aether (UART1, 115200 8N1):
 //   Seeed XIAO ESP32S3 D6 / TX (GPIO43) -> C6 RX (GPIO17)
@@ -13,6 +15,7 @@
 //   5V                                  -> C6 5V (power ONLY ONE board via USB-C!)
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,6 +25,7 @@
 #include "driver/temperature_sensor.h"
 #include "driver/uart.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -31,7 +35,9 @@
 #include <esp_sdr/esp_sdr.h>
 
 #include "board_xtal.h"
+#include "lte_sched.h"
 #include "scan.h"
+#include "sdr_cfo.h"
 #include "sdr_os.h"
 #include "sdr_spec.h"
 #include "sdr_tx.h"
@@ -48,27 +54,27 @@ static const char *TAG = "sentinel-s3";
 
 #define HB_PERIOD_MS        2000
 #define SPEC_PERIOD_MS      3000
-#define CFO_PERIOD_MS       10000
-#define LTE_PERIOD_MS       180000
 #define DECOY_PERIOD_MS     1500
+#define DECOY_SLOTS         8
+#define DECOY_ANNOUNCE_MS   1000    // a new identity reaches the C6 this long before it is on air
+#define DECOY_LIFE_MIN_MS   (8u * 60u * 1000u)
+#define DECOY_LIFE_MAX_MS   (15u * 60u * 1000u)
+#define CFO_DWELL_MS        100     // also the longest a UART request waits for the SDR task
+#define CFO_FRAMES_PER_S    20
 
-#define S3_TX_CAPS_MASK (SENT_TX_CAP_ISM | SENT_TX_CAP_CFO | SENT_TX_CAP_CSS | SENT_TX_CAP_BISTATIC)
+#define S3_TX_CAPS_MASK (SENT_TX_CAP_ISM | SENT_TX_CAP_CFO | SENT_TX_CAP_BISTATIC)
 
 // Regional LTE FDD downlink band profiles (0=EU, 1=NA, 2=APAC)
-static const int32_t s_eu_lte_ranges[][2] = {
-    { 1840000, 1880000 }, // B3 (1800)
-    { 2110000, 2200000 }, // B1 (2100)
-    { 2620000, 2690000 }, // B7 (2600)
-};
-static const int32_t s_na_lte_ranges[][2] = {
-    { 1930000, 1990000 }, // B2 (1900)
-    { 2110000, 2155000 }, // B4 (AWS)
-    { 2620000, 2690000 }, // B7 (2600)
-};
-static const int32_t s_apac_lte_ranges[][2] = {
-    { 2110000, 2170000 }, // B1 (2100)
-    { 1805000, 1880000 }, // B3 (1800)
-    { 2620000, 2690000 }, // B7 (2600)
+static const int32_t s_lte_ranges[3][3][2] = {
+    {   // B3 (1800), B1 (2100), B7 (2600)
+        { 1840000, 1880000 }, { 2110000, 2170000 }, { 2620000, 2690000 },
+    },
+    {   // B2 (1900), B4 (AWS), B7 (2600)
+        { 1930000, 1990000 }, { 2110000, 2155000 }, { 2620000, 2690000 },
+    },
+    {   // B1 (2100), B3 (1800), B7 (2600)
+        { 2110000, 2170000 }, { 1805000, 1880000 }, { 2620000, 2690000 },
+    },
 };
 
 static volatile uint8_t s_lte_region = 0;
@@ -94,6 +100,28 @@ static uint8_t region_load(void)
     return (r <= 2) ? r : 0;
 }
 
+static void carriers_save(const lte_sched_list_t *list)
+{
+    nvs_handle_t h;
+    if (nvs_open("sentinel", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_blob(h, "carriers", list, sizeof(*list));
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static bool carriers_load(lte_sched_list_t *list)
+{
+    nvs_handle_t h;
+    size_t len = sizeof(*list);
+    bool ok = false;
+    if (nvs_open("sentinel", NVS_READONLY, &h) == ESP_OK) {
+        ok = nvs_get_blob(h, "carriers", list, &len) == ESP_OK && len == sizeof(*list);
+        nvs_close(h);
+    }
+    return ok;
+}
+
 static const char *region_name(uint8_t r)
 {
     switch (r) {
@@ -113,19 +141,18 @@ static volatile uint8_t  s_mode         = 1;     // 1 = spec only, 2 = LTE + raw
 static volatile int32_t  s_xtal_ppb     = 0;
 static bool              s_xtal_stored  = false;
 static struct cell       s_cells[SCAN_CELLS_MAX];
+static lte_sched_t       s_sched;            // used by the SDR task only, as the two below
+static struct cell       s_best;             // the pass's strongest cell with a MIB, for the crystal
+static bool              s_have_best;
 
-// Symbiosis ISM TX state synced from C6
-static volatile uint8_t  s_posture      = 0;
-static volatile bool     s_allow_tx     = false;
-static volatile bool     s_ism_tx_en    = true;
+// Symbiosis ISM TX state synced from C6. All zero at boot: silent until the C6 speaks.
+static portMUX_TYPE      s_perm_mux     = portMUX_INITIALIZER_UNLOCKED;
+static s3_tx_perm_t      s_perm;
 static volatile uint32_t s_tx_pkts      = 0;
 static volatile bool     s_bistatic_now = false;
 static volatile uint8_t  s_bistatic_ch  = 37;
 static volatile uint8_t  s_bistatic_g   = 3;
 static volatile bool     s_selftest_now = false;
-static volatile bool     s_css_now      = false;
-static volatile uint16_t s_css_code     = 0;
-static volatile uint8_t  s_css_kind     = 1;
 static volatile uint16_t s_tx_seq       = 1;
 
 static void emit_frame(const char *payload)
@@ -147,6 +174,23 @@ static void emit_frame(const char *payload)
     }
 }
 
+// The one gate every transmit call goes through.
+static bool tx_permitted(bool manual)
+{
+    portENTER_CRITICAL(&s_perm_mux);
+    s3_tx_perm_t p = s_perm;
+    portEXIT_CRITICAL(&s_perm_mux);
+    // Clock read after the copy, so it can never be older than p.rx_ms.
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    // The age is modular: kept, a dead permission would look fresh again every 49.7 days.
+    if (p.valid && (uint32_t)(now - p.rx_ms) > S3_TX_PERM_TTL_MS) {
+        portENTER_CRITICAL(&s_perm_mux);
+        if (s_perm.rx_ms == p.rx_ms) s_perm.valid = false;   // not if a newer POSTURE landed
+        portEXIT_CRITICAL(&s_perm_mux);
+    }
+    return s3_tx_permitted(&p, now, manual);
+}
+
 static int8_t read_temp_c(void)
 {
     float t = 35.0f;
@@ -162,34 +206,57 @@ static void send_hb(void)
 {
     uint32_t up_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
     int8_t temp_c = read_temp_c();
-    uint8_t caps = (esp_sdr_ready && s_ism_tx_en) ? S3_TX_CAPS_MASK : 0u;
+    uint8_t caps = (esp_sdr_ready && tx_permitted(true)) ? S3_TX_CAPS_MASK : 0u;
+    uint32_t cfo_ms = 0, cfo_hits = 0;
+    sdr_cfo_stats(&cfo_ms, &cfo_hits);
     char payload[128];
-    snprintf(payload, sizeof(payload), "HB,%lu,%u,%ld,%d,%u,%u,%lu",
+    snprintf(payload, sizeof(payload), "HB,%lu,%u,%ld,%d,%u,%u,%lu,%lu,%lu",
              (unsigned long)up_s,
              (unsigned)s_mode,
              (long)s_xtal_ppb,
              (int)temp_c,
              s_lte_ready ? 1u : 0u,
              (unsigned)caps,
-             (unsigned long)s_tx_pkts);
+             (unsigned long)s_tx_pkts,
+             (unsigned long)cfo_ms,
+             (unsigned long)cfo_hits);
     emit_frame(payload);
 }
 
-static void emit_tx_evt(uint8_t kind, uint16_t mhz, uint8_t gain, int32_t cfo_hz)
+// mac: frame order, NULL when the report names no address.
+static void emit_tx_evt(uint8_t kind, uint16_t mhz, uint8_t gain, int32_t cfo_hz,
+                        const uint8_t *mac)
 {
     char payload[96];
-    snprintf(payload, sizeof(payload), "TX,%u,%u,%u,%ld",
-             (unsigned)kind, (unsigned)mhz, (unsigned)gain, (long)cfo_hz);
+    int o = snprintf(payload, sizeof(payload), "TX,%u,%u,%u,%ld",
+                     (unsigned)kind, (unsigned)mhz, (unsigned)gain, (long)cfo_hz);
+    if (mac) {
+        snprintf(payload + o, sizeof(payload) - (size_t)o, ",%02x:%02x:%02x:%02x:%02x:%02x",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
     emit_frame(payload);
 }
 
-static uint16_t hash_alert_code(const char *s)
+typedef struct {
+    uint8_t  mac[6];         // random static, frame order
+    int32_t  cfo_hz;         // the crystal: kept when the address changes, as on a real phone
+    uint16_t company_id;
+    int64_t  born_ms;
+    uint32_t life_ms;        // 0 until the first identity, so the slot starts expired
+    int64_t  announced_ms;
+} decoy_slot_t;
+
+// The address is sent twice because UART frames get lost: the announcement tells
+// the C6 before the first advert, and every decoy report repeats it, so one lost
+// announcement heals with the first report.
+static void decoy_new_identity(decoy_slot_t *s, int64_t now)
 {
-    uint16_t h = 0x5A3Cu;
-    while (s && *s) {
-        h = (uint16_t)((h << 5) ^ (h >> 2) ^ (uint8_t)(*s++));
-    }
-    return h;
+    esp_fill_random(s->mac, sizeof(s->mac));
+    s->mac[0] |= 0xC0;
+    s->born_ms = now;
+    s->life_ms = DECOY_LIFE_MIN_MS + esp_random() % (DECOY_LIFE_MAX_MS - DECOY_LIFE_MIN_MS + 1u);
+    emit_tx_evt(SENT_TX_KIND_DECOY_ID, 0u, 0u, 0, s->mac);
+    s->announced_ms = esp_timer_get_time() / 1000LL;
 }
 
 static uint8_t nprb_to_mhz(int nprb)
@@ -212,8 +279,9 @@ static void emit_cell(const struct cell *c)
     uint32_t tac = 0;
     uint32_t cid = 0;
     if (c->sib1 && c->si.nplmn > 0) {
-        int mult = (c->si.plmn[0].mnc_digits == 3) ? 1000 : 100;
-        plmn = (uint32_t)(c->si.plmn[0].mcc * mult + c->si.plmn[0].mnc);
+        plmn = sentinel_plmn(c->si.plmn[0].mcc, c->si.plmn[0].mnc, c->si.plmn[0].mnc_digits);
+    }
+    if (plmn) {
         tac = (uint32_t)c->si.tac;
         cid = (uint32_t)c->si.cell_id;
     }
@@ -261,16 +329,26 @@ static void emit_vtx(const sentinel_vtx_t *v)
     emit_frame(payload);
 }
 
-static void emit_cfo(const sentinel_cfo_t *c)
+static cfo_agg_t s_cfo_agg;          // zeroed is empty; used by the SDR task only
+
+static void on_cfo(const cfo_hit_t *hit)
 {
-    char payload[128];
-    snprintf(payload, sizeof(payload),
-             "CFO,%u,%02x:%02x:%02x:%02x:%02x:%02x,%ld,%d,%u",
-             (unsigned)c->radio,
-             c->mac[0], c->mac[1], c->mac[2], c->mac[3], c->mac[4], c->mac[5],
-             (long)c->cfo_hz,
-             (int)c->rssi,
-             (unsigned)c->channel);
+    cfo_hit_t r;
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    if (!cfo_agg_add(&s_cfo_agg, hit, now, &r)) return;
+
+    // The link runs at 115200 baud, and with more than CFO_AGG_SLOTS devices around the aggregator no
+    // longer limits the reports: at most CFO_FRAMES_PER_S in any second, the rest are dropped.
+    static uint32_t sent_ms[CFO_FRAMES_PER_S];
+    static unsigned oldest;
+    if (sent_ms[oldest] && now - sent_ms[oldest] < 1000u) return;
+    sent_ms[oldest] = now;
+    oldest = (oldest + 1u) % CFO_FRAMES_PER_S;
+
+    char payload[96];
+    snprintf(payload, sizeof(payload), "CFO,0,%02x:%02x:%02x:%02x:%02x:%02x,%ld,%d,%u,%u",
+             r.mac[0], r.mac[1], r.mac[2], r.mac[3], r.mac[4], r.mac[5],
+             (long)r.cfo_hz, (int)r.rssi_dbm, (unsigned)r.channel, (unsigned)r.sigma_hz);
     emit_frame(payload);
 }
 
@@ -286,60 +364,107 @@ static void run_spec_once(void)
     }
 }
 
-static void run_lte_scan(void)
+// scan.c's console output (see CMakeLists.txt) without the two lines it prints for every call.
+int lte_scan_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+int lte_scan_printf(const char *fmt, ...)
 {
-    if (!s_lte_ready) return;
-    uint8_t reg = s_lte_region;
-    const int32_t (*ranges)[2] = s_eu_lte_ranges;
-    int nranges = (int)(sizeof(s_eu_lte_ranges) / sizeof(s_eu_lte_ranges[0]));
-    if (reg == 1) {
-        ranges = s_na_lte_ranges;
-        nranges = (int)(sizeof(s_na_lte_ranges) / sizeof(s_na_lte_ranges[0]));
-    } else if (reg == 2) {
-        ranges = s_apac_lte_ranges;
-        nranges = (int)(sizeof(s_apac_lte_ranges) / sizeof(s_apac_lte_ranges[0]));
-    }
+    if (strncmp(fmt, "scan: %ld.%ld - ", 16) == 0 || strncmp(fmt, "scan: %d points", 15) == 0) return 0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = sdr_console_vprintf(fmt, ap);
+    va_end(ap);
+    return n;
+}
 
-    int total_cells = 0;
-    for (int b = 0; b < nranges; b++) {
-        // Restore fixed LPF/gain expected by NoModem's scan_run() after sdr_spec_sweep().
+// The crystal, from the pass's strongest cell. True if it was measured.
+static bool measure_crystal(void)
+{
+    // The measurement searches +-15 kHz only: an unknown crystal starts from the cell's own value.
+    if (!s_xtal_stored && labs(s_best.ppb) <= SCAN_XTAL_MAX_PPB) (void)esp_sdr_set_freq_corr_ppb(s_best.ppb);
+
+    int32_t ppb = 0;
+    int which = -1;
+    if (scan_xtal_measure(&s_best, 1, &ppb, &which) != 0 || labs(ppb) > SCAN_XTAL_MAX_PPB) return false;
+    int32_t stored = 0;
+    bool have = (board_xtal_load(&stored) == 0);
+    if (!have || labs(stored - ppb) > 1000) {
+        s_xtal_stored = (board_xtal_store(ppb) == 0);
+    } else {
+        ppb = stored;
+    }
+    s_xtal_ppb = ppb;
+    (void)esp_sdr_set_freq_corr_ppb(ppb);
+    cfo_agg_init(&s_cfo_agg);       // no average may mix the two corrections
+    // Before any CFO measured with it: the C6 would shift such a value a second time.
+    send_hb();
+    ESP_LOGI(TAG, "Crystal calibrated: %ld ppb", (long)ppb);
+    return true;
+}
+
+// One piece of LTE work, if any is due: a known carrier, some points of the sweep or the end of a pass.
+// True while the first sweep runs, which leaves listening to the waits for the spectrum.
+static bool lte_step(int64_t last_spec)
+{
+    uint8_t reg = s_lte_region;
+    int64_t now = esp_timer_get_time() / 1000LL;
+    if (reg != s_sched.region) {
+        lte_sched_region(&s_sched, reg, s_lte_ranges[reg], 3, (uint32_t)now);
+        s_have_best = false;
+    }
+    if (s_lte_now) {
+        s_lte_now = false;
+        lte_sched_scan_now(&s_sched);
+    }
+    lte_sched_step_t step = lte_sched_next(&s_sched, (uint32_t)now, (uint32_t)(now - last_spec));
+    if (step.kind == LTE_SCHED_IDLE) return false;
+
+    int64_t start = esp_timer_get_time() / 1000LL;
+    bool measure = step.kind == LTE_SCHED_PASS_END && s_have_best &&
+                   lte_sched_xtal_due(&s_sched, (uint32_t)start);
+    // A pass end without a measurement leaves the radio alone: with the frequency still at 2414 MHz the
+    // listening takes gain and filter to be its own.
+    bool radio = step.kind != LTE_SCHED_PASS_END || measure;
+    if (radio) {   // the fixed filter and gain that NoModem's scan_run() expects
         (void)esp_sdr_rx_set_lpf(0);
         (void)esp_sdr_rx_set_gain(40);
-        int shifts = s_xtal_stored ? 3 : CS_SHIFTS_WIDE;
-
-        ESP_LOGI(TAG, "LTE band %d/%d (%s, %ld-%ld MHz, shifts=%d)...",
-                 b + 1, nranges, region_name(reg),
-                 (long)(ranges[b][0] / 1000), (long)(ranges[b][1] / 1000), shifts);
-        int n = scan_run(&ranges[b], 1, shifts, s_cells, SCAN_CELLS_MAX);
-        total_cells += n;
-
+    }
+    int n = 0;
+    if (step.kind == LTE_SCHED_PASS_END) {
+        if (measure && measure_crystal()) lte_sched_xtal_done(&s_sched, (uint32_t)start);
+        s_have_best = false;
+    } else {
+        const int32_t range[1][2] = { { step.lo, step.hi } };
+        n = scan_run(range, 1, s_xtal_stored ? 3 : CS_SHIFTS_WIDE, s_cells, SCAN_CELLS_MAX);
         for (int i = 0; i < n; i++) {
-            emit_cell(&s_cells[i]);
-        }
-
-        int32_t ppb = 0;
-        int which = -1;
-        if (n > 0 && scan_xtal_measure(s_cells, n, &ppb, &which) == 0) {
-            if (labs(ppb) <= SCAN_XTAL_MAX_PPB) {
-                int32_t stored = 0;
-                bool have = (board_xtal_load(&stored) == 0);
-                if (!have || labs(stored - ppb) > 1000) {
-                    s_xtal_stored = (board_xtal_store(ppb) == 0);
-                } else {
-                    ppb = stored;
-                }
-                s_xtal_ppb = ppb;
-                (void)esp_sdr_set_freq_corr_ppb(ppb);
-                ESP_LOGI(TAG, "Crystal calibrated: %ld ppb", (long)ppb);
+            const struct cell *c = &s_cells[i];
+            if (lte_sched_cell(&s_sched, c->khz, c->pci, (int32_t)lroundf(c->cfo_hz))) emit_cell(c);
+            if (step.kind == LTE_SCHED_CARRIER && c->xtal_ok &&
+                (!s_have_best || c->signal_db > s_best.signal_db)) {
+                s_best = *c;
+                s_have_best = true;
             }
         }
-
-        // Keep spectrum bars live and give the S3 a short breather between bands.
-        s_spec_now = false;
-        run_spec_once();
-        vTaskDelay(pdMS_TO_TICKS(250));
     }
-    ESP_LOGI(TAG, "LTE scan complete (%s): %d cell(s) found", region_name(reg), total_cells);
+    if (radio) {
+        // The correction the C6 was told (scan_run changes it for an unknown crystal), and the automatic
+        // filter and gain the other users of the radio had before them.
+        (void)esp_sdr_set_freq_corr_ppb(s_xtal_ppb);
+        (void)esp_sdr_rx_set_lpf(ESP_SDR_RX_LPF_AUTO);
+        (void)esp_sdr_rx_set_gain(ESP_SDR_RX_GAIN_AUTO);
+    }
+
+    int64_t end = esp_timer_get_time() / 1000LL;
+    int32_t sent = lte_sched_done(&s_sched, step, (uint32_t)(end - start), n, (uint32_t)end);
+    if (sent >= 0) {
+        // The C6 judges the scan as a whole, so it is told where the scan ends, found or not.
+        char done[24];
+        snprintf(done, sizeof(done), "SCAN,%ld,%u", (long)sent, (unsigned)s_sched.progress);
+        emit_frame(done);
+        ESP_LOGI(TAG, "LTE pass (%s): %ld cell(s), %d carrier(s)", region_name(reg), (long)sent, s_sched.n);
+    }
+    lte_sched_list_t list;
+    if (lte_sched_save(&s_sched, (uint32_t)end, &list)) carriers_save(&list);
+    return lte_sched_first_sweep(&s_sched);
 }
 
 static void handle_cmd_line(const char *line)
@@ -376,7 +501,6 @@ static void handle_cmd_line(const char *line)
                 s_lte_region = next;
                 region_save(next);
                 ESP_LOGI(TAG, "LTE region switched to %s", region_name(next));
-                s_lte_now = true;
             }
         }
     } else if (strncmp(buf, "CMD,SAFE", 8) == 0) {
@@ -384,9 +508,16 @@ static void handle_cmd_line(const char *line)
     } else if (strncmp(buf, "CMD,POSTURE,", 12) == 0) {
         int p = 0, allow = 0, en = 0;
         if (sscanf(buf + 12, "%d,%d,%d", &p, &allow, &en) == 3) {
-            s_posture   = (uint8_t)(p >= 0 && p <= 3 ? p : 0);
-            s_allow_tx  = (allow != 0);
-            s_ism_tx_en = (en != 0);
+            s3_tx_perm_t next = {
+                .valid     = true,
+                .posture   = (uint8_t)(p >= 0 && p <= 3 ? p : 0),
+                .allow_tx  = (allow != 0),
+                .ism_tx_en = (en != 0),
+                .rx_ms     = (uint32_t)(esp_timer_get_time() / 1000),
+            };
+            portENTER_CRITICAL(&s_perm_mux);
+            s_perm = next;
+            portEXIT_CRITICAL(&s_perm_mux);
         }
     } else if (strncmp(buf, "CMD,BISTATIC", 12) == 0) {
         int ch = 37, g = 3;
@@ -401,15 +532,6 @@ static void handle_cmd_line(const char *line)
         s_bistatic_now = true;
     } else if (strncmp(buf, "CMD,SELFTEST", 12) == 0) {
         s_selftest_now = true;
-    } else if (strncmp(buf, "CMD,CSS_TEST", 12) == 0) {
-        s_css_kind = 1;
-        s_css_code = 0xCAFEu;
-        s_css_now  = true;
-    } else if (strncmp(buf, "CMD,ALERT,", 10) == 0) {
-        ESP_LOGW(TAG, "ALERT relay from C6: %s", buf + 10);
-        s_css_kind = 2;
-        s_css_code = hash_alert_code(buf + 10);
-        s_css_now  = true;
     }
 }
 
@@ -475,41 +597,40 @@ static void sdr_task(void *arg)
     }
 
     int64_t last_spec  = 0;
-    int64_t last_cfo   = 0;
-    int64_t last_lte   = 0;
     int64_t last_decoy = 0;
     uint8_t decoy_idx  = 0;
 
-    static const int32_t k_decoy_cfos[8] = {
-        -18000, -12500, -6800, -2100, 2400, 7200, 13100, 18200
-    };
-    static const uint16_t k_decoy_cids[8] = {
+    static const uint16_t k_decoy_cids[DECOY_SLOTS] = {
         0x004C, 0x0075, 0x00E0, 0x0006, 0x000F, 0x0059, 0x0157, 0x02E5
     };
     static const uint8_t k_ble_chs[3] = { 37, 38, 39 };
+    static decoy_slot_t slots[DECOY_SLOTS];
+    for (int i = 0; i < DECOY_SLOTS; i++) {
+        slots[i].cfo_hz     = (int32_t)(esp_random() % 40001u) - 20000;   // +/-20 kHz
+        slots[i].company_id = k_decoy_cids[i];
+    }
 
-    // Light up the spectrum bars immediately on boot (twice, 1.5 s apart)
+    // Light up the spectrum bars immediately on boot (twice, one period apart)
     // so the C6 catches $SPEC even when booting simultaneously with the S3.
     if (esp_sdr_ready) {
         run_spec_once();
-        vTaskDelay(pdMS_TO_TICKS(1500));
+        vTaskDelay(pdMS_TO_TICKS(SPEC_PERIOD_MS));
         run_spec_once();
         last_spec = esp_timer_get_time() / 1000LL;
     }
 
     if (s_lte_ready) {
-        run_lte_scan();
-        last_lte = esp_timer_get_time() / 1000LL;
+        lte_sched_list_t list;
+        uint8_t reg = s_lte_region;
+        lte_sched_boot(&s_sched, reg, s_lte_ranges[reg], 3, carriers_load(&list) ? &list : NULL,
+                       (uint32_t)(esp_timer_get_time() / 1000LL));
     }
+
+    bool cfo_ready = esp_sdr_ready && sdr_cfo_init() == 0;
+    if (esp_sdr_ready && !cfo_ready) ESP_LOGE(TAG, "CFO listening setup failed: it stays off");
 
     for (;;) {
         int64_t now = esp_timer_get_time() / 1000LL;
-
-        if (s_lte_now || (s_lte_ready && (now - last_lte >= LTE_PERIOD_MS))) {
-            s_lte_now = false;
-            run_lte_scan();
-            last_lte = esp_timer_get_time() / 1000LL;
-        }
 
         if (s_spec_now || (esp_sdr_ready && (now - last_spec >= SPEC_PERIOD_MS))) {
             s_spec_now = false;
@@ -517,18 +638,11 @@ static void sdr_task(void *arg)
             last_spec = esp_timer_get_time() / 1000LL;
         }
 
-        if (esp_sdr_ready && (now - last_cfo >= CFO_PERIOD_MS)) {
-            sentinel_cfo_t cfos[3];
-            int nc = sdr_cfo_sniff(s_xtal_ppb, cfos, 3);
-            for (int i = 0; i < nc; i++) emit_cfo(&cfos[i]);
-            last_cfo = esp_timer_get_time() / 1000LL;
-        }
-
         if (esp_sdr_ready && s_selftest_now) {
-            s_selftest_now = false;
-            if (sdr_tx_send_selftest_burst(s_tx_seq++) == 0) {
+            s_selftest_now = false;   // a refused request is dropped, not kept pending
+            if (tx_permitted(true) && sdr_tx_send_selftest_burst(s_tx_seq++) == 0) {
                 s_tx_pkts += 4u;
-                emit_tx_evt(SDR_TX_KIND_SELFTEST, 2402u, 0u, 0);
+                emit_tx_evt(SDR_TX_KIND_SELFTEST, 2402u, 0u, 0, NULL);
             }
         }
 
@@ -536,36 +650,43 @@ static void sdr_task(void *arg)
             s_bistatic_now = false;
             uint8_t ch = s_bistatic_ch;
             uint8_t g  = s_bistatic_g;
-            if (sdr_tx_send_bistatic_burst(ch, s_tx_seq, g) == 0) {
+            if (tx_permitted(true) && sdr_tx_send_bistatic_burst(ch, s_tx_seq, g) == 0) {
                 s_tx_seq += 3u;
                 s_tx_pkts += 3u;
-                emit_tx_evt(SDR_TX_KIND_BISTATIC, (uint16_t)sdr_tx_ble_ch_to_mhz(ch), g, 0);
+                emit_tx_evt(SDR_TX_KIND_BISTATIC, (uint16_t)sdr_tx_ble_ch_to_mhz(ch), g, 0, NULL);
             }
         }
 
-        if (esp_sdr_ready && s_css_now && s_ism_tx_en) {
-            s_css_now = false;
-            if (sdr_tx_send_css_alert(s_css_kind, 2u, s_css_code, 4u) == 0) {
-                s_tx_pkts++;
-                emit_tx_evt(SDR_TX_KIND_CSS_ALERT, (uint16_t)SDR_CSS_CENTER_MHZ, 4u, 0);
+        if (esp_sdr_ready && (now - last_decoy >= DECOY_PERIOD_MS) &&
+            tx_permitted(false)) {
+            decoy_slot_t *s = &slots[decoy_idx % DECOY_SLOTS];
+            int64_t t = esp_timer_get_time() / 1000LL;   // `now` predates the sweep above
+            if (t - s->born_ms >= (int64_t)s->life_ms) decoy_new_identity(s, t);
+            // A slot just renewed waits: this turn is skipped and it goes out on the next.
+            if (esp_timer_get_time() / 1000LL - s->announced_ms >= DECOY_ANNOUNCE_MS) {
+                uint8_t ch = k_ble_chs[decoy_idx % 3u];
+                if (sdr_tx_send_cfo_decoy(ch, s->mac, s->cfo_hz, s->company_id, 3u) == 0) {
+                    s_tx_pkts++;
+                    emit_tx_evt(SDR_TX_KIND_CFO_DECOY, (uint16_t)sdr_tx_ble_ch_to_mhz(ch), 3u,
+                                s->cfo_hz, s->mac);
+                }
+                decoy_idx++;
             }
-        }
-
-        if (esp_sdr_ready && s_ism_tx_en && s_allow_tx &&
-            (now - last_decoy >= DECOY_PERIOD_MS)) {
-            uint8_t idx = decoy_idx & 7u;
-            uint8_t ch  = k_ble_chs[decoy_idx % 3u];
-            uint8_t mac[6] = { 0xC6, 0x0A, 0xE7, 0x10, 0x00, (uint8_t)(0x10u + idx) };
-            int32_t cfo = k_decoy_cfos[idx];
-            if (sdr_tx_send_cfo_decoy(ch, mac, cfo, k_decoy_cids[idx], 3u) == 0) {
-                s_tx_pkts++;
-                emit_tx_evt(SDR_TX_KIND_CFO_DECOY, (uint16_t)sdr_tx_ble_ch_to_mhz(ch), 3u, cfo);
-            }
-            decoy_idx++;
             last_decoy = esp_timer_get_time() / 1000LL;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(100));
+        // One piece per turn, so that all of the above keeps its time.
+        bool hurry = s_lte_ready && lte_step(last_spec);
+
+        // Listen whenever there is nothing else to do. The one tick lets core 1's idle task run.
+        if (hurry) {
+            vTaskDelay(1);
+        } else if (cfo_ready) {
+            sdr_cfo_dwell(CFO_DWELL_MS, on_cfo);
+            vTaskDelay(1);
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
     }
 }
 
@@ -606,5 +727,8 @@ void app_main(void)
 
     xTaskCreatePinnedToCore(rx_task, "sent_rx", 4096, NULL, 5, NULL, 0);
     xTaskCreatePinnedToCore(hb_task, "sent_hb", 4096, NULL, 4, NULL, 0);
+    // The large frames on this task's path are in the vendor's LTE code: pdsch_decode 3184 bytes,
+    // esp_sdr_cell_regs_build 2944, pdcch_candidate 2592, mib_decode_once 2512. The deepest direct-call
+    // path (SIB1 decode) adds up to 7936. CMake's 2 KB frame check covers only the files of this project.
     xTaskCreatePinnedToCore(sdr_task, "sent_sdr", 16384, NULL, 4, NULL, 1);
 }

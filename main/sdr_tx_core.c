@@ -1,6 +1,7 @@
-// sdr_tx_core.c — Pure-C 2.4 GHz ISM waveform synthesizer, CSS modem & bistatic RF sense.
+// sdr_tx_core.c — Pure-C 2.4 GHz ISM waveform synthesizer & bistatic RF sense.
 
 #include "sdr_tx_core.h"
+#include "airtime_arb.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -9,6 +10,15 @@
 #define BLE_ADV_AA   0x8E89BED6u
 #define PI_F         3.14159265358979323846f
 #define TWO_PI_F     6.28318530717958647692f
+
+bool s3_tx_permitted(const s3_tx_perm_t *p, uint32_t now_ms, bool manual)
+{
+    if (!p || !p->valid || !p->ism_tx_en) return false;
+    if ((uint32_t)(now_ms - p->rx_ms) > S3_TX_PERM_TTL_MS) return false;
+    // Silence is the safe state, so a posture value we do not know counts as Silent.
+    if (p->posture == POSTURE_SILENT_SENSOR || p->posture > POSTURE_FULL_CROWD) return false;
+    return manual || p->allow_tx;
+}
 
 bool sdr_tx_ism_freq_valid(uint32_t mhz)
 {
@@ -261,188 +271,6 @@ bool sdr_tx_is_selftest_rid(const uint8_t *ad, size_t ad_len)
         i += (size_t)len + 1u;
     }
     return false;
-}
-
-// =========================================================================
-// 2.4 GHz ISM Chirp Spread Spectrum (CSS / LoRa-like) Alert Modem
-// =========================================================================
-
-static uint16_t css_crc12(uint32_t data24)
-{
-    uint16_t crc = 0x0FFFu;
-    for (int i = 23; i >= 0; i--) {
-        uint16_t bit = (uint16_t)((data24 >> i) & 1u);
-        uint16_t msb = (uint16_t)((crc >> 11) & 1u);
-        crc = (uint16_t)((crc << 1) & 0x0FFFu);
-        if (bit ^ msb) crc ^= 0x080Fu;
-    }
-    return crc;
-}
-
-// Append one CSS symbol (up-chirp with cyclic start s0 if up=true, else down-chirp).
-static void css_emit_symbol(int16_t *iq, size_t *idx, size_t n_samp,
-                            uint32_t fs_hz, float bw, bool up, uint8_t sym, int16_t amp)
-{
-    float t_sym = (float)SDR_CSS_CHIPS / bw;
-    float s0 = (float)(sym & (SDR_CSS_CHIPS - 1u)) / (float)SDR_CSS_CHIPS;
-    float dt = 1.0f / (float)fs_hz;
-
-    for (size_t k = 0; k < n_samp; k++) {
-        float u = ((float)k * dt) / t_sym; // 0..1 across symbol
-        float f_norm;
-        if (up) {
-            float pos = s0 + u;
-            if (pos >= 1.0f) pos -= 1.0f;
-            f_norm = pos - 0.5f; // -0.5..+0.5 of BW
-        } else {
-            f_norm = 0.5f - u;
-        }
-        // Continuous phase integral of instantaneous frequency
-        float phase;
-        if (up) {
-            // Handle wrap discontinuity cleanly by integrating sample-by-sample
-            static float s_ph_dummy = 0.0f;
-            (void)s_ph_dummy;
-            float inst_f = f_norm * bw;
-            if (k == 0) {
-                phase = 0.0f;
-            } else {
-                // Recompute simple wrap-aware phase
-                float pos = s0 + u;
-                if (pos < 1.0f) {
-                    phase = TWO_PI_F * bw * t_sym * ((s0 - 0.5f) * u + 0.5f * u * u);
-                } else {
-                    float uw = 1.0f - s0;
-                    float u2 = u - uw;
-                    float ph1 = TWO_PI_F * bw * t_sym * ((s0 - 0.5f) * uw + 0.5f * uw * uw);
-                    phase = ph1 + TWO_PI_F * bw * t_sym * (-0.5f * u2 + 0.5f * u2 * u2);
-                }
-            }
-            (void)inst_f;
-        } else {
-            phase = TWO_PI_F * bw * t_sym * (0.5f * u - 0.5f * u * u);
-        }
-        iq[(*idx) * 2]     = (int16_t)lroundf((float)amp * cosf(phase));
-        iq[(*idx) * 2 + 1] = (int16_t)lroundf((float)amp * sinf(phase));
-        (*idx)++;
-    }
-}
-
-bool sdr_tx_build_css_alert_iq(uint8_t kind, uint8_t severity, uint16_t code,
-                               uint32_t fs_hz,
-                               int16_t *iq_out, size_t max_samples, size_t *out_samples)
-{
-    if (!iq_out || !out_samples || fs_hz < SDR_CSS_BW_HZ || fs_hz > 40000000u) return false;
-    size_t spc = fs_hz / SDR_CSS_BW_HZ; // samples per chip
-    if (spc == 0u) return false;
-    size_t n_sym_samp = spc * SDR_CSS_CHIPS;
-    size_t total = n_sym_samp * SDR_CSS_TOTAL_SYMS;
-    if (total > max_samples) return false;
-
-    uint32_t data24 = ((uint32_t)(kind & 0x0Fu) << 20) |
-                      ((uint32_t)(severity & 0x0Fu) << 16) |
-                      (uint32_t)code;
-    uint16_t crc = css_crc12(data24);
-    uint64_t frame36 = ((uint64_t)data24 << 12) | (uint64_t)(crc & 0x0FFFu);
-
-    const float bw = (float)SDR_CSS_BW_HZ;
-    size_t idx = 0;
-
-    // 4x up-chirp preamble (sym=0)
-    for (uint32_t s = 0; s < SDR_CSS_PREAMBLE_SYMS; s++) {
-        css_emit_symbol(iq_out, &idx, n_sym_samp, fs_hz, bw, true, 0u, SDR_TX_DEFAULT_AMP);
-    }
-    // 2x down-chirp sync
-    for (uint32_t s = 0; s < SDR_CSS_SYNC_SYMS; s++) {
-        css_emit_symbol(iq_out, &idx, n_sym_samp, fs_hz, bw, false, 0u, SDR_TX_DEFAULT_AMP);
-    }
-    // 6x data symbols (6 bits MSB-first per symbol)
-    for (uint32_t s = 0; s < SDR_CSS_DATA_SYMS; s++) {
-        int shift = (int)((SDR_CSS_DATA_SYMS - 1u - s) * 6u);
-        uint8_t sym = (uint8_t)((frame36 >> shift) & 0x3Fu);
-        css_emit_symbol(iq_out, &idx, n_sym_samp, fs_hz, bw, true, sym, SDR_TX_DEFAULT_AMP);
-    }
-
-    *out_samples = idx;
-    return true;
-}
-
-static uint8_t css_dechirp_argmax(const int16_t *iq, size_t start_samp, size_t spc,
-                                  uint32_t fs_hz, float bw, float *out_snr)
-{
-    const size_t N = SDR_CSS_CHIPS;
-    float xr[SDR_CSS_CHIPS], xi[SDR_CSS_CHIPS];
-    float t_sym = (float)N / bw;
-    float dt = 1.0f / (float)fs_hz;
-
-    // Down-sample at chip centers and multiply by conjugate base up-chirp (down-chirp)
-    for (size_t c = 0; c < N; c++) {
-        size_t k = c * spc;
-        float u = ((float)k * dt) / t_sym;
-        float ph = -TWO_PI_F * bw * t_sym * (-0.5f * u + 0.5f * u * u);
-        float dr = cosf(ph);
-        float di = sinf(ph);
-        float sr = (float)iq[(start_samp + k) * 2];
-        float si = (float)iq[(start_samp + k) * 2 + 1];
-        xr[c] = sr * dr - si * di;
-        xi[c] = sr * di + si * dr;
-    }
-
-    // 64-pt DFT bin energy argmax
-    float best = -1.0f, sum = 0.0f;
-    uint8_t best_bin = 0;
-    for (size_t m = 0; m < N; m++) {
-        float acc_r = 0.0f, acc_i = 0.0f;
-        for (size_t c = 0; c < N; c++) {
-            float ang = -TWO_PI_F * (float)(m * c) / (float)N;
-            float wr = cosf(ang), wi = sinf(ang);
-            acc_r += xr[c] * wr - xi[c] * wi;
-            acc_i += xr[c] * wi + xi[c] * wr;
-        }
-        float p = acc_r * acc_r + acc_i * acc_i;
-        sum += p;
-        if (p > best) { best = p; best_bin = (uint8_t)m; }
-    }
-    if (out_snr) {
-        float avg = (sum - best) / (float)(N - 1u);
-        *out_snr = (avg > 1e-3f) ? (best / avg) : best;
-    }
-    return best_bin;
-}
-
-bool sdr_tx_decode_css_alert_iq(const int16_t *iq_in, size_t nsamples,
-                                uint32_t fs_hz,
-                                uint8_t *kind, uint8_t *severity, uint16_t *code)
-{
-    if (!iq_in || fs_hz < SDR_CSS_BW_HZ) return false;
-    size_t spc = fs_hz / SDR_CSS_BW_HZ;
-    if (spc == 0u) return false;
-    size_t n_sym_samp = spc * SDR_CSS_CHIPS;
-    if (nsamples < n_sym_samp * SDR_CSS_TOTAL_SYMS) return false;
-
-    const float bw = (float)SDR_CSS_BW_HZ;
-    // Verify preamble starts with symbol 0 energy
-    float snr0 = 0.0f;
-    uint8_t pre = css_dechirp_argmax(iq_in, 0, spc, fs_hz, bw, &snr0);
-    if (pre != 0u || snr0 < 4.0f) return false;
-
-    uint64_t frame36 = 0;
-    size_t data_base = (SDR_CSS_PREAMBLE_SYMS + SDR_CSS_SYNC_SYMS) * n_sym_samp;
-    for (uint32_t s = 0; s < SDR_CSS_DATA_SYMS; s++) {
-        float snr = 0.0f;
-        uint8_t sym = css_dechirp_argmax(iq_in, data_base + s * n_sym_samp, spc, fs_hz, bw, &snr);
-        if (snr < 3.0f) return false;
-        frame36 = (frame36 << 6) | (uint64_t)(sym & 0x3Fu);
-    }
-
-    uint32_t data24 = (uint32_t)((frame36 >> 12) & 0xFFFFFFu);
-    uint16_t got_crc = (uint16_t)(frame36 & 0x0FFFu);
-    if (got_crc != css_crc12(data24)) return false;
-
-    if (kind)     *kind     = (uint8_t)((data24 >> 20) & 0x0Fu);
-    if (severity) *severity = (uint8_t)((data24 >> 16) & 0x0Fu);
-    if (code)     *code     = (uint16_t)(data24 & 0xFFFFu);
-    return true;
 }
 
 // =========================================================================

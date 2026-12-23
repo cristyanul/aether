@@ -16,9 +16,8 @@ CONFIG_BT_NIMBLE_MAX_EXT_ADV_INSTANCES=4
 CONFIG_ESP_CONSOLE_UART_DEFAULT=y
 
 # 4 MB flash with the OTA-capable custom partition table (two app slots + the
-# `ui` LittleFS partition), same as the C6. Required — without it the target
-# falls back to the default single-factory table, which has no `ui` partition,
-# and the build fails at littlefs_create_partition_image(ui).
+# `ui` LittleFS partition for the event files), same as the C6. Required — without
+# it the target falls back to the default single-factory table, which has neither.
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"

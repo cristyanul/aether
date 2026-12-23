@@ -1,5 +1,5 @@
-# Target: ESP32-WROVER-E (classic ESP32, dual-core, PSRAM).
-# The target is selected with `idf.py set-target esp32` rather than pinned here,
+# Settings for every target; Aether's main board is the ESP32-C6. What differs per chip is in
+# sdkconfig.defaults.<target>. The target is selected with `idf.py set-target esp32c6` rather than pinned here,
 # which is the canonical approach and avoids IDF_TARGET-mismatch build errors.
 
 # Bluetooth: enable controller + NimBLE host (lighter than Bluedroid, ideal for
@@ -7,16 +7,23 @@
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
 
-# aether only broadcasts (non-connectable advertising). We'd prefer broadcaster-
-# only, but ESP-IDF v5.4's ble_gap.c references ble_gap_call_conn_event_cb() in
-# ble_gap_set_data_len() unconditionally while that helper is compiled out unless a
-# connect role is enabled -> -Werror implicit-declaration. So we keep the PERIPHERAL
-# role on (it defines NIMBLE_BLE_CONNECT) to compile cleanly; we never accept a
-# connection. CENTRAL and OBSERVER (scanning) stay off.
+# Decoys broadcast, the scan observes, and the phone companion (ble_companion.c) is the
+# one peripheral that accepts a connection. CENTRAL stays off.
 CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
 CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
 CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
 CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
+
+# Phone companion: one link, LE Secure Connections only, bonds in NVS (a fifth phone replaces the
+# oldest). The identity key is replaced when the last phone is removed.
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_SM_LEGACY=n
+# The PIN as static passkey: no "Just Works" pairing, whatever a phone claims (ble_companion.c).
+CONFIG_BT_NIMBLE_STATIC_PASSKEY=y
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+CONFIG_BT_NIMBLE_MAX_BONDS=4
+CONFIG_BT_NIMBLE_MAX_CCCDS=12
+CONFIG_BT_NIMBLE_SMP_ID_RESET=y
 
 # Slightly larger app log buffer is handy while we tune on hardware.
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
@@ -29,3 +36,22 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
 # Async WebSocket streaming for live spectrum/status push in the Web UI.
 CONFIG_HTTPD_WS_SUPPORT=y
+
+# The web page is part of the app image (main/CMakeLists.txt), and each OTA slot is 0x1B0000 bytes.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# The event files are written from the first boot, also by app_main (events_start) and by the NimBLE host
+# task (drones): a LittleFS write leaves too little of their default stacks. Not measured on hardware.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=5120
+
+# Alerts over HTTPS verify the server with the common root certificates only (the full set is twice as big).
+# The device has no clock and MBEDTLS_HAVE_TIME_DATE stays off: certificate dates are not checked.
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN=y
+# TLS holds its record buffers only while it uses them: one HTTPS request peaked at 33 KB instead of 50 KB on
+# an emulated C3 against four public servers. Not measured on hardware.
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+
+# A walk recording writes flash while the S3 is talking: with the UART interrupt in flash, bytes beyond its
+# 128-byte FIFO are lost for as long as a write or erase lasts.
+CONFIG_UART_ISR_IN_IRAM=y

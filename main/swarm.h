@@ -54,9 +54,13 @@ typedef struct {
     uint8_t  auth[8];      // truncated HMAC-SHA256 over the preceding fields
 } __attribute__((packed)) swarm_threat_t;
 
-// Initialize the ESP-NOW transport once at boot (requires Wi-Fi started). Safe
-// to call unconditionally; broadcast/receive no-op until swarm is enabled.
+// Bring the ESP-NOW transport up (requires Wi-Fi started): once at boot, and once after every
+// swarm_transport_stop. Broadcast/receive no-op until swarm is enabled, so call it whether it is or not.
+// When ESP-NOW cannot start, the swarm stays off.
 void swarm_init(void);
+
+// Take ESP-NOW down. Call before Wi-Fi stops.
+void swarm_transport_stop(void);
 
 // True while the fleet is still using the public compile-time default key — swarm
 // authenticity cannot be trusted in that state. Surfaced in the maintenance status.
@@ -92,9 +96,6 @@ typedef struct {
 
 // Stamp magic + auth and broadcast shared drone/jam/cell intel.
 void swarm_broadcast_intel(swarm_intel_t *intel);
-
-// Pop one authenticated peer intel report from the RX queue.
-bool swarm_receive_intel(swarm_intel_t *out_intel);
 
 // Total authenticated peer intel frames received since boot.
 uint32_t swarm_peer_intel_count(void);

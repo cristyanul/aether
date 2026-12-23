@@ -28,6 +28,7 @@
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "config.h"
+#include "remote_alert.h"
 #include "hw_caps.h"
 #include "chan_plan.h"
 #include "airtime_arb.h"
@@ -104,11 +105,21 @@ static uint8_t band_channel(void)
     return weighted_channel();
 }
 
+// Every channel in turn, while an alert waits for its network: a rare one is heard soon too.
+static uint8_t sweep_channel(void)
+{
+    static uint8_t n;
+    return (uint8_t)(1 + n++ % 13);
+}
+
 // With several swarm nodes in range, bias this node's channel toward its assigned
 // coverage subset ~half the time, so the fleet collectively watches the whole band
 // (the promiscuous detector rides this channel). Falls back to realistic 1/6/11
 // weighting when solo or swarm is off.
 static uint8_t coverage_channel(const aether_cfg_t *cfg) {
+    // Only every 4th hop sweeps: a flood or deauth is still found on the usual channels.
+    static uint8_t hop;
+    if (remote_alert_listening() && hop++ % 4 == 0) return sweep_channel();
     if (cfg->swarm_enabled) {
         int nodes = swarm_node_count();
         if (nodes > 1 && (esp_random() % 100) < 50) {
@@ -318,11 +329,6 @@ static void task_wifi(void *arg) {
 
     for (;;) {
         const aether_cfg_t *cfg = config_get();
-        if (!cfg->wifi_enabled) {
-            s_rate = 0;
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            continue;
-        }
         if (s_paused) {                      // Wi-Fi mode switch in progress — keep off the radio
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
@@ -333,6 +339,15 @@ static void task_wifi(void *arg) {
 
         wifi_mode_t mode;
         bool ap_active = (esp_wifi_get_mode(&mode) == ESP_OK && mode == WIFI_MODE_APSTA);
+
+        airtime_budget_t ab = airtime_compute_posture((aether_posture_t)cfg->posture,
+                                                      cfg->airtime_adaptive,
+                                                      jam_detect_alert(),
+                                                      detector_alert(),
+                                                      sentinel_lte_anomaly(),
+                                                      world_sensor_drone_active());
+        // Decoys switched off sends nothing, but the sniffer rides the hopping all the same.
+        bool can_tx = cfg->wifi_enabled && ab.allow_tx && !ab.pause_nonessential_tx;
 
         // ---- Swarm rendezvous ----
         // Park briefly on the shared channel to announce one of our virtual
@@ -355,7 +370,7 @@ static void task_wifi(void *arg) {
                     memcpy(mine.ssid, d->ssid, d->ssid_len);
                     mine.is_directed = 1;
                 }
-                swarm_broadcast_persona(&mine);
+                if (can_tx) swarm_broadcast_persona(&mine);
 
                 vTaskDelay(pdMS_TO_TICKS(SWARM_DWELL_MS)); // catch peers' broadcasts
                 last_rendezvous = now;
@@ -365,7 +380,7 @@ static void task_wifi(void *arg) {
         // ---- Apple AWDL (AirDrop) cast ----
         // Park on the AWDL social channel and emit one cast member's broadcast
         // Master Indication Frame. Skipped while the maintenance AP pins channel 1.
-        if (cfg->awdl_enabled && !ap_active && roster_has_apple()) {
+        if (can_tx && cfg->awdl_enabled && !ap_active && roster_has_apple()) {
             awdl_ensure_cast();
             if (now - last_awdl >= AWDL_PERIOD_MS / AWDL_CAST_SIZE) {
                 awdl_device_t *d = &s_awdl_cast[awdl_cursor++ % AWDL_CAST_SIZE];
@@ -380,14 +395,14 @@ static void task_wifi(void *arg) {
             }
         }
 
-        airtime_budget_t ab = airtime_compute_posture((aether_posture_t)cfg->posture,
-                                                      cfg->airtime_adaptive,
-                                                      jam_detect_alert(),
-                                                      detector_alert(),
-                                                      sentinel_lte_anomaly(),
-                                                      world_sensor_drone_active());
-        if (!ab.allow_tx || ab.pause_nonessential_tx) {
-            // Silent Sensor / pause mode: keep hopping channels gently for passive
+        if (!can_tx) {
+            // Nothing is on air, so the reported rates must not stay at their last value.
+            s_rate = 0;
+            s_awdl_rate = 0;
+            sent = 0;
+            awdl_sent = 0;
+            t0 = now;
+            // Silent Sensor / pause mode / decoys off: keep hopping channels gently for passive
             // beacon / RemoteID / Evil-Twin sniffing without emitting any TX.
             if (!ap_active) {
                 esp_wifi_set_channel(coverage_channel(cfg), WIFI_SECOND_CHAN_NONE);
@@ -403,7 +418,7 @@ static void task_wifi(void *arg) {
         const char *ssid = NULL;
         uint8_t ssid_len = 0;
         uint8_t mac[6];
-        uint8_t ch;
+        uint8_t ch = 0;   // a mirrored probe's channel; ours are picked for each probe below
         bool mirrored = false;
 
         swarm_persona_t rp;
@@ -421,7 +436,6 @@ static void task_wifi(void *arg) {
             vdev_age(d, now);
             memcpy(mac, d->mac, 6);
             prof = &PROFILES[d->profile];
-            ch = coverage_channel(cfg);
             // A real device mostly sends wildcard probes; occasionally it asks
             // for a saved network by name.
             if (d->ssid_len > 0 && (esp_random() % 100) < 35) {

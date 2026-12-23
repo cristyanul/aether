@@ -222,6 +222,12 @@ static bool is_drone_oui(const uint8_t mac[6])
     return false;
 }
 
+size_t drone_wifi_body_len(uint16_t sig_len, size_t head)
+{
+    size_t end = sig_len > WIFI_FRAME_MAX ? WIFI_FRAME_MAX : sig_len;
+    return end > head + 4u ? end - head - 4u : 0;
+}
+
 bool drone_ingest_wifi(drone_state_t *s, const uint8_t mac[6], int8_t rssi,
                        uint8_t channel, const uint8_t *ies, size_t ies_len,
                        uint32_t now_ms)

@@ -3,7 +3,6 @@
 #include "sdr_tx.h"
 #include "sdr_tx_core.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 #include "esp_log.h"
@@ -16,6 +15,16 @@ extern int32_t esp_sdr_fofs_khz;
 
 #define TX_GAIN_CAP   10u
 #define TX_RESTORE_MHZ 2440u
+#define MAX_BLE_IQ     16000u     // at most one bank, see iq_buffer
+
+// The waveform is built in DAC bank 0: no heap region can hold its 64,000 bytes. tx_fire_iq then
+// turns it into DAC words in place, one word per sample.
+static int16_t *iq_buffer(void)
+{
+    size_t words = 0;
+    uint32_t *bank = esp_sdr_tx_loop_buf(0, &words);
+    return words >= MAX_BLE_IQ ? (int16_t *)bank : NULL;
+}
 
 static int tx_fire_iq(uint32_t mhz, uint8_t gain, const int16_t *iq, size_t nsamples)
 {
@@ -86,8 +95,7 @@ int sdr_tx_send_cfo_decoy(uint8_t ch, const uint8_t mac[6], int32_t cfo_hz,
     s_seed = s_seed * 1664525u + 1013904223u;
     size_t ad_len = sdr_tx_fill_cfo_decoy_ad(company_id, s_seed, ad);
 
-    enum { MAX_BLE_IQ = 16000 };
-    int16_t *iq = (int16_t *)malloc((size_t)MAX_BLE_IQ * 2u * sizeof(int16_t));
+    int16_t *iq = iq_buffer();
     if (!iq) return -6;
 
     sdr_ble_adv_cfg_t cfg = {
@@ -105,7 +113,6 @@ int sdr_tx_send_cfo_decoy(uint8_t ch, const uint8_t mac[6], int32_t cfo_hz,
     if (sdr_tx_build_ble_adv_iq(&cfg, iq, MAX_BLE_IQ, &n)) {
         rc = tx_fire_iq(mhz, gain, iq, n);
     }
-    free(iq);
     return rc;
 }
 
@@ -114,8 +121,7 @@ int sdr_tx_send_bistatic_burst(uint8_t ch, uint16_t seq, uint8_t gain)
     uint32_t mhz = sdr_tx_ble_ch_to_mhz(ch);
     if (mhz == 0) { ch = 37; mhz = 2402u; }
 
-    enum { MAX_BLE_IQ = 16000 };
-    int16_t *iq = (int16_t *)malloc((size_t)MAX_BLE_IQ * 2u * sizeof(int16_t));
+    int16_t *iq = iq_buffer();
     if (!iq) return -6;
 
     static const uint8_t pilot_mac[6] = { 0xAE, 0x74, 0xE2, 0x00, 0x00, 0x01 };
@@ -140,14 +146,12 @@ int sdr_tx_send_bistatic_burst(uint8_t ch, uint16_t seq, uint8_t gain)
         }
         if (i < 2) sdr_sleep_ms(12);
     }
-    free(iq);
     return last_rc;
 }
 
 int sdr_tx_send_selftest_burst(uint16_t seq)
 {
-    enum { MAX_BLE_IQ = 16000 };
-    int16_t *iq = (int16_t *)malloc((size_t)MAX_BLE_IQ * 2u * sizeof(int16_t));
+    int16_t *iq = iq_buffer();
     if (!iq) return -6;
 
     static const uint8_t st_mac[6] = { 0xAE, 0x74, 0xE2, 0x5E, 0x1F, 0x01 };
@@ -187,21 +191,5 @@ int sdr_tx_send_selftest_burst(uint16_t seq)
         if (i == 0) sdr_sleep_ms(10);
     }
 
-    free(iq);
     return last_rc;
-}
-
-int sdr_tx_send_css_alert(uint8_t kind, uint8_t severity, uint16_t code, uint8_t gain)
-{
-    enum { MAX_CSS_IQ = 20480 };
-    int16_t *iq = (int16_t *)malloc((size_t)MAX_CSS_IQ * 2u * sizeof(int16_t));
-    if (!iq) return -6;
-
-    size_t n = 0;
-    int rc = -7;
-    if (sdr_tx_build_css_alert_iq(kind, severity, code, 40000000u, iq, MAX_CSS_IQ, &n)) {
-        rc = tx_fire_iq(SDR_CSS_CENTER_MHZ, gain, iq, n);
-    }
-    free(iq);
-    return rc;
 }

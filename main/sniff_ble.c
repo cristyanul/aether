@@ -9,9 +9,13 @@
 #include "esp_log.h"
 #include "host/ble_gap.h"
 #include "host/ble_hs.h"
+#include "nimble/nimble_port.h"
 #include <string.h>
 
 static const char *TAG = "aether-snble";
+static volatile bool s_stopped;   // on purpose, by sniff_ble_stop
+#define WATCH_MS 5000
+static void start_scan(bool log);
 
 static int gap_event(struct ble_gap_event *event, void *arg)
 {
@@ -19,6 +23,15 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     int8_t rssi;
     const uint8_t *data;
     uint8_t len;
+    // A change of the bonds (a phone pairs or is removed) makes NimBLE stop the scan, and it stays stopped.
+    if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) {
+        // start_scan, not sniff_ble_start: that would undo a stop that just came in from another task.
+        if (event->disc_complete.reason == BLE_HS_EPREEMPTED && !s_stopped) {
+            start_scan(true);
+            if (s_stopped) ble_gap_disc_cancel();
+        }
+        return 0;
+    }
 #if defined(CONFIG_BT_NIMBLE_EXT_ADV)
     // Extended-advertising builds deliver scan results as EXT_DISC events.
     if (event->type != BLE_GAP_EVENT_EXT_DISC) return 0;
@@ -31,6 +44,11 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     rssi = d->rssi;
     data = d->data;
     len  = d->length_data;
+
+    if (sentinel_is_own_decoy(addr->val)) return 0;  // our S3's decoy, not somebody else's device
+    // An identity type means the controller resolved a bonded phone's private address: the wearer's own,
+    // which would otherwise be the most persistent follower of all.
+    if (addr->type == BLE_ADDR_PUBLIC_ID || addr->type == BLE_ADDR_RANDOM_ID) return 0;
 
     // Intercept S3↔C6 symbiosis frames before polluting follower/world/drone tables.
     if (len > 0 && data) {
@@ -53,6 +71,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     memcpy(s.id, addr->val, 6);
     s.rssi = rssi;
     s.channel = 37;
+    // Private (resolvable or not) addresses change; static random ones have both top bits set.
+    s.rotating = addr->type == BLE_ADDR_RANDOM && (addr->val[5] & 0xC0) != 0xC0;
     if (len > 0 && data) {
         uint8_t tid = tracker_identify(data, len);
         s.tracker_kind = tid & TRK_KIND_MASK;
@@ -63,7 +83,38 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     return 0;
 }
 
+// Whatever ended the scan or kept it from starting, it is not left off. Runs in the NimBLE host task.
+static void watch(struct ble_npl_event *ev)
+{
+    static struct ble_npl_callout callout;
+    static uint32_t logged_ms;
+    if (!ev) {   // the first call only arms the timer
+        ble_npl_callout_init(&callout, nimble_port_get_dflt_eventq(), watch, NULL);
+    } else if (!s_stopped && !ble_gap_disc_active()) {
+        uint32_t now = esp_log_timestamp();
+        bool log = !logged_ms || now - logged_ms >= 60000;
+        if (log) {
+            logged_ms = now;
+            ESP_LOGW(TAG, "BLE observer scan was not running: starting it");
+        }
+        start_scan(log);
+        if (s_stopped) ble_gap_disc_cancel();   // stopped on purpose meanwhile
+    }
+    ble_npl_callout_reset(&callout, ble_npl_time_ms_to_ticks32(WATCH_MS));
+}
+
 void sniff_ble_start(void)
+{
+    static bool watched;
+    s_stopped = false;
+    if (!watched) {
+        watched = true;
+        watch(NULL);
+    }
+    start_scan(true);
+}
+
+static void start_scan(bool log)
 {
     // Scan with the controller's PUBLIC address (always present) so we don't
     // depend on a host random address being configured.
@@ -90,10 +141,10 @@ void sniff_ble_start(void)
                           0,     // limited: no
                           &uncoded, &coded, gap_event, NULL);
     if (rc == 0) {
-        ESP_LOGW(TAG, "BLE observer scan started (passive, uncoded + Coded PHY)");
+        if (log) ESP_LOGW(TAG, "BLE observer scan started (passive, uncoded + Coded PHY)");
         return;
     }
-    ESP_LOGW(TAG, "BLE Coded PHY scan rc=%d — falling back to uncoded only", rc);
+    if (log) ESP_LOGW(TAG, "BLE Coded PHY scan rc=%d — falling back to uncoded only", rc);
     rc = ble_gap_ext_disc(BLE_OWN_ADDR_PUBLIC,
                           0, 0, 0, 0, 0,
                           &uncoded, NULL, gap_event, NULL);
@@ -105,12 +156,14 @@ void sniff_ble_start(void)
     p.filter_duplicates = 0;
     rc = ble_gap_disc(BLE_OWN_ADDR_PUBLIC, BLE_HS_FOREVER, &p, gap_event, NULL);
 #endif
+    if (!log) return;
     if (rc != 0) ESP_LOGE(TAG, "BLE observer scan start failed rc=%d", rc);
     else ESP_LOGW(TAG, "BLE observer scan started (passive)");
 }
 
 void sniff_ble_stop(void)
 {
+    s_stopped = true;
     int rc = ble_gap_disc_cancel();
     if (rc == 0) ESP_LOGI(TAG, "BLE observer scan paused");
 }

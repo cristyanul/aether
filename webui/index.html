@@ -14,6 +14,11 @@
             <div class="status-badge" id="conn-status">Connected</div>
         </header>
 
+        <div class="paused-notice" role="status">
+            <span id="paused-text" tabindex="-1">Aether is not sensing while this page is open, and cannot see jamming. The S3 keeps scanning.</span>
+            <button type="button" class="btn" id="btn-close">Close and resume sensing</button>
+        </div>
+
         <div class="posture-bar" role="group" aria-label="Operating Posture">
             <button type="button" class="posture-btn" data-posture="0">Silent Sensor</button>
             <button type="button" class="posture-btn" data-posture="1">Reactive Cloak</button>
@@ -25,6 +30,12 @@
             border:1px solid #f59e0b; border-radius:8px; background:rgba(245,158,11,0.12); color:#fbbf24; font-size:.9rem;">
             ⚠ Swarm is enabled with the built-in <strong>default fleet key</strong> — it is public (in the firmware
             source), so anyone can impersonate your fleet. Set a unique <strong>Swarm Fleet Key</strong> below.
+        </div>
+
+        <div id="ap-open-warning" role="alert" style="display:none; margin-bottom:1rem; padding:.75rem 1rem;
+            border:1px solid #f59e0b; border-radius:8px; background:rgba(245,158,11,0.12); color:#fbbf24; font-size:.9rem;">
+            ⚠ The access point is <strong>open</strong>: anyone nearby can use this page. Set a SoftAP password of 8 to 63
+            characters, then switch the web UI off and on with the BOOT button. Firmware upload is refused until then.
         </div>
 
         <div class="dashboard-grid">
@@ -121,7 +132,20 @@
                             <input type="checkbox" id="companion_ble_enabled">
                             <span class="slider"></span>
                         </label>
-                        <span class="label-text">BLE GATT Companion Service</span>
+                        <span class="label-text">Phone companion over Bluetooth (transmits while on, also in Silent)</span>
+                    </div>
+                    <div id="companion-box" style="margin-bottom:1.25rem;color:#a1a1aa;font-size:0.78rem;">
+                        <p style="margin-bottom:0.5rem;">Paired phones: <span id="companion-phones">0</span></p>
+                        <p id="companion-pair-end" style="margin-bottom:0.5rem;"></p>
+                        <p id="companion-hint" style="margin-bottom:0.5rem;">Pair with any BLE app, for example nRF Connect, and subscribe to the alert characteristic. Its ID ends in 0004. A notification is cut short unless the app asks for a larger MTU; reading the characteristic gives the whole alert.</p>
+                        <p style="margin-bottom:0.5rem;">Next connection (not tested): Android: nRF Connect, tab Bonded. iPhone: scan without a filter and tap the entry for Aether; it may have no name.</p>
+                        <p style="margin-bottom:0.75rem;">Save the configuration first. Pairing is possible for 5 minutes, starting when you close this page. Phones already paired stay connected while it is open. To pair another one, switch Bluetooth off on those first.</p>
+                        <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+                            <button type="button" class="btn" id="btn-pair" aria-describedby="companion-hint">Pair a phone</button>
+                            <button type="button" class="btn danger" id="btn-forget">Remove all phones</button>
+                        </div>
+                        <p id="companion-pin" role="status" style="margin-top:0.4rem;"></p>
+                        <p id="companion-note" role="status" style="margin-top:0.4rem;min-height:1em;"></p>
                     </div>
                     <div class="control-group">
                         <label class="toggle">
@@ -158,13 +182,6 @@
                             <label>Beacon Interval (ms)</label>
                             <input type="number" id="ieee154_beacon_ms" min="20" max="10000">
                         </div>
-                        <div class="control-group" style="margin-bottom: 1rem;">
-                            <label class="toggle">
-                                <input type="checkbox" id="ieee154_respond">
-                                <span class="slider"></span>
-                            </label>
-                            <span class="label-text">Respond to Active Scans</span>
-                        </div>
 
                         <h3 style="margin-top: 1rem; margin-bottom: 1rem; color: #a1a1aa; font-size: 0.9rem;">Wi-Fi Advanced</h3>
                         <div class="input-group">
@@ -179,7 +196,7 @@
                         </div>
                         <div class="input-group">
                             <label>SoftAP Password</label>
-                            <input type="password" id="softap_pass" maxlength="64" placeholder="leave blank to keep current">
+                            <input type="password" id="softap_pass" minlength="8" maxlength="63" pattern="[ -~]*" title="8 to 63 characters, without accents" placeholder="leave blank to keep current">
                         </div>
                         <div class="input-group">
                             <label>Swarm Fleet Key (32 hex chars)</label>
@@ -194,8 +211,24 @@
                         </div>
                         <div class="input-group">
                             <label>Alert webhook URL (ntfy / Slack / any)</label>
-                            <input type="text" id="alert_webhook" maxlength="127" placeholder="https://ntfy.sh/your-topic">
+                            <input type="text" id="alert_webhook" maxlength="127" placeholder="https://ntfy.sh/your-topic" aria-describedby="webhook-hint">
                         </div>
+                        <p id="webhook-hint" style="margin-bottom:0.75rem;color:#a1a1aa;font-size:0.78rem;">Use https. With http, everyone on that network can read the alert. Servers with common certificates work (ntfy.sh, Slack, Discord). Certificate dates are not checked, because Aether has no clock.</p>
+                        <h3 style="margin-top: 1rem; margin-bottom: 0.5rem; color: #a1a1aa; font-size: 0.9rem;">Wi-Fi for alerts (home network or phone hotspot)</h3>
+                        <p id="sta-hint" style="margin-bottom:0.75rem;color:#a1a1aa;font-size:0.78rem;">2.4 GHz only. Aether joins this network for a few seconds when it has something to send, and does not sense Wi-Fi in that time. It transmits then, also in Silent. Hidden networks are not supported.</p>
+                        <p style="margin-bottom:0.75rem;color:#a1a1aa;font-size:0.78rem;">Phone hotspot: Keep the hotspot switched on and set to 2.4 GHz (iPhone: Maximize Compatibility).</p>
+                        <div class="input-group">
+                            <label for="sta_ssid">Network name</label>
+                            <input type="text" id="sta_ssid" maxlength="32" aria-describedby="sta-hint sta-name-hint">
+                        </div>
+                        <p id="sta-name-hint" style="margin-bottom:0.75rem;color:#a1a1aa;font-size:0.78rem;">Type the name exactly. iPhone names often contain a curly apostrophe (’).</p>
+                        <div class="input-group">
+                            <label for="sta_pass">Network password</label>
+                            <input type="password" id="sta_pass" autocomplete="new-password" minlength="8" maxlength="64" title="8 to 63 characters, or 64 hex digits">
+                        </div>
+                        <button type="button" class="btn" id="btn-alert-test" aria-describedby="alert-test-note">Send test alert</button>
+                        <p id="alert-test-note" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;">Save the configuration first.</p>
+                        <p id="alert-test-status" role="status" style="margin-bottom:0.75rem;color:#a1a1aa;font-size:0.78rem;min-height:1em;"></p>
                         <div class="input-group">
                             <label>LTE Band Region (S3 Sentinel)</label>
                             <select id="lte_region">
@@ -207,6 +240,7 @@
                     </div>
 
                     <button type="submit" class="btn primary" style="margin-top: 1.5rem;">Save Configuration</button>
+                    <p id="config-status" role="alert" style="margin-top:.5rem;color:#f87171;font-size:.85rem;min-height:1em;"></p>
                 </form>
             </div>
 
@@ -219,16 +253,30 @@
                 <div class="stat-row"><span>Thread frames</span><span class="stat-value" id="stat-thread">0/s</span></div>
                 <div class="stat-row"><span>Wi-Fi probes</span><span class="stat-value" id="stat-wifi">0/s</span></div>
                 <div class="stat-row"><span>AWDL (AirDrop)</span><span class="stat-value" id="stat-awdl">0/s</span></div>
-                <div class="stat-row"><span>RF Jam Detect</span><span id="jam-status" class="jam-status-clear">Clear</span></div>
+                <div class="stat-row"><span>RF Jam Detect</span><span id="jam-status">Paused</span></div>
+                <div class="stat-row"><span style="white-space:nowrap;margin-right:1rem;">Last webhook alert</span><span id="alert-state" style="text-align:right;">None</span></div>
+                <div class="stat-row"><span>Phone companion</span><span id="companion-state">Off</span></div>
                 <div class="stat-row"><span>RF Mode</span><span class="stat-value" id="stat-airtime">normal</span></div>
                 <div class="stat-row"><span>Swarm Intel RX</span><span class="stat-value" id="stat-swarm-intel">0</span></div>
+
+                <h3 style="margin-top: 2rem; margin-bottom: 0.5rem; color: #a1a1aa; font-size: 0.9rem;">Walk recording</h3>
+                <p id="walk-hint" style="margin-bottom:0.5rem;color:#a1a1aa;font-size:0.78rem;">Records what detection sees, to replay it on a computer. It starts a few seconds after you close this page and ends when you open it again. Aether holds one recording: a new one replaces it.</p>
+                <p style="margin-bottom:0.5rem;color:#a1a1aa;font-size:0.78rem;">Addresses are scrambled. The recording contains cell tower ids, which show where you were. It also contains the towers of the place where you last pressed I'm safe, usually your home.</p>
+                <p style="margin-bottom:0.75rem;color:#a1a1aa;font-size:0.78rem;">Room for about 13 minutes to 5 hours: about 5 hours in a quiet place, 80 minutes in a town, 13 to 19 minutes in a crowded station. Estimates, not measured.</p>
+                <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+                    <button type="button" class="btn" id="btn-walk" aria-describedby="walk-hint">Record next walk</button>
+                    <a class="btn" id="walk-download" href="/api/walk.bin" download="aether-walk.bin" style="display:none;text-decoration:none;text-align:center;">Download recording</a>
+                    <button type="button" class="btn danger" id="btn-walk-delete" style="display:none;">Delete recording</button>
+                </div>
+                <p id="walk-state" role="status" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;min-height:1em;"></p>
 
                 <h3 style="margin-top: 2rem; margin-bottom: 0.75rem; color: #a1a1aa; font-size: 0.9rem;">Firmware Update (OTA)</h3>
                 <div class="input-group">
                     <input type="file" id="fw-file" accept=".bin">
                 </div>
                 <button id="btn-ota" class="btn" style="margin-top: 0.5rem;">Upload &amp; Reboot</button>
-                <p id="ota-status" style="margin-top: 0.75rem; color: #a1a1aa; font-size: 0.85rem;"></p>
+                <p id="ota-status" role="status" style="margin-top: 0.75rem; color: #a1a1aa; font-size: 0.85rem;"></p>
+                <p style="margin-top: 0.5rem; color: #a1a1aa; font-size: 0.78rem;">Installed version: <span id="fw-version">—</span></p>
 
                 <button id="btn-reboot" class="btn danger" style="margin-top: 2rem;">Reboot Device</button>
             </div>
@@ -240,8 +288,11 @@
                     <svg id="radar" viewBox="0 0 200 200" class="radar-svg"></svg>
                 </div>
                 <p class="radar-caption">Distance = signal strength · direction is not measured</p>
+                <p id="radar-more" role="status" class="radar-caption" hidden></p>
                 <div id="blip-detail" class="blip-detail" style="display:none;"></div>
+                <p id="allow-note" role="status" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;min-height:1em;"></p>
                 <button id="btn-safe" class="btn" style="margin-top:1rem;">I'm safe — learn surroundings</button>
+                <p id="safe-note" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;"></p>
                 <details class="trusted-box">
                     <summary>Trusted devices (<span id="trusted-count">0</span>)</summary>
                     <ul id="trusted-list" class="trusted-list"></ul>
@@ -267,17 +318,21 @@
                         <a class="btn" href="/api/pcap" download="aether-capture.pcapng" style="text-decoration:none;text-align:center;">PCAPng</a>
                         <a class="btn" href="/api/events.jsonl" download="aether-events.jsonl" style="text-decoration:none;text-align:center;">JSONL</a>
                     </div>
+                    <p style="margin-top:.4rem;color:#a1a1aa;font-size:0.78rem;">JSONL: drone and fake access point lines come after all other lines, so the file is not sorted by time across the two parts.</p>
                 </details>
             </div>
 
             <div class="card sentinel-card">
                 <h2>Aether RF Symbiosis (C6 ↔ S3) <span id="sentinel-badge" class="badge-zero">offline</span></h2>
+                <p id="sent-old-fw" role="status" style="margin-bottom:0.75rem;color:#f59e0b;" hidden>The S3 firmware is older. Flash it over USB.</p>
                 <div class="stat-row"><span>Crystal Calib</span><span class="stat-value" id="sent-xtal">—</span></div>
                 <div class="stat-row"><span>LTE Ready (RX-only)</span><span class="stat-value" id="sent-lte">no</span></div>
                 <div class="stat-row"><span>Rx / CRC Err</span><span class="stat-value" id="sent-frames">0 / 0</span></div>
                 <div class="stat-row"><span>Bistatic RF Sense</span><span class="stat-value" id="sent-bistatic">—</span></div>
-                <div class="stat-row"><span>Closed-Loop Self-Test</span><span class="stat-value" id="sent-selftest">—</span></div>
-                <div class="stat-row"><span>S3 ISM TX (CFO / CSS / Bi)</span><span class="stat-value" id="sent-tx-counts">0 / 0 / 0</span></div>
+                <div class="stat-row" style="flex-direction:column;align-items:flex-start;"><span>Bistatic Ping</span><span id="sent-ping">—</span></div>
+                <div class="stat-row" style="flex-direction:column;align-items:flex-start;"><span>Closed-Loop Self-Test</span><span id="sent-selftest">—</span></div>
+                <div class="stat-row"><span>S3 ISM TX (CFO / Bi)</span><span class="stat-value" id="sent-tx-counts">0 / 0</span></div>
+                <div class="stat-row"><span>CFO listening</span><span class="stat-value" id="sent-cfo">—</span></div>
                 <div style="margin-top:0.75rem;">
                     <div style="font-size:0.8rem;color:#a1a1aa;margin-bottom:0.25rem;" id="sent-spec-label">Wideband RF Spectrum (waiting for S3…)</div>
                     <div id="spec-bars" class="spec-bars"></div>
@@ -288,10 +343,10 @@
                     <button id="btn-sent-scan" class="btn" type="button">Scan LTE Now</button>
                     <button id="btn-sent-spec" class="btn" type="button">Sweep RF</button>
                     <button id="btn-sent-safe" class="btn" type="button">Mark Safe</button>
-                    <button id="btn-sent-bistatic" class="btn" type="button">Bistatic Ping</button>
-                    <button id="btn-sent-selftest" class="btn" type="button">RF Self-Test</button>
-                    <button id="btn-sent-css" class="btn" type="button">CSS Alert</button>
+                    <button id="btn-sent-bistatic" class="btn" type="button" disabled aria-describedby="sent-test-note">Bistatic Ping</button>
+                    <button id="btn-sent-selftest" class="btn" type="button" disabled aria-describedby="sent-test-note">RF Self-Test</button>
                 </div>
+                <p id="sent-test-note" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;">Bistatic Ping and RF Self-Test need the S3, which is not connected.</p>
                 <p id="sent-cmd-status" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;min-height:1em;"></p>
                 <details class="trusted-box" open style="margin-top:0.5rem;">
                     <summary>LTE Cells / Stingray Guard (<span id="sent-cell-count">0</span>)</summary>

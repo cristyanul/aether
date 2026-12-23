@@ -19,6 +19,9 @@ void world_sensor_on_wifi_beacon(const uint8_t bssid[6], int8_t rssi,
                                  uint8_t channel, bool encrypted,
                                  const char *ssid, size_t ssid_len,
                                  const uint8_t *ies, size_t ies_len);
+// The last beacon (or probe answer) of the user's alert network (config sta_ssid): its access point, channel,
+// time and, unless `ssid` is NULL, its name as it writes it. False when none was heard since that name was set.
+bool world_sensor_alert_net(uint8_t bssid[6], uint8_t *channel, uint32_t *heard_ms, char ssid[33]);
 void world_sensor_on_wifi_action(const uint8_t src[6], int8_t rssi,
                                  uint8_t channel, const uint8_t *body,
                                  size_t body_len);

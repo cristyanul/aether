@@ -1,9 +1,10 @@
 #include "detector.h"
+#include "window_hold.h"
 #include "config.h"
 #include "swarm.h"
 #include "events.h"
 #include "remote_alert.h"
-#include "sentinel_uart.h"
+#include "walk_store.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -11,40 +12,71 @@
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "nvs.h"
+#include <stdlib.h>
 #include <string.h>
 
 static const char *TAG = "aether-detect";
+static volatile bool s_paused;   // the web page is open
 
 #define SAFE_WINDOW_MS   180000u   // 3 min learning window (boot + on demand)
 
 #define DET_NS    "aether-det"
-#define DET_KEY   "allow"
+#define DET_KEY   "allow2"   // dc_allow_ent_t[]
+#define OLD_KEY   "allow"    // 6-byte MACs, imported once
 
 static dc_state_t       s_state;
 static QueueHandle_t    s_queue;
-static SemaphoreHandle_t s_lock;   // guards s_state for UI reads
+static SemaphoreHandle_t s_lock;   // guards s_state and s_log for UI reads
+static SemaphoreHandle_t s_save;   // one writer of the trust list at a time; taken before s_lock
+
+// Reads the whole blob whatever its size, so a damaged list is not dropped whole.
+static esp_err_t allow_read(nvs_handle_t h, const char *key, size_t stride)
+{
+    size_t sz = 0;
+    esp_err_t err = nvs_get_blob(h, key, NULL, &sz);
+    if (err != ESP_OK) return err;
+    uint8_t *buf = malloc(sz ? sz : 1);
+    if (!buf) return ESP_ERR_NO_MEM;
+    err = nvs_get_blob(h, key, buf, &sz);
+    if (err == ESP_OK) dc_allow_load(&s_state, buf, sz, stride);
+    free(buf);
+    return err;
+}
+
+// Never under s_lock: a flash write takes long. s_save keeps an older copy from being written last.
+static bool allow_save(void)
+{
+    dc_allow_ent_t list[DC_ALLOW_MAX];
+    xSemaphoreTake(s_save, portMAX_DELAY);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    size_t n = (size_t)s_state.nallow * sizeof(list[0]);
+    memcpy(list, s_state.allow, n);
+    xSemaphoreGive(s_lock);
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(DET_NS, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, DET_KEY, list, n);
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    xSemaphoreGive(s_save);
+    if (err != ESP_OK) ESP_LOGE(TAG, "trust list not saved: %s", esp_err_to_name(err));
+    return err == ESP_OK;
+}
 
 static void allow_load(void)
 {
     nvs_handle_t h;
-    if (nvs_open(DET_NS, NVS_READONLY, &h) != ESP_OK) return;
-    size_t sz = sizeof(s_state.allow);
-    uint8_t buf[sizeof(s_state.allow)];
-    if (nvs_get_blob(h, DET_KEY, buf, &sz) == ESP_OK && (sz % 6) == 0) {
-        int n = (int)(sz / 6);
-        if (n > DC_ALLOW_MAX) n = DC_ALLOW_MAX;
-        memcpy(s_state.allow, buf, n * 6);
-        s_state.nallow = n;
-    }
-    nvs_close(h);
-}
-
-static void allow_save(void)
-{
-    nvs_handle_t h;
     if (nvs_open(DET_NS, NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_blob(h, DET_KEY, s_state.allow, s_state.nallow * 6);
-    nvs_commit(h);
+    // The old key counts only while the new one does not exist, so a power cut
+    // before the erase cannot bring removed entries back.
+    esp_err_t err = allow_read(h, DET_KEY, sizeof(dc_allow_ent_t));
+    if (err == ESP_ERR_NVS_NOT_FOUND && allow_read(h, OLD_KEY, 6) == ESP_OK && allow_save()) {
+        err = ESP_OK;
+    }
+    // Retried every boot: removed addresses must not stay in flash after a power
+    // cut or a failed erase. Erasing an absent key writes nothing.
+    if (err == ESP_OK && nvs_erase_key(h, OLD_KEY) == ESP_OK) nvs_commit(h);
     nvs_close(h);
 }
 
@@ -73,8 +105,7 @@ static void journal_load(void)
     nvs_close(h);
 }
 
-// Append a confirmed follower to the ring and persist. Called on the rising edge
-// only (rare), so the NVS write is not a hot path.
+// Append a confirmed follower to the ring. Under s_lock; journal_save writes it.
 static void journal_append(const dc_threat_t *t, uint32_t uptime_ms)
 {
     threat_log_t *e = &s_log.e[s_log.head];
@@ -88,7 +119,11 @@ static void journal_append(const dc_threat_t *t, uint32_t uptime_ms)
     e->scenes     = t->scenes;
     s_log.head = (uint8_t)((s_log.head + 1) % LOG_CAP);
     if (s_log.count < LOG_CAP) s_log.count++;
+}
 
+// Without s_lock: only the detector task changes s_log, and only it calls this.
+static void journal_save(void)
+{
     nvs_handle_t h;
     if (nvs_open(DET_NS, NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_blob(h, LOG_KEY, &s_log, sizeof(s_log));
@@ -98,6 +133,13 @@ static void journal_append(const dc_threat_t *t, uint32_t uptime_ms)
 }
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+// The walk recording gets what the core got, with the core's time. Called under s_lock, right after.
+static void walk_mark(walk_type_t type, uint32_t t)
+{
+    walk_rec_t r = { .type = (uint8_t)type, .t_ms = t };
+    walk_store_put(&r);
+}
 
 void detector_report_sighting(const dc_sighting_t *s)
 {
@@ -109,17 +151,38 @@ void detector_hint_macro_move(void)
     if (!s_lock) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
         dc_hint_macro_move(&s_state);
+        walk_mark(WALK_MOVE, now_ms());
         xSemaphoreGive(s_lock);
     }
 }
 
-void detector_report_cfo(dc_radio_t radio, const uint8_t id[6], int32_t cfo_hz)
+void detector_report_cfo(dc_radio_t radio, const uint8_t id[6], int32_t cfo_hz, uint16_t sigma_hz)
 {
     if (!s_lock || !id) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        dc_ingest_cfo(&s_state, radio, id, cfo_hz, now_ms());
+        uint32_t t = now_ms();
+        bool linked = dc_ingest_cfo(&s_state, radio, id, cfo_hz, sigma_hz, t);
+        // The record holds what the core holds now; an address it does not know changed nothing.
+        const dc_dev_t *d = dc_find(&s_state, id);
+        if (d && d->radio == (uint8_t)radio) {
+            walk_rec_t r = { .type = WALK_CFO, .t_ms = t,
+                             .d.cfo = { .radio = (uint8_t)radio, .cfo_hz = d->cfo_hz,
+                                        .sigma_hz = d->cfo_sigma_hz, .linked = linked } };
+            memcpy(r.d.cfo.id, id, 6);
+            walk_store_put(&r);
+        }
         xSemaphoreGive(s_lock);
     }
+}
+
+void detector_shift_cfo(int32_t delta_ppb)
+{
+    // Waits as long as it takes: a lost shift would leave every stored offset wrong.
+    if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return;
+    dc_shift_cfo(&s_state, delta_ppb);
+    walk_rec_t r = { .type = WALK_SHIFT, .t_ms = now_ms(), .d.shift_ppb = delta_ppb };
+    walk_store_put(&r);
+    xSemaphoreGive(s_lock);
 }
 
 int detector_threats(dc_threat_t *out, int max)
@@ -205,88 +268,112 @@ uint32_t detector_threat_count(void)
     return n;
 }
 
-void detector_allow(const uint8_t id[6], bool on)
+uint32_t detector_unreported(void) { return s_state.unreported; }
+
+dc_allow_result_t detector_allow(const uint8_t id[6], bool on)
 {
-    if (!s_lock) return;
-    if (xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) {
-        dc_allow(&s_state, id, on);
-        allow_save();
-        xSemaphoreGive(s_lock);
-    }
+    if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return DC_ALLOW_NOT_SAVED;
+    dc_allow_result_t r = dc_allow(&s_state, id, on);
+    xSemaphoreGive(s_lock);
+    // SESSION and FULL leave the stored list as it was.
+    if (r == DC_ALLOW_OK && !allow_save()) r = DC_ALLOW_NOT_SAVED;
+    return r;
 }
 
 void detector_begin_safe(void)
 {
     if (!s_lock) return;
     if (xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) {
-        dc_begin_safe(&s_state, now_ms(), SAFE_WINDOW_MS);
+        dc_begin_safe(&s_state, now_ms(), SAFE_WINDOW_MS, true);
         xSemaphoreGive(s_lock);
     }
+}
+
+void detector_set_paused(bool paused) { s_paused = paused; }
+
+uint32_t detector_learn_left_s(bool *keep)
+{
+    *keep = false;
+    if (!config_get()->detect_enabled) return 0;   // nothing is learned while it is off
+    if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return 0;
+    int32_t left = (int32_t)(s_state.safe_until_ms - now_ms());
+    *keep = s_state.safe_keep;
+    xSemaphoreGive(s_lock);
+    return left > 0 ? ((uint32_t)left + 999u) / 1000u : 0;
 }
 
 static void detector_task(void *arg)
 {
     dc_sighting_t sg;
-    static uint8_t rep[16][6];   // threat ids already broadcast (rising-edge guard)
-    static int nrep = 0;
     static uint8_t kind_reported[DC_TRK_COUNT] = {0};   // kind-alert rising-edge guard
+    uint32_t last_ms = now_ms();
+    uint32_t walk_seen = 0;
     for (;;) {
         // Wait up to 1s for a sighting; either way fall through to scene/score.
         bool got = (xQueueReceive(s_queue, &sg, pdMS_TO_TICKS(1000)) == pdTRUE);
         if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) continue;
         uint32_t t = now_ms();
-        int allow_before = s_state.nallow;
-        if (got) dc_ingest(&s_state, &sg, t);
+        if (s_paused) s_state.safe_until_ms = window_held(s_state.safe_until_ms, last_ms, t);
+        last_ms = t;
+        uint32_t walk = walk_store_session();
+        if (walk && walk != walk_seen) {   // a new recording starts from what the core holds
+            walk_snapshot_det(&s_state, t, walk_store_put);
+            walk_seen = walk;
+        }
+        if (got) {
+            dc_ingest(&s_state, &sg, t);
+            walk_rec_t r = { .type = WALK_SIGHTING, .t_ms = t, .d.sight = sg };
+            walk_store_put(&r);
+        }
 
         // Swarm: ingest peer threat reports so they corroborate local sightings.
-        uint8_t peer_ids[10][6];
-        int npid = 0;
         swarm_threat_t pt;
         while (swarm_receive_threat(&pt)) {
             dc_ingest_peer(&s_state, pt.id, pt.tracker_kind, pt.fp, pt.rssi, t);
-            if (npid < 10) memcpy(peer_ids[npid++], pt.id, 6);
+            walk_rec_t r = { .type = WALK_PEER, .t_ms = t,
+                             .d.sight = { .tracker_kind = pt.tracker_kind, .fp = pt.fp, .rssi = pt.rssi } };
+            memcpy(r.d.sight.id, pt.id, 6);
+            walk_store_put(&r);
         }
 
         bool scene_due = dc_due_scene(&s_state, t);
-        if (scene_due) dc_scene_tick(&s_state, t);
+        if (scene_due) {
+            dc_scene_tick(&s_state, t);
+            walk_mark(WALK_SCENE, t);
+        }
         dc_score(&s_state, t);
 
-        // Swarm: broadcast newly-confirmed LOCAL threats once. Loop guard — never
-        // re-broadcast a threat a peer reported this pass (peer_backed), and only
-        // announce on the rising edge (not already in `rep`).
-        dc_threat_t th[16];
-        int nth = dc_threats(&s_state, th, 16);
-        uint8_t newrep[16][6];
-        int nnew = 0;
-        for (int i = 0; i < nth; i++) {
-            bool peer_backed = false;
-            for (int j = 0; j < npid; j++)
-                if (memcmp(peer_ids[j], th[i].id, 6) == 0) { peer_backed = true; break; }
-            bool already = false;
-            for (int j = 0; j < nrep; j++)
-                if (memcmp(rep[j], th[i].id, 6) == 0) { already = true; break; }
-            if (!already) {                       // rising edge: journal it once
-                journal_append(&th[i], t);
-                events_record_follower(th[i].radio, th[i].tracker_kind, th[i].rssi, th[i].minutes);
-                remote_alert_follower(th[i].radio, th[i].tracker_kind, th[i].rssi, th[i].minutes);
-                if (!peer_backed) {               // ...and announce locally-found ones
-                    swarm_threat_t out = {0};
-                    memcpy(out.id, th[i].id, 6);
-                    out.tracker_kind = th[i].tracker_kind;
-                    out.rssi = th[i].rssi;
-                    out.fp = th[i].fp;
-                    swarm_broadcast_threat(&out);
-                }
+        dc_threat_t rep[DC_REPORT_BURST];
+        int nrep = dc_report(&s_state, t, rep, DC_REPORT_BURST);
+        for (int i = 0; i < nrep; i++) journal_append(&rep[i], t);
+        dc_kind_alert_t ka[DC_TRK_COUNT];
+        int nka = dc_kind_alerts(&s_state, ka, DC_TRK_COUNT);
+        // "I'm safe" grows the allowlist in RAM; persist it so the learned home
+        // baseline survives a reboot or reflash. Only on the scene tick: in a crowd
+        // the list changes on almost every sighting, and each save is a flash write.
+        // The tick after the window closes catches the rest.
+        bool learned = scene_due && s_state.allow_learned;
+        if (learned) s_state.allow_learned = false;
+        xSemaphoreGive(s_lock);
+
+        // The flash writes and messages, with the lock free.
+        if (nrep) journal_save();
+        for (int i = 0; i < nrep; i++) {
+            events_record_follower(rep[i].radio, rep[i].tracker_kind, rep[i].rssi, rep[i].minutes);
+            remote_alert_follower(rep[i].radio, rep[i].tracker_kind, rep[i].rssi, rep[i].minutes);
+            // Loop guard: never re-broadcast a threat a peer reported.
+            if (!rep[i].from_peer) {
+                swarm_threat_t out = {0};
+                memcpy(out.id, rep[i].id, 6);
+                out.tracker_kind = rep[i].tracker_kind;
+                out.rssi = rep[i].rssi;
+                out.fp = rep[i].fp;
+                swarm_broadcast_threat(&out);
             }
-            if (nnew < 16) memcpy(newrep[nnew++], th[i].id, 6);
         }
-        if (nnew) memcpy(rep, newrep, (size_t)nnew * 6);
-        nrep = nnew;
 
         // Kind-level tracker alerts (rotation-proof): record each on its rising
         // edge (first raise), not every scoring tick.
-        dc_kind_alert_t ka[DC_TRK_COUNT];
-        int nka = dc_kind_alerts(&s_state, ka, DC_TRK_COUNT);
         uint8_t kflag[DC_TRK_COUNT];
         memset(kflag, 0, sizeof(kflag));
         for (int i = 0; i < nka; i++) {
@@ -299,12 +386,7 @@ static void detector_task(void *arg)
         }
         memcpy(kind_reported, kflag, sizeof(kind_reported));
 
-        // Auto-learn (the boot/safe window) grows the allowlist in RAM; persist
-        // it so the learned home baseline survives a reboot or reflash. Growth
-        // only happens during a safe window, so this is not a hot-path write.
-        if (s_state.nallow != allow_before) allow_save();
-        xSemaphoreGive(s_lock);
-        if (scene_due) sentinel_on_scene_change();
+        if (learned) allow_save();
     }
 }
 
@@ -312,14 +394,22 @@ void detector_start(void)
 {
     if (s_queue) return;
     dc_init(&s_state);
+    s_save = xSemaphoreCreateMutex();
+    s_lock = xSemaphoreCreateMutex();
+    if (!s_save || !s_lock) {   // neither: every other call checks s_lock alone
+        if (s_save) vSemaphoreDelete(s_save);
+        if (s_lock) vSemaphoreDelete(s_lock);
+        s_save = s_lock = NULL;
+        ESP_LOGE(TAG, "alloc failed");
+        return;
+    }
     allow_load();
     journal_load();
-    s_lock  = xSemaphoreCreateMutex();
     s_queue = xQueueCreate(32, sizeof(dc_sighting_t));
-    if (!s_lock || !s_queue) { ESP_LOGE(TAG, "alloc failed"); return; }
+    if (!s_queue) { ESP_LOGE(TAG, "alloc failed"); return; }
     s_state.scene_started_ms = now_ms();
-    dc_begin_safe(&s_state, now_ms(), SAFE_WINDOW_MS); // learn at boot
-    xTaskCreate(detector_task, "aether_det", 4096, NULL, 4, NULL);
+    dc_begin_safe(&s_state, now_ms(), SAFE_WINDOW_MS, false); // learn at boot, for this session only
+    xTaskCreate(detector_task, "aether_det", 5120, NULL, 4, NULL);
     ESP_LOGW(TAG, "follower detection started (learning %lus)",
              (unsigned long)(SAFE_WINDOW_MS / 1000));
 }

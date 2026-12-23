@@ -4,6 +4,7 @@
 #include "esp_log.h"
 #include "nvs.h"
 #include "config.h"
+#include "airtime_arb.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "mbedtls/md.h"
@@ -13,8 +14,7 @@
 static const char *TAG = "aether-swarm";
 static QueueHandle_t s_swarm_queue = NULL;   // personas (decoy sharing)
 static QueueHandle_t s_threat_queue = NULL;  // peer threat reports
-static QueueHandle_t s_intel_queue = NULL;   // peer drone/jam/cell intel
-static volatile uint32_t s_peer_intel_count = 0;
+static volatile uint32_t s_peer_intel_count = 0;   // peer drone/jam/cell reports
 static const uint8_t broadcast_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 // Anti-replay counters for OUR outbound frames (see swarm.h). boot_id is loaded
@@ -152,20 +152,12 @@ static void swarm_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *d
         if (!ct_eq(expect, intel.auth, 8)) return;
         if (!replay_ok(recv_info->src_addr, intel.boot_id, intel.seq)) return;
         __atomic_fetch_add(&s_peer_intel_count, 1, __ATOMIC_RELAXED);
-        if (s_intel_queue) xQueueSend(s_intel_queue, &intel, 0);
     }
 }
 
-// Initialize ESP-NOW once at boot, regardless of the current swarm_enabled
-// setting. The transport is cheap to keep up and idle; swarm_broadcast_persona /
-// swarm_recv_cb gate on swarm_enabled, so the toggle works live from the web UI
-// without a reboot. Requires Wi-Fi to already be started.
-void swarm_init(void)
+// What lasts from boot: the boot counter and the queues.
+static void prepare(void)
 {
-    if (s_swarm_queue != NULL) {
-        return; // already initialized
-    }
-
     load_boot_id();
     // The compile-time default fleet key is public (it's in the open-source repo),
     // so a fleet still on it can be impersonated by anyone who read the source.
@@ -178,31 +170,54 @@ void swarm_init(void)
 
     s_swarm_queue = xQueueCreate(20, sizeof(swarm_persona_t));
     s_threat_queue = xQueueCreate(10, sizeof(swarm_threat_t));
-    s_intel_queue = xQueueCreate(12, sizeof(swarm_intel_t));
-    if (!s_swarm_queue || !s_threat_queue || !s_intel_queue) {
-        ESP_LOGE(TAG, "swarm queue alloc failed");
+}
+
+// ESP-NOW comes up regardless of the current swarm_enabled setting. The transport is
+// cheap to keep up and idle; swarm_broadcast_persona / swarm_recv_cb gate on
+// swarm_enabled, so the toggle works live from the web UI without a reboot.
+void swarm_init(void)
+{
+    static bool prepared = false;
+    if (!prepared) {
+        prepared = true;
+        prepare();
+    }
+    if (!s_swarm_queue || !s_threat_queue) {
+        ESP_LOGE(TAG, "swarm queue alloc failed; swarm off");
         return;
     }
-
-    esp_err_t err = esp_now_init();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_now_init failed: %d", err);
-        vQueueDelete(s_swarm_queue);
-        s_swarm_queue = NULL;
-        return;
-    }
-
-    ESP_ERROR_CHECK(esp_now_register_recv_cb(swarm_recv_cb));
 
     esp_now_peer_info_t peer_info = {0};
     memcpy(peer_info.peer_addr, broadcast_mac, 6);
     peer_info.channel = 0;      // send on the current channel; we park on
     peer_info.ifidx   = WIFI_IF_STA; // SWARM_CHANNEL during the rendezvous window
     peer_info.encrypt = false;  // broadcast can't be encrypted; HMAC auth instead
-    ESP_ERROR_CHECK(esp_now_add_peer(&peer_info));
+
+    esp_err_t err = esp_now_init();
+    if (err == ESP_OK) err = esp_now_register_recv_cb(swarm_recv_cb);
+    if (err == ESP_OK) err = esp_now_add_peer(&peer_info);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "ESP-NOW failed: %s; swarm off", esp_err_to_name(err));
+        swarm_transport_stop();
+        return;
+    }
 
     ESP_LOGI(TAG, "Swarm ESP-NOW ready on Wi-Fi STA (rendezvous ch %d, active when enabled)",
              SWARM_CHANNEL);
+}
+
+void swarm_transport_stop(void)
+{
+    (void)esp_now_deinit();   // fails only when it is not up
+    // Personas heard before the pause are stale by the time it ends.
+    if (s_swarm_queue) xQueueReset(s_swarm_queue);
+}
+
+// Every broadcast leaves through here: Silent posture transmits nothing on its own.
+static esp_err_t swarm_send(const void *msg, size_t len)
+{
+    if (config_get()->posture == POSTURE_SILENT_SENSOR) return ESP_OK;
+    return esp_now_send(broadcast_mac, (const uint8_t *)msg, len);
 }
 
 void swarm_broadcast_persona(swarm_persona_t *persona)
@@ -218,7 +233,7 @@ void swarm_broadcast_persona(swarm_persona_t *persona)
         return; // never send an unauthenticated frame
     }
 
-    esp_err_t err = esp_now_send(broadcast_mac, (const uint8_t *)persona, sizeof(*persona));
+    esp_err_t err = swarm_send(persona, sizeof(*persona));
     if (err != ESP_OK) {
         // Debug only: the queue may be full or the RF busy.
         ESP_LOGD(TAG, "Swarm broadcast failed: %d", err);
@@ -244,7 +259,7 @@ void swarm_broadcast_threat(swarm_threat_t *threat)
         return; // never send an unauthenticated frame
     }
 
-    esp_err_t err = esp_now_send(broadcast_mac, (const uint8_t *)threat, sizeof(*threat));
+    esp_err_t err = swarm_send(threat, sizeof(*threat));
     if (err != ESP_OK) {
         ESP_LOGD(TAG, "Swarm threat broadcast failed: %d", err);
     }
@@ -264,14 +279,8 @@ void swarm_broadcast_intel(swarm_intel_t *intel)
     intel->boot_id = s_boot_id;
     intel->seq     = __atomic_add_fetch(&s_seq, 1, __ATOMIC_RELAXED);
     if (!swarm_hmac(intel, offsetof(swarm_intel_t, auth), intel->auth)) return;
-    esp_err_t err = esp_now_send(broadcast_mac, (const uint8_t *)intel, sizeof(*intel));
+    esp_err_t err = swarm_send(intel, sizeof(*intel));
     if (err != ESP_OK) ESP_LOGD(TAG, "Swarm intel broadcast failed: %d", err);
-}
-
-bool swarm_receive_intel(swarm_intel_t *out_intel)
-{
-    if (!s_intel_queue) return false;
-    return xQueueReceive(s_intel_queue, out_intel, 0) == pdTRUE;
 }
 
 uint32_t swarm_peer_intel_count(void)

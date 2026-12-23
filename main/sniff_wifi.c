@@ -4,15 +4,18 @@
 #include "jam_core.h"
 #include "fingerprint.h"
 #include "pcap_capture.h"
+#include "drone_detect.h"
 #include "world_sensor.h"
 #include "esp_wifi.h"
 #include "esp_log.h"
 #include <string.h>
 
+_Static_assert(sizeof(wifi_pkt_rx_ctrl_t) + WIFI_FRAME_MAX <= 1600, "drone parsers would read past the buffer");
+
 static const char *TAG = "aether-snwifi";
 
 // Wi-Fi jam sensing counts MGMT frames per interval (a flood = an attack). The
-// ESP32-C6 reports a constant rx_ctrl.noise_floor (HIL-confirmed), so RF-energy
+// ESP32-C6 reports a constant rx_ctrl.noise_floor (claimed for an earlier version), so RF-energy
 // jamming is left to the 802.15.4 ED path; here we only count frames.
 static volatile uint32_t s_good;        // all MGMT frames this interval
 static volatile uint32_t s_deauth;      // deauth (0xC0) + disassoc (0xA0) this interval
@@ -46,23 +49,20 @@ static void rx_cb(void *buf, wifi_promiscuous_pkt_type_t type)
         const uint8_t *bssid = &f[16];
         uint16_t cap = (uint16_t)f[34] | ((uint16_t)f[35] << 8);
         bool encrypted = (cap & 0x0010u) != 0;
-        int ies_len = p->rx_ctrl.sig_len - 36 - 4;
-        if (ies_len > 256) ies_len = 256;
+        size_t ies_len = drone_wifi_body_len(p->rx_ctrl.sig_len, 36);   // Remote ID can come last
         const uint8_t *ies = (ies_len > 0) ? &f[36] : NULL;
         const char *ssid = NULL;
         size_t ssid_len = 0;
-        if (ies && ies_len >= 2 && ies[0] == 0x00 && (2 + ies[1]) <= ies_len) {
+        if (ies && ies_len >= 2 && ies[0] == 0x00 && 2u + ies[1] <= ies_len) {
             ssid = (const char *)&ies[2];
             ssid_len = ies[1];
         }
         world_sensor_on_wifi_beacon(bssid, p->rx_ctrl.rssi, p->rx_ctrl.channel,
-                                    encrypted, ssid, ssid_len, ies, (size_t)ies_len);
+                                    encrypted, ssid, ssid_len, ies, ies_len);
     } else if (f[0] == 0xD0 && p->rx_ctrl.sig_len >= 24 + 6 + 4) {
         // Wi-Fi Action frame (NAN Service Discovery RemoteID)
-        int body_len = p->rx_ctrl.sig_len - 24 - 4;
-        if (body_len > 256) body_len = 256;
         world_sensor_on_wifi_action(&f[10], p->rx_ctrl.rssi, p->rx_ctrl.channel,
-                                    &f[24], (size_t)body_len);
+                                    &f[24], drone_wifi_body_len(p->rx_ctrl.sig_len, 24));
         pcap_capture_push(f, (uint16_t)(p->rx_ctrl.sig_len > 256 ? 256 : p->rx_ctrl.sig_len));
     }
 
@@ -78,6 +78,7 @@ static void rx_cb(void *buf, wifi_promiscuous_pkt_type_t type)
     dc_sighting_t s = {0};
     s.radio   = DC_RADIO_WIFI;
     memcpy(s.id, src, 6);
+    s.rotating = (src[0] & 0x02) != 0;   // locally administered = randomised
     s.rssi    = p->rx_ctrl.rssi;
     s.channel = p->rx_ctrl.channel;
     s.fp      = ies ? fp_wifi_probe(ies, ies_len) : 0;
@@ -96,6 +97,9 @@ void sniff_wifi_drain_health(jam_wifi_sample_t *out)
     out->good_frames   = (good   > 0xFFFF) ? 0xFFFF : (uint16_t)good;
     out->deauth_frames = (deauth > 0xFFFF) ? 0xFFFF : (uint16_t)deauth;
     out->channel       = ch;
+    bool on = false;   // off while the web page is served or a scan runs
+    out->sniffing      = esp_wifi_get_promiscuous(&on) == ESP_OK && on;
+    out->sent          = false;   // jam_detect knows whether Aether may transmit
 }
 
 void sniff_wifi_start(void)

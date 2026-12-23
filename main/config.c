@@ -38,6 +38,11 @@ static uint16_t clamp_u16(uint16_t v, uint16_t lo, uint16_t hi)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+uint32_t config_new_pin(void)
+{
+    return 100000u + esp_random() % 900000u;
+}
+
 void config_sanitize(aether_cfg_t *c)
 {
     // BLE advertising interval: legal minimum is 20 ms; the field feeds a
@@ -65,7 +70,11 @@ void config_sanitize(aether_cfg_t *c)
     c->softap_ssid[sizeof(c->softap_ssid) - 1] = '\0';
     c->softap_pass[sizeof(c->softap_pass) - 1] = '\0';
     c->alert_webhook[sizeof(c->alert_webhook) - 1] = '\0';
+    c->sta_ssid[sizeof(c->sta_ssid) - 1] = '\0';
+    c->sta_pass[sizeof(c->sta_pass) - 1] = '\0';
+    if (!c->sta_ssid[0]) c->sta_pass[0] = '\0';
     if (c->posture > 3) c->posture = 0;
+    if (c->companion_pin < 100000u || c->companion_pin > 999999u) c->companion_pin = config_new_pin();
     if (c->lte_region > 2) c->lte_region = 0;
 }
 
@@ -83,7 +92,6 @@ void config_set_defaults(aether_cfg_t *c)
     c->ieee154_enabled   = true;
     c->ieee154_chan_mask = 0x07FFF800u; // channels 11..26 inclusive
     c->ieee154_beacon_ms = 100;
-    c->ieee154_respond   = false;       // default off: keeps RX (and radio) light
     c->thread_enabled    = true;        // coherent fake Thread/Matter home
 
     c->wifi_enabled      = true;
@@ -102,6 +110,7 @@ void config_set_defaults(aether_cfg_t *c)
     c->posture            = 0;   // POSTURE_SILENT_SENSOR by default
     c->lte_region         = 0;   // EU (B3/B1/B7)
     c->companion_ble_enabled = false;
+    c->companion_pin         = config_new_pin();
     c->sentry_mode           = false;
 
     // Per-device SoftAP SSID derived from the MAC; WPA2 password is randomly
@@ -142,7 +151,6 @@ static void config_load_keys(nvs_handle_t h)
     load_bool  (h, "g_en",     &s_cfg.ieee154_enabled);
     nvs_get_u32(h, "g_mask",   &s_cfg.ieee154_chan_mask);
     nvs_get_u16(h, "g_beac",   &s_cfg.ieee154_beacon_ms);
-    load_bool  (h, "g_resp",   &s_cfg.ieee154_respond);
     load_bool  (h, "thr_en",   &s_cfg.thread_enabled);
 
     load_bool  (h, "wifi_en",  &s_cfg.wifi_enabled);
@@ -169,12 +177,17 @@ static void config_load_keys(nvs_handle_t h)
     load_bool(h, "alrt_en", &s_cfg.alert_enabled);
     n = sizeof(s_cfg.alert_webhook);
     nvs_get_str(h, "alrt_url", s_cfg.alert_webhook, &n);
+    n = sizeof(s_cfg.sta_ssid);
+    nvs_get_str(h, "sta_ssid", s_cfg.sta_ssid, &n);
+    n = sizeof(s_cfg.sta_pass);
+    nvs_get_str(h, "sta_pass", s_cfg.sta_pass, &n);
     load_bool(h, "sent_en", &s_cfg.sentinel_enabled);
     load_bool(h, "s3_tx",   &s_cfg.s3_ism_tx_enabled);
     load_bool(h, "air_adp", &s_cfg.airtime_adaptive);
     nvs_get_u8(h, "posture", &s_cfg.posture);
     nvs_get_u8(h, "lte_reg", &s_cfg.lte_region);
     load_bool(h, "ble_cmp",  &s_cfg.companion_ble_enabled);
+    nvs_get_u32(h, "ble_pin", &s_cfg.companion_pin);
     load_bool(h, "sentry",   &s_cfg.sentry_mode);
 }
 
@@ -192,9 +205,13 @@ void config_init(void)
 
     uint8_t ver;
     if (nvs_get_u8(h, CFG_KEY_VERSION, &ver) == ESP_OK) {
+        uint32_t pin;
+        bool have_pin = nvs_get_u32(h, "ble_pin", &pin) == ESP_OK;
         config_load_keys(h);
         nvs_close(h);
         config_sanitize(&s_cfg);
+        // Without this an updated device would have another PIN after every restart.
+        if (!have_pin) config_save();
         ESP_LOGI(TAG, "loaded config (per-key store, ver %u); SoftAP SSID='%s'", ver, s_cfg.softap_ssid);
         return;
     }
@@ -271,38 +288,43 @@ esp_err_t config_save(void)
     }
     s_cfg.version = AETHER_CFG_VERSION;
 
-    nvs_set_u8 (h, CFG_KEY_VERSION, AETHER_CFG_VERSION);
-    nvs_set_u8 (h, "ble_en",   s_cfg.ble_enabled);
-    nvs_set_u16(h, "ble_adv",  s_cfg.ble_adv_ms);
-    nvs_set_u8 (h, "ble_name", s_cfg.ble_name_prob);
-    nvs_set_u8 (h, "ble_mfg",  s_cfg.ble_mfg_prob);
-    nvs_set_u16(h, "ble_ref",  s_cfg.ble_refresh_ms);
-    nvs_set_u8 (h, "g_en",     s_cfg.ieee154_enabled);
-    nvs_set_u32(h, "g_mask",   s_cfg.ieee154_chan_mask);
-    nvs_set_u16(h, "g_beac",   s_cfg.ieee154_beacon_ms);
-    nvs_set_u8 (h, "g_resp",   s_cfg.ieee154_respond);
-    nvs_set_u8 (h, "thr_en",   s_cfg.thread_enabled);
-    nvs_set_u8 (h, "wifi_en",  s_cfg.wifi_enabled);
-    nvs_set_u16(h, "wifi_int", s_cfg.wifi_interval_ms);
-    nvs_set_u8 (h, "awdl_en",  s_cfg.awdl_enabled);
-    nvs_set_u8 (h, "prof_en",  s_cfg.profiles_enabled);
-    nvs_set_u8 (h, "swarm_en", s_cfg.swarm_enabled);
-    nvs_set_u8 (h, "det_en",   s_cfg.detect_enabled);
-    nvs_set_u8 (h, "jam_en",   s_cfg.jam_detect_enabled);
-    nvs_set_blob(h, "swarm_key", s_cfg.swarm_key, sizeof(s_cfg.swarm_key));
-    nvs_set_str(h, "ssid",     s_cfg.softap_ssid);
-    nvs_set_str(h, "pass",     s_cfg.softap_pass);
-    nvs_set_u8 (h, "alrt_en",  s_cfg.alert_enabled);
-    nvs_set_str(h, "alrt_url", s_cfg.alert_webhook);
-    nvs_set_u8 (h, "sent_en",  s_cfg.sentinel_enabled);
-    nvs_set_u8 (h, "s3_tx",    s_cfg.s3_ism_tx_enabled);
-    nvs_set_u8 (h, "air_adp",  s_cfg.airtime_adaptive);
-    nvs_set_u8 (h, "posture",  s_cfg.posture);
-    nvs_set_u8 (h, "lte_reg",  s_cfg.lte_region);
-    nvs_set_u8 (h, "ble_cmp",  s_cfg.companion_ble_enabled);
-    nvs_set_u8 (h, "sentry",   s_cfg.sentry_mode);
-
-    err = nvs_commit(h);
+    // A full store fails a write and still commits: keep the first error.
+#define KEEP(call) do { esp_err_t e_ = (call); if (err == ESP_OK) err = e_; } while (0)
+    KEEP(nvs_set_u8 (h, CFG_KEY_VERSION, AETHER_CFG_VERSION));
+    KEEP(nvs_set_u8 (h, "ble_en",   s_cfg.ble_enabled));
+    KEEP(nvs_set_u16(h, "ble_adv",  s_cfg.ble_adv_ms));
+    KEEP(nvs_set_u8 (h, "ble_name", s_cfg.ble_name_prob));
+    KEEP(nvs_set_u8 (h, "ble_mfg",  s_cfg.ble_mfg_prob));
+    KEEP(nvs_set_u16(h, "ble_ref",  s_cfg.ble_refresh_ms));
+    KEEP(nvs_set_u8 (h, "g_en",     s_cfg.ieee154_enabled));
+    KEEP(nvs_set_u32(h, "g_mask",   s_cfg.ieee154_chan_mask));
+    KEEP(nvs_set_u16(h, "g_beac",   s_cfg.ieee154_beacon_ms));
+    KEEP(nvs_set_u8 (h, "thr_en",   s_cfg.thread_enabled));
+    KEEP(nvs_set_u8 (h, "wifi_en",  s_cfg.wifi_enabled));
+    KEEP(nvs_set_u16(h, "wifi_int", s_cfg.wifi_interval_ms));
+    KEEP(nvs_set_u8 (h, "awdl_en",  s_cfg.awdl_enabled));
+    KEEP(nvs_set_u8 (h, "prof_en",  s_cfg.profiles_enabled));
+    KEEP(nvs_set_u8 (h, "swarm_en", s_cfg.swarm_enabled));
+    KEEP(nvs_set_u8 (h, "det_en",   s_cfg.detect_enabled));
+    KEEP(nvs_set_u8 (h, "jam_en",   s_cfg.jam_detect_enabled));
+    KEEP(nvs_set_blob(h, "swarm_key", s_cfg.swarm_key, sizeof(s_cfg.swarm_key)));
+    KEEP(nvs_set_str(h, "ssid",     s_cfg.softap_ssid));
+    KEEP(nvs_set_str(h, "pass",     s_cfg.softap_pass));
+    KEEP(nvs_set_u8 (h, "alrt_en",  s_cfg.alert_enabled));
+    KEEP(nvs_set_str(h, "alrt_url", s_cfg.alert_webhook));
+    KEEP(nvs_set_str(h, "sta_ssid", s_cfg.sta_ssid));
+    KEEP(nvs_set_str(h, "sta_pass", s_cfg.sta_pass));
+    KEEP(nvs_set_u8 (h, "sent_en",  s_cfg.sentinel_enabled));
+    KEEP(nvs_set_u8 (h, "s3_tx",    s_cfg.s3_ism_tx_enabled));
+    KEEP(nvs_set_u8 (h, "air_adp",  s_cfg.airtime_adaptive));
+    KEEP(nvs_set_u8 (h, "posture",  s_cfg.posture));
+    KEEP(nvs_set_u8 (h, "lte_reg",  s_cfg.lte_region));
+    KEEP(nvs_set_u8 (h, "ble_cmp",  s_cfg.companion_ble_enabled));
+    KEEP(nvs_set_u32(h, "ble_pin",  s_cfg.companion_pin));
+    KEEP(nvs_set_u8 (h, "sentry",   s_cfg.sentry_mode));
+#undef KEEP
+    esp_err_t committed = nvs_commit(h);
+    if (err == ESP_OK) err = committed;
     nvs_close(h);
     return err;
 }

@@ -40,59 +40,40 @@ int main(void)
     assert(!sdr_tx_is_selftest_rid((const uint8_t *)"\x02\x01\x06", 3));
 
     // 4. BLE 1M GFSK + synthetic CFO round-trip directly into cfo_core!
-    enum { MAX_BLE = 2048 };
-    int16_t *iq = (int16_t *)malloc((size_t)MAX_BLE * 2u * sizeof(int16_t));
-    assert(iq != NULL);
+    // The builder's samples sit in a silent 4 MS/s window: the receiver takes its noise floor from it.
+    enum { WIN = 2048, LEAD = 600 };
+    static int16_t iq[WIN * 2];
+    cfo_work_t *work = malloc(cfo_work_size());
+    assert(work != NULL);
 
     uint8_t decoy_ad[24];
     size_t decoy_len = sdr_tx_fill_cfo_decoy_ad(0x004Cu, 0xDEADBEEFu, decoy_ad);
     uint8_t mac[6] = { 0xC6, 0x0A, 0xE7, 0x10, 0x00, 0x15 };
-    int32_t target_cfo = 12500;
 
     sdr_ble_adv_cfg_t cfg = {
         .channel = 37,
         .ad      = decoy_ad,
         .ad_len  = decoy_len,
-        .cfo_hz  = target_cfo,
-        .fs_hz   = 1000000u,
+        .cfo_hz  = 12500,
+        .fs_hz   = CFO_FS_HZ,
         .amp     = 380,
     };
     memcpy(cfg.mac, mac, 6);
 
-    size_t nsamp = 0;
-    assert(sdr_tx_build_ble_adv_iq(&cfg, iq, MAX_BLE, &nsamp));
-    assert(nsamp > 120 && nsamp < MAX_BLE);
+    for (int i = 0; i < 2; i++) {       // ch 37 with a positive offset, then ch 39 with a negative one
+        cfg.channel = i ? 39 : 37;
+        cfg.cfo_hz  = i ? -14000 : 12500;
+        size_t nsamp = 0;
+        memset(iq, 0, sizeof(iq));
+        assert(sdr_tx_build_ble_adv_iq(&cfg, iq + 2 * LEAD, WIN - LEAD, &nsamp));
+        cfo_hit_t hit;
+        assert(cfo_scan_ble(iq, WIN, cfg.channel, &hit, 1, work) == 1);
+        assert(hit.crc_ok && memcmp(hit.mac, mac, 6) == 0);
+        assert(abs(hit.cfo_hz - cfg.cfo_hz) < 500);
+    }
+    free(work);
 
-    uint8_t rx_mac[6] = {0};
-    int32_t rx_cfo = 0;
-    int8_t  rx_rssi = -120;
-    assert(cfo_estimate_ble_adv(iq, nsamp, 1000000u, 37, 0, rx_mac, &rx_cfo, &rx_rssi));
-    assert(memcmp(rx_mac, mac, 6) == 0);
-    assert(abs(rx_cfo - target_cfo) < 2500);
-
-    // Negative CFO test on channel 39
-    cfg.channel = 39;
-    cfg.cfo_hz  = -14000;
-    assert(sdr_tx_build_ble_adv_iq(&cfg, iq, MAX_BLE, &nsamp));
-    assert(cfo_estimate_ble_adv(iq, nsamp, 1000000u, 39, 0, rx_mac, &rx_cfo, &rx_rssi));
-    assert(memcmp(rx_mac, mac, 6) == 0);
-    assert(abs(rx_cfo - (-14000)) < 2500);
-    free(iq);
-
-    // 5. CSS alert modulator & decoder round-trip at 16 MS/s
-    enum { MAX_CSS = 16384 };
-    int16_t *css_iq = (int16_t *)malloc((size_t)MAX_CSS * 2u * sizeof(int16_t));
-    assert(css_iq != NULL);
-    size_t css_n = 0;
-    assert(sdr_tx_build_css_alert_iq(0x5u, 0xAu, 0xCAFEu, 16000000u, css_iq, MAX_CSS, &css_n));
-    assert(css_n > 0);
-    uint8_t dk = 0, ds = 0;
-    uint16_t dc = 0;
-    assert(sdr_tx_decode_css_alert_iq(css_iq, css_n, 16000000u, &dk, &ds, &dc));
-    assert(dk == 0x5u && ds == 0xAu && dc == 0xCAFEu);
-    free(css_iq);
-
-    // 6. Bistatic RF sense motion detection state machine
+    // 5. Bistatic RF sense motion detection state machine
     bistatic_state_t bs;
     bistatic_snap_t snap;
     bistatic_init(&bs);
@@ -104,6 +85,22 @@ int main(void)
     bistatic_on_rx(&bs, 2, -57, 1100); // 7 dB drop -> motion!
     bistatic_get_snapshot(&bs, &snap);
     assert(snap.motion_detected && snap.delta_db_x10 == -70);
+
+    // TX permission: silence unless a fresh POSTURE from the C6 says otherwise.
+    s3_tx_perm_t p = {0};
+    assert(!s3_tx_permitted(NULL, 0, false) && !s3_tx_permitted(NULL, 0, true));
+    assert(!s3_tx_permitted(&p, 0, false) && !s3_tx_permitted(&p, 0, true));   // never heard the C6
+    p = (s3_tx_perm_t){ .valid = true, .posture = 2, .allow_tx = true, .ism_tx_en = true, .rx_ms = 1000 };
+    assert(s3_tx_permitted(&p, 11000, false));
+    assert(!s3_tx_permitted(&p, 11001, false) && !s3_tx_permitted(&p, 11001, true)); // link lost
+    p.rx_ms = 0xFFFFFF00u; assert(s3_tx_permitted(&p, 0x100u, false));               // counter wrap
+    p.rx_ms = 1000; p.posture = 0;
+    assert(!s3_tx_permitted(&p, 1000, false) && !s3_tx_permitted(&p, 1000, true));   // Silent
+    p.posture = 4;
+    assert(!s3_tx_permitted(&p, 1000, false) && !s3_tx_permitted(&p, 1000, true));   // unknown value
+    p.posture = 1; p.allow_tx = false;
+    assert(!s3_tx_permitted(&p, 1000, false) && s3_tx_permitted(&p, 1000, true));
+    p.ism_tx_en = false; assert(!s3_tx_permitted(&p, 1000, true));
 
     printf("OK\n");
     return 0;

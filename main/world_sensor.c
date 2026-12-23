@@ -9,8 +9,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+#include "config.h"
 #include "events.h"
 #include "remote_alert.h"
+#include "alert_core.h"   // alert_clean_text, alert_ssid_same
 #include "swarm.h"
 
 static const char *TAG = "aether-world";
@@ -20,6 +22,9 @@ static drone_state_t     s_drones;
 static tech_state_t      s_tech;
 static bool              s_frozen = false;
 static uint32_t          s_frozen_ms = 0;
+
+static portMUX_TYPE s_net_mux = portMUX_INITIALIZER_UNLOCKED;
+static struct { char ssid[33]; uint8_t bssid[6]; uint8_t channel; uint32_t ms; } s_net;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -31,6 +36,38 @@ void world_sensor_set_frozen(bool frozen)
         s_frozen = frozen;
         xSemaphoreGive(s_lock);
     }
+}
+
+// Runs in the Wi-Fi task. An open access point with the right name is never joined, so it is not noted
+// either: it must not replace the real one.
+static void note_alert_net(const uint8_t bssid[6], uint8_t heard_on, bool encrypted,
+                           const char *ssid, size_t ssid_len, const uint8_t *ies, size_t ies_len)
+{
+    const char *want = config_get()->sta_ssid;
+    if (!want[0] || !encrypted || !ssid || ssid_len > 32 || memchr(ssid, 0, ssid_len) ||
+        !alert_ssid_same(want, ssid, ssid_len)) return;
+    uint8_t channel = alert_beacon_channel(ies, ies_len, heard_on);
+    if (!channel) return;
+    uint32_t t = now_ms();
+    taskENTER_CRITICAL(&s_net_mux);
+    memcpy(s_net.ssid, ssid, ssid_len);
+    s_net.ssid[ssid_len] = '\0';
+    memcpy(s_net.bssid, bssid, 6);
+    s_net.channel = channel;
+    s_net.ms = t;
+    taskEXIT_CRITICAL(&s_net_mux);
+}
+
+bool world_sensor_alert_net(uint8_t bssid[6], uint8_t *channel, uint32_t *heard_ms, char ssid[33])
+{
+    taskENTER_CRITICAL(&s_net_mux);
+    bool heard = s_net.ssid[0] && alert_ssid_same(config_get()->sta_ssid, s_net.ssid, strlen(s_net.ssid));
+    if (ssid) memcpy(ssid, s_net.ssid, sizeof(s_net.ssid));
+    memcpy(bssid, s_net.bssid, 6);
+    *channel = s_net.channel;
+    *heard_ms = s_net.ms;
+    taskEXIT_CRITICAL(&s_net_mux);
+    return heard;
 }
 
 void world_sensor_start(void)
@@ -87,6 +124,8 @@ void world_sensor_on_wifi_beacon(const uint8_t bssid[6], int8_t rssi,
     char label[24] = "WiFi-Drone";
     char evil_ssid[33] = {0};
 
+    note_alert_net(bssid, channel, encrypted, ssid, ssid_len, ies, ies_len);
+
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
         uint32_t t = now_ms();
         tech_classify_wifi_beacon_ex(&s_tech, bssid, rssi, channel, encrypted,
@@ -110,6 +149,10 @@ void world_sensor_on_wifi_beacon(const uint8_t bssid[6], int8_t rssi,
         }
         xSemaphoreGive(s_lock);
     }
+
+    // SSIDs from the air: no control characters into the serial log, the event log or an alert.
+    alert_clean_text(evil_ssid);
+    alert_clean_text(label);
 
     if (evil_raised) {
         ESP_LOGW(TAG, "Evil-Twin AP detected: '%s' ch=%u rssi=%d", evil_ssid, channel, rssi);
@@ -153,6 +196,8 @@ void world_sensor_on_wifi_action(const uint8_t src[6], int8_t rssi,
         }
         xSemaphoreGive(s_lock);
     }
+
+    alert_clean_text(label);
 
     if (new_drone) {
         events_record_drone(DRONE_SRC_WIFI_NAN, rssi, drone_freq);

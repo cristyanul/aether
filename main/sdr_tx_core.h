@@ -1,4 +1,4 @@
-// sdr_tx_core.h — Pure-C 2.4 GHz ISM waveform synthesizer, CSS modem & bistatic RF sense.
+// sdr_tx_core.h — Pure-C 2.4 GHz ISM waveform synthesizer & bistatic RF sense.
 //
 // Zero FreeRTOS / esp_* dependencies so it compiles and tests on host, C6, and S3.
 // All frequencies are strictly gated to the unlicensed 2.4 GHz ISM band (2402..2480 MHz).
@@ -24,21 +24,25 @@ extern "C" {
 #define SDR_BISTATIC_MAGIC0     'A'
 #define SDR_BISTATIC_MAGIC1     'S'
 
-// CSS (LoRa-like Chirp Spread Spectrum) parameters for 2.4 GHz ISM alerts.
-#define SDR_CSS_BW_HZ           1600000u
-#define SDR_CSS_SF              6u
-#define SDR_CSS_CHIPS           (1u << SDR_CSS_SF)  // 64 chips/symbol (40 us/symbol)
-#define SDR_CSS_PREAMBLE_SYMS   4u
-#define SDR_CSS_SYNC_SYMS       2u
-#define SDR_CSS_DATA_SYMS       6u                  // 36 bits: 4 kind + 4 sev + 16 code + 12 CRC
-#define SDR_CSS_TOTAL_SYMS      (SDR_CSS_PREAMBLE_SYMS + SDR_CSS_SYNC_SYMS + SDR_CSS_DATA_SYMS)
-#define SDR_CSS_CENTER_MHZ      2450u
-
-// TX event kinds for $TX,<kind>,<mhz>,<gain>,<cfo_hz>
+// TX event kinds for $TX,<kind>,<mhz>,<gain>,<cfo_hz>[,<mac>] (kind 5 is in sentinel_proto.h)
 #define SDR_TX_KIND_CFO_DECOY   1u
-#define SDR_TX_KIND_CSS_ALERT   2u
 #define SDR_TX_KIND_BISTATIC    3u
 #define SDR_TX_KIND_SELFTEST    4u
+
+// A POSTURE command older than this is stale: the S3 treats the C6 link as lost.
+#define S3_TX_PERM_TTL_MS 10000u
+
+// What the C6 last told the S3 about transmitting. All zero means "never heard".
+typedef struct {
+    bool     valid;       // at least one POSTURE command arrived
+    uint8_t  posture;     // aether_posture_t value
+    bool     allow_tx;    // automatic decoys allowed right now
+    bool     ism_tx_en;   // user's S3 transmit switch
+    uint32_t rx_ms;       // when the last POSTURE command arrived
+} s3_tx_perm_t;
+
+// manual: a test the user started from the web UI. Never permitted in Silent posture.
+bool s3_tx_permitted(const s3_tx_perm_t *p, uint32_t now_ms, bool manual);
 
 // True iff mhz lies strictly inside the 2.4 GHz ISM band (2402..2480 MHz).
 bool     sdr_tx_ism_freq_valid(uint32_t mhz);
@@ -68,16 +72,6 @@ bool   sdr_tx_parse_bistatic_ad(const uint8_t *ad, size_t ad_len,
                                 uint16_t *seq, uint8_t *gain, uint8_t *flags);
 size_t sdr_tx_fill_selftest_rid_ad(uint16_t seq, uint8_t out[31]);
 bool   sdr_tx_is_selftest_rid(const uint8_t *ad, size_t ad_len);
-
-// 2.4 GHz ISM Chirp Spread Spectrum (CSS) alert modulator & demodulator.
-// Encodes 4-bit kind, 4-bit severity, 16-bit code + CRC-12 across 6 SF6 symbols.
-bool sdr_tx_build_css_alert_iq(uint8_t kind, uint8_t severity, uint16_t code,
-                               uint32_t fs_hz,
-                               int16_t *iq_out, size_t max_samples, size_t *out_samples);
-
-bool sdr_tx_decode_css_alert_iq(const int16_t *iq_in, size_t nsamples,
-                                uint32_t fs_hz,
-                                uint8_t *kind, uint8_t *severity, uint16_t *code);
 
 // Bistatic RF sensing (S3 pilot TX -> C6 RX RSSI channel sounding).
 typedef struct {
