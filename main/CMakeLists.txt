@@ -16,6 +16,7 @@ idf_component_register(
         "web_core.c"
         "swarm.c"
         "detect_core.c"
+        "place_core.c"
         "detector.c"
         "jam_core.c"
         "jam_detect.c"

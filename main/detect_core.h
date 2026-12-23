@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include "place_core.h"   // place_t
 
 #ifdef __cplusplus
 extern "C" {
@@ -160,6 +161,7 @@ typedef struct {
 
     // External macro-location movement hint (e.g. LTE serving-cell handover from S3).
     bool      macro_move_hint;
+    uint8_t   place;          // place_t, for the scene that ends next
 } dc_state_t;
 
 void      dc_init(dc_state_t *s);
@@ -219,6 +221,10 @@ void dc_ingest_peer(dc_state_t *s, const uint8_t id[6], uint8_t kind,
 // Hint from an external macro-location anchor (LTE cell handover) that physical
 // movement occurred; forces scene_change=true on the next dc_scene_tick().
 void dc_hint_macro_move(dc_state_t *s);
+
+// What the access points say about the scene that ends next. PLACE_SAME: devices came and went, but we did not
+// move, so nothing followed us. PLACE_NEW counts as movement, like the hint above, which outweighs PLACE_SAME.
+void dc_hint_place(dc_state_t *s, place_t place);
 
 // Attach a Carrier Frequency Offset measurement (from the S3 SDR Sentinel) to a
 // device. A new device and one that just went silent are linked as one device

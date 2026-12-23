@@ -236,7 +236,10 @@ static void apply(replay_t *p, const walk_rec_t *r)
     switch (r->type) {
     case WALK_SIGHTING: sighting(p, &r->d.sight, t); break;
     case WALK_CFO:      cfo(p, r); break;
-    case WALK_SCENE:    if (!p->opt.scene_ms) dc_scene_tick(&p->det, t); break;
+    case WALK_SCENE:
+        dc_hint_place(&p->det, (place_t)r->d.place);   // with a scene length of our own: for our next scene
+        if (!p->opt.scene_ms) dc_scene_tick(&p->det, t);
+        break;
     case WALK_PEER:
         dc_ingest_peer(&p->det, r->d.sight.id, r->d.sight.tracker_kind, r->d.sight.fp, r->d.sight.rssi, t);
         break;
@@ -287,6 +290,7 @@ static bool in_range(const walk_rec_t *r)
     case WALK_PEER:
         return (unsigned)r->d.sight.radio <= DC_RADIO_WIFI && r->d.sight.tracker_kind < DC_TRK_COUNT;
     case WALK_CFO:       return r->d.cfo.radio <= DC_RADIO_WIFI;
+    case WALK_SCENE:     return r->d.place <= PLACE_NEW;
     // The core multiplies it by 244; a real correction is a few tens of thousands.
     case WALK_SHIFT:     return r->d.shift_ppb >= -1000000 && r->d.shift_ppb <= 1000000;
     case WALK_LTE:       return r->d.lte.op <= WALK_LTE_REBOOT && r->d.lte.left_ms <= DAY_MS && r->d.lte.max_ms <= DAY_MS;

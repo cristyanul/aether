@@ -45,6 +45,7 @@ static void rx_cb(void *buf, wifi_promiscuous_pkt_type_t type)
     }
 
     // Passive World-of-Tech & Drone/RemoteID/Evil-Twin beacon & probe-resp sensing (always on).
+    if (f[0] == 0x80) detector_report_ap(&f[16], p->rx_ctrl.rssi);
     if ((f[0] == 0x80 || f[0] == 0x50) && p->rx_ctrl.sig_len >= 36 + 4) {
         const uint8_t *bssid = &f[16];
         uint16_t cap = (uint16_t)f[34] | ((uint16_t)f[35] << 8);

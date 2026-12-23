@@ -285,9 +285,10 @@ static void count_scene(uint8_t *survived, bool prev, bool curr)
     }
 }
 
-// Close a scene window: compare the "close" set now vs the previous scene. If
-// the set turned over substantially (low Jaccard), treat it as movement and
-// credit devices present in both scenes with a survived transition.
+// Close a scene window. Where the access points around tell whether we moved, they
+// decide. Otherwise compare the "close" set now vs the previous scene: if it turned
+// over substantially (low Jaccard), treat it as movement. Movement credits devices
+// present in both scenes with a survived transition.
 void dc_scene_tick(dc_state_t *s, uint32_t now_ms)
 {
     // Drag an ended window along, or it reads as open again 2^31 ms later.
@@ -305,6 +306,9 @@ void dc_scene_tick(dc_state_t *s, uint32_t now_ms)
     // jaccard% = both/union*100; guard the first tick (prev==0 -> baseline only)
     bool scene_change = (prev > 0) && (uni > 0) &&
                         ((both * 100 / uni) < s->jaccard_pct);
+    if (s->place == PLACE_SAME) scene_change = false;
+    if (s->place == PLACE_NEW)  scene_change = prev > 0;
+    s->place = PLACE_UNKNOWN;
     if (s->macro_move_hint) {
         if (prev > 0) scene_change = true;
         s->macro_move_hint = false;
@@ -629,6 +633,11 @@ int dc_kind_alerts(const dc_state_t *s, dc_kind_alert_t *out, int max)
 void dc_hint_macro_move(dc_state_t *s)
 {
     if (s) s->macro_move_hint = true;
+}
+
+void dc_hint_place(dc_state_t *s, place_t place)
+{
+    if (s->place != PLACE_NEW) s->place = (uint8_t)place;
 }
 
 void dc_shift_cfo(dc_state_t *s, int32_t delta_ppb)

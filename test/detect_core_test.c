@@ -387,6 +387,37 @@ static void test_macro_move_hint_forces_scene_change(void) {
     CHECK(dc_find(&s, a.id)->scenes_survived == 1);
 }
 
+// Guests come and go around a neighbour who stays: `place` says whether we moved meanwhile.
+static int followers_in(place_t place) {
+    dc_state_t s; dc_init(&s);
+    for (int i = 0; i < 8; i++) {
+        uint32_t t = 1000u * (uint32_t)(i + 1);
+        dc_sighting_t stays = mk(1, -50, DC_RADIO_WIFI), tag = mk_fm(1, -50), c = mk((uint8_t)(10 + 3 * i), -50, DC_RADIO_WIFI);
+        dc_ingest(&s, &stays, t);
+        dc_ingest(&s, &tag, t);
+        for (int k = 0; k < 3; k++, c.id[5]++) dc_ingest(&s, &c, t);
+        dc_hint_place(&s, place);
+        dc_scene_tick(&s, t + 900);
+        dc_score(&s, t + 900);
+    }
+    return (int)dc_threat_count(&s);
+}
+
+static void test_place(void) {
+    CHECK(followers_in(PLACE_UNKNOWN) == 2);
+    CHECK(followers_in(PLACE_NEW) == 2);
+    CHECK(followers_in(PLACE_SAME) == 0);
+    // The verdict holds for one scene, and a cell-tower move outweighs it.
+    dc_state_t s; dc_init(&s);
+    dc_sighting_t a = mk(1, -50, DC_RADIO_WIFI);
+    for (int i = 1; i <= 3; i++) {
+        dc_ingest(&s, &a, 1000u * (uint32_t)i);
+        if (i == 2) { dc_hint_macro_move(&s); dc_hint_place(&s, PLACE_SAME); }
+        dc_scene_tick(&s, 1000u * (uint32_t)i + 900);
+    }
+    CHECK(dc_find(&s, a.id)->scenes_survived == 1 && s.place == PLACE_UNKNOWN);
+}
+
 static void test_cfo_relinks_rotated_mac(void) {
     dc_state_t s; dc_init(&s);
     dc_sighting_t old_dev = mk(0x10, -55, DC_RADIO_WIFI);
@@ -1721,6 +1752,7 @@ int main(void) {
     test_separated_tracker_flags_despite_baseline();
     test_nonseparated_at_baseline_not_flagged();
     test_macro_move_hint_forces_scene_change();
+    test_place();
     test_cfo_relinks_rotated_mac();
     test_cfo_frame_finds_ble_device();
     test_learning_window_storage();

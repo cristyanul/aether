@@ -18,6 +18,7 @@
 #include "alert_core.h"   // ALERT_BEACON_AGE_MS
 #include "config.h"
 #include "decoys_wifi.h"
+#include "detector.h"
 #include "jam_detect.h"
 #include "swarm.h"
 #include "world_sensor.h"
@@ -123,6 +124,7 @@ static void teardown(void)
     esp_wifi_set_promiscuous(s_promiscuous);
     decoys_wifi_set_paused(false);
     jam_detect_set_paused(false);
+    detector_wifi_busy();   // the scene in which it ends, too
 }
 
 // Takes the radio and starts joining. Mutex held; on false the radio is as before.
@@ -163,6 +165,7 @@ static bool join(void)
     private_mac(s_mac, cfg.sta_ssid, mac);
 
     s_tried = true;
+    detector_wifi_busy();
     jam_detect_set_paused(true);
     decoys_wifi_set_paused(true);
     esp_wifi_set_promiscuous(false);

@@ -132,6 +132,24 @@ static void journal_save(void)
     }
 }
 
+// The access points around. Its own lock: beacons come from the Wi-Fi task, which must not wait for s_lock.
+static place_state_t s_place;
+static portMUX_TYPE  s_place_mux = portMUX_INITIALIZER_UNLOCKED;
+
+void detector_report_ap(const uint8_t bssid[6], int8_t rssi)
+{
+    taskENTER_CRITICAL(&s_place_mux);
+    place_heard(&s_place, bssid, rssi);
+    taskEXIT_CRITICAL(&s_place_mux);
+}
+
+void detector_wifi_busy(void)
+{
+    taskENTER_CRITICAL(&s_place_mux);
+    place_spoil(&s_place);
+    taskEXIT_CRITICAL(&s_place_mux);
+}
+
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
 // The walk recording gets what the core got, with the core's time. Called under s_lock, right after.
@@ -313,6 +331,7 @@ static void detector_task(void *arg)
         bool got = (xQueueReceive(s_queue, &sg, pdMS_TO_TICKS(1000)) == pdTRUE);
         if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) continue;
         uint32_t t = now_ms();
+        if (s_paused) detector_wifi_busy();
         if (s_paused) s_state.safe_until_ms = window_held(s_state.safe_until_ms, last_ms, t);
         last_ms = t;
         uint32_t walk = walk_store_session();
@@ -338,8 +357,14 @@ static void detector_task(void *arg)
 
         bool scene_due = dc_due_scene(&s_state, t);
         if (scene_due) {
+            taskENTER_CRITICAL(&s_place_mux);
+            place_t place = place_judge(&s_place);
+            place_next(&s_place, place == PLACE_NEW || s_state.macro_move_hint);
+            taskEXIT_CRITICAL(&s_place_mux);
+            dc_hint_place(&s_state, place);
             dc_scene_tick(&s_state, t);
-            walk_mark(WALK_SCENE, t);
+            walk_rec_t r = { .type = WALK_SCENE, .t_ms = t, .d.place = (uint8_t)place };
+            walk_store_put(&r);
         }
         dc_score(&s_state, t);
 

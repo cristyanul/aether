@@ -168,6 +168,8 @@ static bool body(io_t *c, walk_rec_t *r)
         return true;
     }
     case WALK_SCENE:
+        io8(c, &r->d.place);
+        return true;
     case WALK_MOVE:
     case WALK_TIME:   // its time is all it says
         return true;

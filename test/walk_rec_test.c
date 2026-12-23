@@ -48,7 +48,8 @@ static int one_of_each(walk_rec_t *r)
     p = NEW(WALK_JAM_DIFF);
     p->d.jam.mask = 1 | 8 | 32; p->d.jam.tick = true; p->d.jam.wifi.good_frames = 9;
     p->d.jam.wifi.sniffing = true; p->d.jam.ed.energy = -55; p->d.jam.ed.ed_valid = 1;
-    NEW(WALK_SCENE);
+    p = NEW(WALK_SCENE);
+    p->d.place = PLACE_NEW;
     NEW(WALK_MOVE);
     p = NEW(WALK_SHIFT);
     p->d.shift_ppb = -4000;
@@ -398,6 +399,8 @@ static void dev_judge(uint32_t t)
     }
 }
 
+static bool places;   // the access points have a say: now that we moved, now that we did not
+
 static void sight(uint32_t t, uint32_t who, int rssi, uint8_t tracker, uint8_t rotating)
 {
     dc_sighting_t s = { .radio = DC_RADIO_BLE, .rssi = (int8_t)rssi, .channel = 37, .tracker_kind = tracker,
@@ -407,8 +410,11 @@ static void sight(uint32_t t, uint32_t who, int rssi, uint8_t tracker, uint8_t r
     dc_ingest(&det, &s, t);
     put(&(walk_rec_t){ .type = WALK_SIGHTING, .t_ms = t, .d.sight = s });
     if (dc_due_scene(&det, t)) {
+        uint32_t n = t / 45000u % 6;
+        place_t place = !places ? PLACE_UNKNOWN : n == 5 ? PLACE_SAME : n == 3 ? PLACE_NEW : PLACE_UNKNOWN;
+        dc_hint_place(&det, place);
         dc_scene_tick(&det, t);
-        put(&(walk_rec_t){ .type = WALK_SCENE, .t_ms = t });
+        put(&(walk_rec_t){ .type = WALK_SCENE, .t_ms = t, .d.place = (uint8_t)place });
     }
     dev_judge(t);
 }
@@ -701,7 +707,9 @@ static void test_walk(void)
 static void test_everything(void)
 {
     boot();
+    places = true;
     walk(20, true);
+    places = false;
     rec_close();
     replay(file_len, &(replay_opt_t){ 0 });
     same_events();
