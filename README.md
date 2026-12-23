@@ -179,7 +179,7 @@ A recording lets you check the detection thresholds on a computer, with what you
 1. On the page, press "Record next walk", then close the page. Recording starts a few seconds later.
 2. Walk. Press BOOT when you are done: opening the page ends the recording. The page says how long a recording can be.
 3. Press "Download recording".
-4. On a computer with a C compiler, in this repository: `tools/replay.sh aether-walk.bin`. It prints what the detection decided and when. Try other thresholds with `--persist N` (moves a follower must stay through, default 3), `--close DBM` (signal level that counts as close, default -70) and `--scene MS` (length of one time window, default 45000).
+4. On a computer with a C compiler, in this repository: `tools/replay.sh aether-walk.bin`. It prints what the detection decided and when. Try other thresholds with `--persist N` (moves a follower must stay through, default 3), `--close DBM` (signal level that counts as close, default -70) and `--scene MS` (length of one time window, default 45000). A replay shows only the links between changing addresses that the device made on the walk. Other link thresholds cannot be tried in a replay.
 
 Device addresses in the file are scrambled. **The file contains cell tower numbers, which show where you were. It also contains the towers of the place where you last pressed I'm safe, usually your home. Crystal offsets are stored in clear and can partly identify a device across recordings. Never attach the file to a public issue.**
 

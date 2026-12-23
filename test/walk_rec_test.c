@@ -710,6 +710,63 @@ static void test_everything(void)
     assert(count(direct, ndirect, RP_JAM) == 2);
 }
 
+// Records that check out and hold the far ends of every number: none may trip anything on the way to a core.
+static void test_extremes(void)
+{
+    static const walk_rec_t r[] = {
+        { .type = WALK_BLOCK, .t_ms = 0x7FFFFFFFu },
+        { .type = WALK_SIGHTING, .t_ms = 0x7FFFFFFFu, .num = 0,
+          .d.sight = { .id = { 1 }, .rssi = -128, .channel = 255, .fp = 0xFFFF } },
+        { .type = WALK_CFO, .t_ms = 0x7FFFFFFFu, .num = 0, .d.cfo = { .cfo_hz = 8388607, .sigma_hz = 65535 } },
+        { .type = WALK_SHIFT, .t_ms = 0x7FFFFFFFu, .d.shift_ppb = INT32_MAX },
+        { .type = WALK_SHIFT, .t_ms = 0x7FFFFFFFu, .d.shift_ppb = INT32_MIN },
+        { .type = WALK_SIGHTING, .t_ms = 0x7FFFFFFFu, .num = 511,
+          .d.sight = { .id = { 2 }, .rssi = 127, .tracker_kind = 255, .radio = (dc_radio_t)255 } },
+        { .type = WALK_CELL, .t_ms = 0x7FFFFFFFu,
+          .d.cell = { 65535, 255, 65535, UINT32_MAX, 65535, UINT32_MAX, INT16_MIN, INT16_MAX, 255 } },
+        { .type = WALK_CELL, .t_ms = 0x7FFFFFFFu,
+          .d.cell = { 65535, 255, 65535, UINT32_MAX, 65535, UINT32_MAX, INT16_MAX, INT16_MIN, 255 } },
+        { .type = WALK_SCAN_END, .t_ms = 0x7FFFFFFFu, .d.scan = { 65535, 65535, true } },
+        { .type = WALK_START_JAM, .t_ms = 0x7FFFFFFFu,
+          .d.jstart = { .base_frames = UINT32_MAX, .base_secs = UINT32_MAX, .sdr_floor = -128, .sdr_set = true } },
+        { .type = WALK_JAM, .t_ms = 0x7FFFFFFFu,
+          .d.jam = { .kind = WALK_JAM_C6, .tick = true, .wifi = { 65535, 65535, 255, true, true },
+                     .ed = { 255, 127, 255, 65535, 65535 } } },
+        { .type = WALK_JAM, .t_ms = 0x7FFFFFFFu, .d.jam = { .kind = WALK_JAM_SWEEP, .sdr = { 2440, 127, -128, true } } },
+        { .type = WALK_TIME, .t_ms = 0xFFFFFFFFu },                 // as far after the first as 32 bits say
+        { .type = WALK_SCENE, .t_ms = 0xFFFFFFFFu },
+        { .type = WALK_TIME, .t_ms = 0x00000000u },                 // and as far before it
+        { .type = WALK_SCENE, .t_ms = 0x00000000u },
+    };
+    static uint8_t buf[512];
+    size_t n = WALK_HEADER_LEN;
+    memcpy(buf, WALK_MAGIC "\0\0\0\0", n);
+    uint32_t base = 0;
+    for (size_t i = 0; i < sizeof(r) / sizeof(r[0]); i++) {
+        size_t k = walk_encode(&r[i], base, buf + n, sizeof(buf) - n);
+        assert(k);
+        n += k;
+        if (r[i].type == WALK_BLOCK || r[i].type == WALK_TIME) base = r[i].t_ms;
+    }
+    replay_sum_t sum;
+    nreplayed = 0;
+    assert(replay_run(buf, n, &(replay_opt_t){ 0 }, sink, NULL, &sum));
+    assert(!sum.damaged && !sum.cut && sum.duration_ms > 0);
+    assert(replay_run(buf, n, &(replay_opt_t){ .persist = 255, .close_dbm = -127, .scene_ms = 1000 }, sink, NULL, &sum));
+
+    // Each shift in range, a thousand of them in a row.
+    rec_open(8);
+    pack_one(1000, 1, -50, 0, 0);
+    walk_rec_t c = { .type = WALK_CFO, .t_ms = 1001, .d.cfo = { .cfo_hz = 8388607, .sigma_hz = 40 } };
+    c.d.cfo.id[0] = 1;
+    walk_pack(&pack, &c);
+    for (int i = 0; i < 1000; i++) {
+        walk_pack(&pack, &(walk_rec_t){ .type = WALK_SHIFT, .t_ms = 1002, .d.shift_ppb = 1000000 });
+    }
+    rec_close();
+    replay(file_len, &(replay_opt_t){ 0 });
+}
+
 // Two addresses of one radio change, on the air together for `together` seconds, with a noisy level. The
 // device links on some runs; a replay must not link on any other.
 static void test_links(void)
@@ -747,18 +804,18 @@ static void test_links(void)
     }
 }
 
-// Strangers around: `n` of them at a time, each for a minute, and one follower.
-static void crowd(uint32_t n, uint32_t minutes)
+// Strangers around: `n` of them at a time, each for `stay` seconds, and one follower.
+static void crowd(uint32_t n, uint32_t stay, uint32_t minutes, uint32_t seed)
 {
-    rnd_state = 5;
+    rnd_state = seed;
     boot();
     for (uint32_t sec = 1; sec <= minutes * 60; sec++) {
         uint32_t t = T0 + sec * 1000u;
         jam_second(t, 12 + (int)(rnd() % 4), 0, -100);
         for (uint32_t k = 0; k < n; k++) {
-            uint32_t who = 3000 + (sec + k * 60 / n) / 60 * n + k;
+            uint32_t who = 3000 + (sec + k * stay / n) / stay * n + k;
             int level = -60 - (int)(who * 7 % 30) + (int)(rnd() % 7) - 3;
-            sight(t + 1 + k * 3, who, level, DC_TRK_NONE, 1);
+            sight(t + 1 + k * 8, who, level, DC_TRK_NONE, 1);
         }
         if (sec > 90) sight(t + 900, FOLLOWER, -58 + (int)(rnd() % 7) - 3, DC_TRK_NONE, 1);
     }
@@ -776,13 +833,26 @@ static uint32_t raised_at(const replay_ev_t *e, int n, uint32_t who)
 
 static void test_crowd(void)
 {
-    crowd(80, 8);
+    // Near the detector's 96 it forgets addresses all the time: the follower must not be one of them.
+    for (uint32_t n = 80; n <= 90; n += 10) {
+        for (uint32_t stay = 25; stay <= 60; stay += stay == 25 ? 15 : 20) {
+            for (uint32_t seed = 1; seed <= 5; seed++) {
+                crowd(n, stay, 5, seed);
+                replay_sum_t s = replay(file_len, &(replay_opt_t){ 0 });
+                bool d = raised_at(direct, ndirect, FOLLOWER), r = raised_at(replayed, nreplayed, FOLLOWER);
+                if (!d || !r) fprintf(stderr, "%u around, %u s each, seed %u: device %d replay %d\n", n, stay, seed, d, r);
+                assert(d && r && !s.damaged);
+            }
+        }
+    }
+
+    crowd(80, 60, 8, 5);
     replay_sum_t sum = replay(file_len, &(replay_opt_t){ 0 });
     uint32_t d = raised_at(direct, ndirect, FOLLOWER), r = raised_at(replayed, nreplayed, FOLLOWER);
     assert(d && r && d / 45000 == r / 45000 && !sum.crowded && !sum.damaged);
     printf("80 around: %.0f B/s\n", (double)file_len / (8 * 60));
 
-    crowd(250, 3);                                   // more than the detector's 96: size and reading only
+    crowd(250, 60, 3, 5);                            // more than the detector's 96: size and reading only
     sum = replay(file_len, &(replay_opt_t){ 0 });
     assert(sum.crowded && !sum.damaged && !sum.skipped && sum.used == file_len && !pack.dropped);
     printf("250 around: %.0f B/s\n", (double)file_len / (3 * 60));
@@ -796,6 +866,7 @@ int main(void)
     test_robust();
     test_walk();
     test_everything();
+    test_extremes();
     test_links();
     test_crowd();
     printf("OK\n");

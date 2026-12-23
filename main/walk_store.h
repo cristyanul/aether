@@ -21,7 +21,8 @@ void walk_store_put(const walk_rec_t *r);
 // Not 0 while recording, and another value for each recording: a core writes its start state when it changes.
 uint32_t walk_store_session(void);
 void walk_store_status(uint32_t *bytes, uint32_t *dropped, bool *armed, bool *running);
-const char *walk_store_end(void);  // why the last recording ended by itself: "", "full" or "error"
+// Why the last recording ended by itself, "full" or "error", or did not start, "memory"; else "".
+const char *walk_store_end(void);
 bool walk_store_delete(void);      // false while recording, or when the file stayed
 
 #ifdef __cplusplus

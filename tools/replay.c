@@ -26,6 +26,8 @@ typedef struct {
     uint8_t jam_band;
     uint16_t jam_secs;
     uint32_t expired_ms;
+    bool stays[DC_MAX_DEVICES];   // the address in this slot of the detector is heard again soon
+    bool crowded;
 } replay_t;
 
 static void emit(replay_t *p, uint8_t type, uint32_t t, const uint8_t *id, const uint8_t *old, int a, int b, int c)
@@ -70,10 +72,31 @@ static void judge(replay_t *p, uint32_t t)
     }
 }
 
+// A full detector forgets the address heard longest ago. Thinning makes one that is still around look up to
+// 9 s older than on the device, while one that has left keeps its exact last time, and would outlast it.
+// So an address that is heard again soon counts as heard now.
+static void take_in(replay_t *p, const dc_sighting_t *s, uint32_t t)
+{
+    dc_state_t *det = &p->det;
+    uint32_t was[DC_MAX_DEVICES];
+    for (int i = 0; i < det->ndev; i++) {
+        was[i] = det->dev[i].last_seen_ms;
+        if (p->stays[i]) det->dev[i].last_seen_ms = t;
+    }
+    dc_ingest(det, s, t);
+    int slot = (int)(dc_find(det, s->id) - det->dev);
+    p->crowded |= p->stays[slot];   // even one that is still around had to go
+    p->stays[slot] = false;
+    for (int i = 0; i < det->ndev; i++) {
+        if (i != slot) det->dev[i].last_seen_ms = was[i];
+    }
+}
+
 static void sighting(replay_t *p, const dc_sighting_t *s, uint32_t t)
 {
     bool fresh = !dc_find(&p->det, s->id);
-    dc_ingest(&p->det, s, t);
+    if (fresh && p->det.ndev == DC_MAX_DEVICES) take_in(p, s, t);
+    else dc_ingest(&p->det, s, t);
     for (int i = 0; fresh && i < p->nsession; i++) {
         if (memcmp(p->session[i].id, s->id, 6)) continue;
         dc_find(&p->det, s->id)->flags |= p->session[i].flags;
@@ -200,7 +223,14 @@ static void apply(replay_t *p, const walk_rec_t *r)
     case WALK_PEER:
         dc_ingest_peer(&p->det, r->d.sight.id, r->d.sight.tracker_kind, r->d.sight.fp, r->d.sight.rssi, t);
         break;
-    case WALK_SHIFT:    dc_shift_cfo(&p->det, r->d.shift_ppb); break;
+    case WALK_SHIFT:
+        dc_shift_cfo(&p->det, r->d.shift_ppb);
+        for (int i = 0; i < p->det.ndev; i++) {   // shift after shift must not run past 32 bits
+            int32_t *hz = &p->det.dev[i].cfo_hz;
+            if (*hz > 1 << 24) *hz = 1 << 24;
+            if (*hz < -(1 << 24)) *hz = -(1 << 24);
+        }
+        break;
     case WALK_MOVE:
         dc_hint_macro_move(&p->det);
         emit(p, RP_MOVE, t, NULL, NULL, 0, 0, 0);
@@ -240,6 +270,8 @@ static bool in_range(const walk_rec_t *r)
     case WALK_PEER:
         return (unsigned)r->d.sight.radio <= DC_RADIO_WIFI && r->d.sight.tracker_kind < DC_TRK_COUNT;
     case WALK_CFO:       return r->d.cfo.radio <= DC_RADIO_WIFI;
+    // The core multiplies it by 244; a real correction is a few tens of thousands.
+    case WALK_SHIFT:     return r->d.shift_ppb >= -1000000 && r->d.shift_ppb <= 1000000;
     case WALK_LTE:       return r->d.lte.op <= WALK_LTE_REBOOT && r->d.lte.left_ms <= DAY_MS && r->d.lte.max_ms <= DAY_MS;
     case WALK_START_DET: return r->d.det.safe_left_ms <= DAY_MS && r->d.det.scene_age_ms <= DAY_MS;
     case WALK_START_JAM: return r->d.jstart.left_ms <= DAY_MS && r->d.jstart.usual >= 0 && r->d.jstart.usual <= 1e6f;
@@ -247,7 +279,7 @@ static bool in_range(const walk_rec_t *r)
     }
 }
 
-typedef struct { walk_rec_t r; int32_t at; uint32_t order; } item_t;
+typedef struct { walk_rec_t r; int32_t at; uint32_t order; bool stays; } item_t;
 
 static int by_time(const void *a, const void *b)
 {
@@ -256,17 +288,26 @@ static int by_time(const void *a, const void *b)
     return x->order < y->order ? -1 : x->order > y->order;
 }
 
-static int by_id(const void *a, const void *b) { return memcmp(a, b, 6); }
 
-// The detector forgets the address heard longest ago to take in a new one: a loss when even that one was
-// heard within the 10 s after which it counts as silent.
-static bool evicts_a_present_one(const dc_state_t *s, const uint8_t id[6], uint32_t t)
+// The next record of an address follows this soon while it is on the air: thinning stores one every 9 s, and
+// the newest one once it has been silent.
+#define STAYS_MS 10500
+
+typedef struct { uint8_t id[6]; uint32_t i; } heard_t;
+
+static int by_id(const void *a, const void *b)
 {
-    if (s->ndev < DC_MAX_DEVICES) return false;
-    for (int i = 0; i < s->ndev; i++) {
-        if (!memcmp(s->dev[i].id, id, 6) || (int32_t)(t - s->dev[i].last_seen_ms) > 10000) return false;
-    }
-    return true;
+    const heard_t *x = a, *y = b;
+    int c = memcmp(x->id, y->id, 6);
+    if (c) return c;
+    return x->i < y->i ? -1 : x->i > y->i;
+}
+
+// The address of a record that hears a device, or NULL.
+static const uint8_t *heard_id(const walk_rec_t *r)
+{
+    if (r->type == WALK_SIGHTING) return r->d.sight.id;
+    return r->type == WALK_CFO ? r->d.cfo.id : NULL;
 }
 
 bool replay_run(const uint8_t *buf, size_t n, const replay_opt_t *opt, replay_sink_t sink, void *ctx,
@@ -280,7 +321,7 @@ bool replay_run(const uint8_t *buf, size_t n, const replay_opt_t *opt, replay_si
     // First all of it, in the order of the file, which is the order the numbers were given in. Then by time:
     // what thinning held back stands later in the file than it happened.
     item_t *item = NULL;
-    size_t count = 0, room = 0, seen = 0;
+    size_t count = 0, room = 0, nheard = 0;
     walk_rec_t r;
     uint32_t first = 0;
     while (walk_read_next(&rd, &r)) {
@@ -295,7 +336,7 @@ bool replay_run(const uint8_t *buf, size_t n, const replay_opt_t *opt, replay_si
             item = more;
         }
         if (!count) first = r.t_ms;
-        item[count] = (item_t){ r, (int32_t)(r.t_ms - first), (uint32_t)count };
+        item[count] = (item_t){ r, (int32_t)(r.t_ms - first), (uint32_t)count, false };
         count++;
     }
     sum->used = rd.pos < n ? rd.pos : n;
@@ -317,10 +358,25 @@ bool replay_run(const uint8_t *buf, size_t n, const replay_opt_t *opt, replay_si
     if (opt->close_dbm) p.det.rssi_close = (int8_t)opt->close_dbm;
     if (opt->scene_ms) p.det.scene_ms = opt->scene_ms;
 
-    uint8_t (*ids)[6] = count ? malloc(count * 6) : NULL;
-    if (count && !ids) {
+    // Each address's records side by side, to count them and to know which is heard again.
+    heard_t *heard = count ? malloc(count * sizeof(*heard)) : NULL;
+    if (count && !heard) {
         free(item);
         return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const uint8_t *id = heard_id(&item[i].r);
+        if (!id) continue;
+        memcpy(heard[nheard].id, id, 6);
+        heard[nheard++].i = (uint32_t)i;
+    }
+    if (nheard) qsort(heard, nheard, sizeof(*heard), by_id);
+    for (size_t i = 0; i < nheard; i++) {
+        sum->addresses += !i || memcmp(heard[i].id, heard[i - 1].id, 6);
+        if (i + 1 < nheard && !memcmp(heard[i].id, heard[i + 1].id, 6)) {
+            item_t *now = &item[heard[i].i];
+            now->stays = (int64_t)item[heard[i + 1].i].at - now->at <= STAYS_MS;
+        }
     }
     if (count) p.t = p.expired_ms = p.det.scene_started_ms = item[0].r.t_ms;
     for (size_t i = 0; i < count; i++) {
@@ -329,18 +385,16 @@ bool replay_run(const uint8_t *buf, size_t n, const replay_opt_t *opt, replay_si
             if (p.alert) sum->alert_ms += w->t_ms - p.t;
             p.t = w->t_ms;
         }
-        if (w->type == WALK_SIGHTING) {
-            memcpy(ids[seen++], w->d.sight.id, 6);
-            sum->crowded |= evicts_a_present_one(&p.det, w->d.sight.id, w->t_ms);
-        }
         apply(&p, w);
+        const uint8_t *id = heard_id(w);
+        const dc_dev_t *d = id ? dc_find(&p.det, id) : NULL;
+        if (d) p.stays[d - p.det.dev] = item[i].stays;
         p.alert = p.nthreat || p.jammed || lte_has_anomaly(&p.lte);
         for (int k = 0; k < DC_TRK_COUNT; k++) p.alert = p.alert || p.kind[k];
     }
-    if (seen) qsort(ids, seen, 6, by_id);
-    for (size_t i = 0; i < seen; i++) sum->addresses += !i || memcmp(ids[i], ids[i - 1], 6);
-    if (count) sum->duration_ms = (uint32_t)(item[count - 1].at - item[0].at);
-    free(ids);
+    sum->crowded = p.crowded;
+    if (count) sum->duration_ms = (uint32_t)((int64_t)item[count - 1].at - item[0].at);
+    free(heard);
     free(item);
     return true;
 }
@@ -457,12 +511,13 @@ int main(int argc, char **argv)
     }
     if (sum.cut) printf("The file is cut off after byte %zu; replayed up to there.\n", sum.used);
     if (sum.damaged || sum.gaps) {
-        printf("%u damaged and %u missing blocks were passed over; %u records that depended on them were dropped.\n",
+        printf("%u damaged and %u missing blocks were passed over; %u records that depended on them were dropped. "
+               "Links after this point can be wrong.\n",
                (unsigned)sum.damaged, (unsigned)sum.gaps, (unsigned)sum.skipped);
     }
     if (sum.crowded) {
         printf("More than %d addresses were around at once: the detector holds no more, so it forgot some of "
-               "them, here as on the device.\n", DC_MAX_DEVICES);
+               "them. Device and replay can differ there.\n", DC_MAX_DEVICES);
     }
     if (!s_any) printf("No records.\n");
     printf("\n%u addresses (a device that changes its address counts more than once), %.1f min, "
@@ -472,6 +527,8 @@ int main(int argc, char **argv)
            "the LTE guard had built up and a jam alarm already standing are not in it.\n");
     printf("Sightings are thinned in the file, so a device near the close limit or a crowded place can be "
            "judged differently than on the device.\n");
+    printf("A replay shows only the links between changing addresses that the device made on the walk. Other link "
+           "thresholds cannot be tried in a replay.\n");
     return 0;
 }
 #endif

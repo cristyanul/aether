@@ -20,10 +20,6 @@
 
 static const char *TAG = "aether-alert";
 #define ALERT_COOLDOWN_MS 60000u
-// What one HTTPS request needs: in one piece, and in all. The emulated peak was 33 KB, plus 10 KB of
-// margin. Not measured on hardware.
-#define TLS_MIN_BLOCK     (20 * 1024)
-#define TLS_MIN_FREE      (43 * 1024)
 
 static StaticSemaphore_t  s_lock_mem;
 static SemaphoreHandle_t  s_lock;    // the cooldowns, the queue, the task handle

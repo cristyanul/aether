@@ -3,6 +3,7 @@
 // off: tasks and interrupts outside IRAM wait (ESP-IDF "Concurrency Constraints for Flash on SPI1").
 #include "walk_store.h"
 #include "events.h"
+#include "remote_alert.h"   // TLS_MIN_FREE
 
 #include <errno.h>
 #include <stdio.h>
@@ -10,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "esp_heap_caps.h"
 #include "esp_littlefs.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -140,20 +142,33 @@ void walk_store_put(const walk_rec_t *r)
     xSemaphoreGive(s_lock);
 }
 
+// The buffers for `slots` numbers, only if an HTTPS alert still has room beside them: an alert matters more
+// than a recording.
+static mem_t *take_buffers(int slots)
+{
+    mem_t *m = malloc(sizeof(*m) + (size_t)slots * sizeof(walk_slot_t));
+    if (m && (heap_caps_get_free_size(MALLOC_CAP_8BIT) < TLS_MIN_FREE ||
+              heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < TLS_MIN_BLOCK)) {
+        free(m);
+        m = NULL;
+    }
+    return m;
+}
+
 static void start(void)
 {
     if (s_stop || s_mem) return;   // the last one is still being written: the next turn tries again
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    mem_t *m = NULL;
     int slots = WALK_SLOTS_MAX;
-    mem_t *m = malloc(sizeof(*m) + (size_t)slots * sizeof(walk_slot_t));
-    if (!m) {
-        slots /= 2;
-        m = malloc(sizeof(*m) + (size_t)slots * sizeof(walk_slot_t));
+    // The task first: its stack is part of what a recording takes.
+    if (s_lock && (s_task || xTaskCreate(writer, "aether_walk", 5120, NULL, 1, &s_task) == pdPASS)) {
+        m = take_buffers(slots);
+        if (!m) m = take_buffers(slots /= 2);
     }
-    if (!m || !s_lock || (!s_task && xTaskCreate(writer, "aether_walk", 5120, NULL, 1, &s_task) != pdPASS)) {
-        free(m);
+    if (!m) {
         s_armed = false;
-        s_end = "error";
+        s_end = "memory";
         return;
     }
     uint8_t salt[16];               // in RAM only, and new for each recording

@@ -150,6 +150,7 @@ function showWalk(st) {
         bytes ? 'Stored: ' + Math.ceil(bytes / 1024) + ' KB of 384 KB.' : 'No recording stored.',
         st.walk_end === 'full' ? 'It ended early: the space was full.' : '',
         st.walk_end === 'error' ? 'It ended early: the flash could not be written.' : '',
+        st.walk_end === 'memory' ? 'The last recording did not start: not enough memory.' : '',
         st.walk_dropped ? st.walk_dropped + ' records were lost while the flash was busy.' : ''
     ].filter(Boolean).join(' ');
 }
