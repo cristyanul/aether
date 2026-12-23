@@ -25,6 +25,7 @@ _Static_assert(sizeof(lte_baseline_rec_t) == 20, "stored in NVS: older blobs hav
 #define LTE_LEARN_MAX_MS        3600000u // a learning window that no SCAN ended
 #define LTE_SUSPECT_SAVE_MS     600000u  // the suspects are written at most this often
 #define LTE_REPEAT_MS           (6u * 60u * 60u * 1000u)   // before one cell alarms again
+#define LTE_LOUDER_X10          120     // over what was reported: it alarms again at once
 // A first cell on a frequency where none was heard here is a first look at a carrier, not a new
 // tower, until the S3 has been once over the raster since the place began. In sixteenths: whole ones are
 // reported, so 16 more may be a little less than one circle. Without that report: after this many scans.
@@ -131,20 +132,36 @@ static void add_suspect(lte_state_t *s, const lte_cell_rec_t *r)
     s->suspects_dirty = true;
 }
 
-// What of `fresh` is news. A tower heard now and then is forgotten in between and judged anew each time:
-// its flags show again, but for STRONG and TAC it alarms once per LTE_REPEAT_MS.
-static uint8_t not_told(lte_state_t *s, const lte_cell_rec_t *r, uint8_t fresh, uint32_t now_ms)
+static lte_told_t *find_told(lte_state_t *s, const lte_cell_rec_t *r)
 {
-    if (!(fresh & LTE_ONE_PLACE_FLAGS)) return fresh;
     for (int i = 0; i < s->ntold; i++) {
-        lte_told_t *t = &s->told[i];
-        if ((uint32_t)(now_ms - t->ms) >= LTE_REPEAT_MS || !same_cell(&t->cell, r)) continue;
-        return fresh & (uint8_t)~LTE_ONE_PLACE_FLAGS;
+        if (same_cell(&s->told[i].cell, r)) return &s->told[i];
     }
-    if (s->ntold < LTE_MAX_TOLD) s->ntold++;
-    else memmove(&s->told[0], &s->told[1], (LTE_MAX_TOLD - 1) * sizeof(s->told[0]));
-    s->told[s->ntold - 1] = (lte_told_t){ stored_form(r), now_ms };
-    return fresh;
+    return NULL;
+}
+
+// What of `fresh` is news. A tower heard now and then is forgotten in between and judged anew each time:
+// its flags show again, but for STRONG and TAC it alarms once per LTE_REPEAT_MS. Another transmitter may
+// use the same carrier and PCI, so one far stronger than what was reported alarms.
+static uint8_t not_told(lte_state_t *s, const lte_cell_rec_t *r, uint8_t fresh)
+{
+    const lte_told_t *t = find_told(s, r);
+    if (!t || r->sig_x10 >= t->cell.sig_x10 + LTE_LOUDER_X10) return fresh;
+    return fresh & (uint8_t)~LTE_ONE_PLACE_FLAGS;
+}
+
+// Only for the cell an alarm names: another one flagged with it has not been reported.
+static void remember_told(lte_state_t *s, const lte_cell_rec_t *r, uint32_t now_ms)
+{
+    lte_told_t *t = find_told(s, r);
+    if (!t) {
+        if (s->ntold == LTE_MAX_TOLD) {
+            memmove(&s->told[0], &s->told[1], (LTE_MAX_TOLD - 1) * sizeof(s->told[0]));
+            s->ntold--;
+        }
+        t = &s->told[s->ntold++];
+    }
+    *t = (lte_told_t){ stored_form(r), now_ms };
 }
 
 static int baseline_count(const lte_state_t *s)
@@ -376,7 +393,7 @@ static bool carrier_heard(const lte_state_t *s, const lte_cell_rec_t *but)
     return false;
 }
 
-static void expire_flags(lte_state_t *s, uint32_t now_ms)
+static void expire_old(lte_state_t *s, uint32_t now_ms)
 {
     for (int i = 0; i < s->ncells; i++) {
         lte_cell_rec_t *r = &s->cells[i];
@@ -386,12 +403,18 @@ static void expire_flags(lte_state_t *s, uint32_t now_ms)
             }
         }
     }
+    // Dropped, not only passed over: the clock wraps after 49.7 days and would make an old one look new.
+    int n = 0;
+    for (int i = 0; i < s->ntold; i++) {
+        if ((uint32_t)(now_ms - s->told[i].ms) < LTE_REPEAT_MS) s->told[n++] = s->told[i];
+    }
+    s->ntold = (uint8_t)n;
 }
 
 void lte_expire(lte_state_t *s, uint32_t now_ms)
 {
     if (!s) return;
-    expire_flags(s, now_ms);
+    expire_old(s, now_ms);
     recompute_summary(s);
 }
 
@@ -435,7 +458,7 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
     if (whole)                                 s->short_scans = 0;
     else if (s->short_scans < LTE_SHORT_SCANS) s->short_scans++;
     s->frames = 0;
-    expire_flags(s, now_ms);
+    expire_old(s, now_ms);
 
     int nseen = 0, nref = 0, strangers = 0, both_unknown = 0;
     int stored = 0, stored_seen = 0;        // all baseline cells; those of them heard now
@@ -471,7 +494,10 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
             // Lately: it was not yet gone that many scans ago.
             if (missed <= LTE_RECENT_SCANS || !is_gone(missed - LTE_RECENT_SCANS, w)) fresh_gone += w;
         }
-        if (!r->hopped && r->sig_x10 > ref_sig) ref_sig = r->sig_x10;
+        // A flagged cell or a suspect is no measure for the next one, unless the baseline has it.
+        if (!r->hopped && (r->baseline || !(r->anom_flags || is_suspect(s, r))) && r->sig_x10 > ref_sig) {
+            ref_sig = r->sig_x10;
+        }
     }
     if (nseen == 0) {   // an empty scan says nothing about where we are
         recompute_summary(s);
@@ -513,7 +539,7 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
 
     int need = s->many_in_view ? LTE_FOLLOW_MOVES_MIN : LTE_FOLLOW_MOVES_FEW;
 
-    uint8_t newly = 0;
+    uint8_t newly = 0, top_fresh = 0;
     int top = -1;
     for (int i = 0; i < s->ncells; i++) {
         lte_cell_rec_t *r = &s->cells[i];
@@ -540,7 +566,9 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
             bool sus = s->stored && !r->baseline && is_suspect(s, r);
             if ((r->is_new || (sus && r->seen && !r->in_ref && !r->anom_flags)) && !r->baseline &&
                 (sus || r->returned || looked || carrier_heard(s, r))) {
-                if (r->sig_x10 >= ref_sig + LTE_STRONG_MARGIN_X10) r->held |= LTE_ANOM_STRONG_UNKNOWN;
+                if (ref_sig > INT16_MIN && r->sig_x10 >= ref_sig + LTE_STRONG_MARGIN_X10) {
+                    r->held |= LTE_ANOM_STRONG_UNKNOWN;
+                }
                 if (sus || (!r->returned && s->tac_evidence >= LTE_TAC_EVIDENCE && r->sig_x10 > ref_sig)) {
                     r->tac_pending = true;
                 }
@@ -565,8 +593,11 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
         uint8_t fresh = raise_flags(r, flags, now_ms);
         // Two stored cells in this scan say we are where the baseline was stored.
         if ((fresh & LTE_ONE_PLACE_FLAGS) && base_seen >= 2) add_suspect(s, r);
-        fresh = not_told(s, r, fresh, now_ms);
-        if (fresh && (top < 0 || r->sig_x10 > s->cells[top].sig_x10)) top = i;
+        fresh = not_told(s, r, fresh);
+        if (fresh && (top < 0 || r->sig_x10 > s->cells[top].sig_x10)) {
+            top = i;
+            top_fresh = fresh;
+        }
         newly |= fresh;
     }
     if (moved) {
@@ -626,6 +657,7 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms)
     // Copied before stale cells are dropped, which reorders the table.
     lte_cell_rec_t raised = {0};
     if (top >= 0) raised = s->cells[top];
+    if (top_fresh & LTE_ONE_PLACE_FLAGS) remember_told(s, &raised, now_ms);
 
     for (int i = 0; i < s->ncells; ) {
         lte_cell_rec_t *r = &s->cells[i];

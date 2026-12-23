@@ -668,6 +668,52 @@ static void sim_flagged_in_session(int session)
     assert(first >= 190 && again >= 190 && (session != 1 || moves >= 190));
 }
 
+// Puts one more fake on the air, FAKE + 1, and tells whether it is flagged within 2 SCANs of the first
+// that carried it.
+static bool second_fake_fast(int sig_x10)
+{
+    int y = add_tower(2175000, FAKE + 1);
+    W.air[y].pct = 95;
+    s_sig[y] = sig_x10;
+    s_tac[y] = 998;
+    int scans = W.scans, carried = 0;
+    bool flagged = false;
+    while (!flagged && W.scans - scans < 40) {
+        sim_next_scan();
+        if (W.in_scan[y] && !carried) carried = W.scans;
+        for (int i = 0; i < C.ncells; i++) {
+            flagged = flagged || (C.cells[i].pci == FAKE + 1 && C.cells[i].anom_flags);
+        }
+    }
+    W.air[y].on = false;
+    return flagged && W.scans - carried <= 2;
+}
+
+// A fake that was flagged is no measure for the next one, whether that is as strong, weaker or stronger.
+#define SECOND_RUNS 100
+static void sim_second_fake(int pct, int sig_x10)
+{
+    int fast = 0;
+    for (int run = 0; run < SECOND_RUNS; run++) {
+        seed(110, run);
+        world();
+        add_towers(HOME, 100);
+        boot_c6_at_home();
+        lte_sched_list_t l = home_list();
+        sim_boot(&l, 1000);
+        sim_run(HOUR);
+        int x = add_tower(1870000, FAKE);
+        W.air[x].pct = pct;
+        s_sig[x] = -300;
+        s_tac[x] = 999;
+        sim_run(HOUR + rnd() % (6 * HOUR));
+        fast += second_fake_fast(sig_x10);
+    }
+    printf("first fake at -30 dB, heard %d %%; a second at %d dB flagged within 2 SCANs in %d/100 runs\n", pct,
+           sig_x10 / 10, fast);
+    assert(fast >= 90);
+}
+
 // A strong tower heard only now and then is forgotten in between, and must not alarm each time it is back.
 // Another one, on another carrier, alarms as fast as ever: within 2 SCANs of the first that carried it.
 #define NAG_RUNS 20
@@ -692,21 +738,7 @@ static void sim_nagging(int pct)
             s_fake_alarms = 0;
             uint64_t t0 = W.el;
             sim_run(HOUR + rnd() % (18 * HOUR));
-            int y = add_tower(2175000, FAKE + 1);
-            W.air[y].pct = 95;
-            s_sig[y] = -100;
-            s_tac[y] = 998;
-            int scans = W.scans, carried = 0;
-            bool flagged = false;
-            while (!flagged && W.scans - scans < 40) {
-                sim_next_scan();
-                if (W.in_scan[y] && !carried) carried = W.scans;
-                for (int i = 0; i < C.ncells; i++) {
-                    flagged = flagged || (C.cells[i].pci == FAKE + 1 && C.cells[i].anom_flags);
-                }
-            }
-            late[with] += !flagged || W.scans - carried > 2;
-            W.air[y].on = false;
+            late[with] += !second_fake_fast(-100);
             sim_run(t0 + 24 * HOUR - W.el);
             if (s_fake_alarms > most) most = s_fake_alarms;
         }
@@ -767,6 +799,11 @@ int main(void)
     for (int session = 0; session < 3; session++) sim_flagged_in_session(session);
     static const int heard[4] = { 95, 60, 30, 10 };
     for (int i = 0; i < 4; i++) sim_nagging(heard[i]);
+    static const int second[3] = { -280, -300, -330 };
+    for (int i = 0; i < 3; i++) {
+        sim_second_fake(95, second[i]);
+        sim_second_fake(30, second[i]);
+    }
     printf("OK\n");
     return 0;
 }

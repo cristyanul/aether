@@ -103,7 +103,7 @@ typedef struct {
     bool     suspects_dirty;     // changed since it was last handed out to be written
     bool     suspects_written;
     uint32_t suspects_ms;        // when
-    lte_told_t told[LTE_MAX_TOLD];                  // oldest first
+    lte_told_t told[LTE_MAX_TOLD];                  // in order of first report
     uint8_t  ntold;
     bool     unconfirmed;        // the reference is as loaded: none of it has been heard yet
     uint8_t  quiet;              // scans left after a move in which no cell is called strange

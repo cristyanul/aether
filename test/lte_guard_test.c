@@ -158,6 +158,7 @@ static void sim_corridor(int every, int scans, int within)
            every, scans, moves, delay, others);
     assert(delay > 0 && delay <= within);
     assert(others == 0);
+    assert(s.ntold == 0);   // an alarm for FOLLOWING alone mutes nothing
     lte_cell_rec_t out[LTE_MAX_CELLS];
     int n = lte_get_cells(&s, out, LTE_MAX_CELLS);
     for (int i = 0; i < n; i++) assert(!out[i].removed);   // removed cells are not listed
@@ -1531,6 +1532,103 @@ static void test_told_once(void)
     assert(flag_again(&s, &k, 50, -300) == LTE_ANOM_STRONG_UNKNOWN && s.ntold == 1);
     assert(scan_place(&s, k++, 101, 6, 200) == 0);
     assert(lte_take_macro_move(&s) && s.ntold == 0);
+    // A new region clears it.
+    k = settle(&s);
+    assert(flag_again(&s, &k, 50, -300) == LTE_ANOM_STRONG_UNKNOWN);
+    lte_new_region(&s);
+    assert(s.ntold == 0);
+}
+
+// A tower on the same carrier and PCI that is back far stronger than the one reported alarms again.
+static void test_told_louder(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    assert(flag_again(&s, &k, 50, -300) == LTE_ANOM_STRONG_UNKNOWN);
+    assert(flag_again(&s, &k, 50, -190) == 0);                        // 11 dB
+    assert(flag_again(&s, &k, 50, -180) == LTE_ANOM_STRONG_UNKNOWN);   // 12 dB
+    assert(flag_again(&s, &k, 50, -70) == 0 && s.ntold == 1);          // 11 dB over what is remembered now
+}
+
+// Two fakes in one scan raise one alarm, about the stronger: the other one has not been reported yet.
+static void test_told_two_at_once(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    uint8_t got = 0;
+    for (int j = 0; j < 2; j++, k++) {
+        see(&s, 50, 100, -300, scan_t(k));
+        see(&s, 51, 100, -250, scan_t(k));
+        got |= scan_place(&s, k, 1, 6, 100);
+    }
+    assert(got == LTE_ANOM_STRONG_UNKNOWN && s.top_anom.pci == 51);
+    assert(flag_again(&s, &k, 51, -250) == 0);
+    assert(flag_again(&s, &k, 50, -300) == LTE_ANOM_STRONG_UNKNOWN);
+}
+
+// With every reference cell flagged there is nothing left to be stronger than.
+static void test_no_measure(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    for (int i = 0; i < s.ncells; i++) {
+        s.cells[i].baseline = false;
+        s.cells[i].anom_flags = LTE_ANOM_FOLLOWING_CELL;
+        s.cells[i].raised_ms[2] = scan_t(k);
+    }
+    for (int j = 0; j < 2; j++, k++) {
+        see(&s, 50, 100, -900, scan_t(k));
+        assert(scan_place(&s, k, 1, 6, 100) == 0);
+    }
+}
+
+// A flagged cell of the baseline still is one: home does not get quieter because a flag is up there.
+static void test_baseline_measures(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    for (int i = 0; i < s.ncells; i++) {
+        if (s.cells[i].pci > 2) continue;   // the two strongest
+        s.cells[i].anom_flags = LTE_ANOM_FOLLOWING_CELL;
+        s.cells[i].raised_ms[2] = scan_t(k);
+    }
+    for (int j = 0; j < 2; j++, k++) {
+        see(&s, 50, 100, -430, scan_t(k));   // 12 dB over the strongest, 18 over the third
+        assert(scan_place(&s, k, 1, 6, 100) == 0);
+    }
+}
+
+// After 6 hours an entry is gone, not only too old: the clock wraps and would make it look new.
+static void test_told_expires(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    assert(flag_again(&s, &k, 50, -300) == LTE_ANOM_STRONG_UNKNOWN);
+    uint32_t told = scan_t(k - 1) + 1000u;
+    lte_expire(&s, told + 6u * 3600000u - 1);
+    assert(s.ntold == 1);
+    lte_expire(&s, told + 6u * 3600000u);
+    assert(s.ntold == 0);
+}
+
+// The memory is about STRONG and TAC: a reported tower that then follows still raises FOLLOWING.
+static void test_told_following(void)
+{
+    lte_state_t s;
+    lte_init(&s);
+    lte_begin_safe(&s, 0, SAFE_MS);
+    uint8_t got = 0;
+    for (int k = 0; k < 160 && !got; k++) {
+        for (int i = 0; i < 6; i++) see(&s, 1 + k / 2 + i, 100, -600, scan_t(k));
+        if (k >= 2) see(&s, 450, 100, -650, scan_t(k));
+        const lte_cell_rec_t *r = find(&s, 450);
+        if (r) {   // as if reported just now; a move clears the memory, so put it back each time
+            s.told[0] = (lte_told_t){ { .band = r->band, .pci = r->pci, .mhz_x10 = r->mhz_x10 }, scan_t(k) };
+            s.ntold = 1;
+        }
+        got = lte_on_scan_end(&s, 0, scan_t(k) + 1000u) & LTE_ANOM_FOLLOWING_CELL;
+    }
+    assert(got);
 }
 
 // More cells than the baseline holds: the weakest go, not the first ones found.
@@ -1712,6 +1810,12 @@ int main(void)
     test_learning_ignores_empty_scan();
     test_suspects();
     test_told_once();
+    test_told_louder();
+    test_told_two_at_once();
+    test_told_expires();
+    test_told_following();
+    test_no_measure();
+    test_baseline_measures();
     sim_fake_misses_scans(95);
     sim_fake_misses_scans(80);
     sim_fake_misses_scans(60);
