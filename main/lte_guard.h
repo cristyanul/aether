@@ -38,7 +38,11 @@ typedef struct {
     bool     seen_prev;     // in the scan before
     bool     is_new;        // first seen since the last scan end
     bool     changed;       // decoded cell_id or TAC changed since the last scan end
-    bool     gone;          // removed as unseen, kept only as a member of the reference set
+    bool     gone;          // removed as unseen, but remembered until a move
+    bool     returned;      // was removed and came back: not a first sighting at this place
+    bool     solid;         // reference cells: heard reliably here at some time since the last move
+    bool     owed;          // missed in the scan that moved: the next one may still credit it
+    uint16_t p;             // reference cells: how often a scan here detects it, x 65536
     uint32_t plmn;
     uint32_t cell_id;
     uint32_t last_ms;
@@ -54,7 +58,7 @@ typedef struct {
     bool     learning;
     bool     scan_learning;      // learning was on at some time since the last scan end
     uint32_t learn_until_ms;
-    bool     settling;           // the last scan moved: the new reference is one scan's sample
+    float    tac_evidence;       // that a new strongest cell is really new: see the TAC rule
     bool     macro_moved_pending;
 
     uint8_t        active_anom_mask;

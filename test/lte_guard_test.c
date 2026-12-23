@@ -1,5 +1,6 @@
 // Simulations of the LTE guard: one scan per 180 s, fixed seed.
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "lte_guard.h"
@@ -153,13 +154,13 @@ static void sim_corridor(void)
     for (int i = 0; i < n; i++) assert(!out[i].gone);   // removed cells are not listed
 }
 
-// Learns six cells, then stands for a few scans.
+// Learns six cells, then stands for a while.
 static int settle(lte_state_t *s)
 {
     lte_init(s);
     lte_begin_safe(s, 0, SAFE_MS);
-    for (int k = 0; k < 5; k++) assert(scan_place(s, k, 1, 6, 100) == 0);
-    return 5;
+    for (int k = 0; k < 10; k++) assert(scan_place(s, k, 1, 6, 100) == 0);
+    return 10;
 }
 
 static void sim_strong_newcomer(void)
@@ -247,6 +248,89 @@ static void sim_boot_elsewhere(void)
     assert(moves == 1 && anoms == 0);
 }
 
+// Assumption, not a measurement: how often a tower is heard follows from its signal, 2 dB per unit
+// of log-odds above a floor, and one that is always heard is 20 dB above it.
+#define FLOOR_X10 (-800)
+typedef struct { int n; int pct[8]; } place_t;
+static const place_t PLACE_A = { 6, { 100, 30, 30, 30, 30, 30 } };
+static const place_t PLACE_B = { 4, { 20, 20, 20, 20 } };
+static const place_t PLACE_C = { 8, { 95, 95, 50, 50, 50, 50, 50, 50 } };
+static const place_t PLACE_6 = { 6, { 80, 80, 80, 80, 80, 80 } };
+
+// The towers' mean signals, each +/-1 dB off the rule.
+static void signals(const place_t *p, int sig[8])
+{
+    for (int i = 0; i < p->n; i++) {
+        double r = p->pct[i] / 100.0;
+        int above = p->pct[i] == 100 ? 200 : (int)lround(20.0 * log(r / (1.0 - r)));
+        sig[i] = FLOOR_X10 + above + (int)(rnd() % 21u) - 10;
+    }
+}
+
+// One scan of a place whose towers are ids first.., alternating between two tracking areas.
+static uint8_t scan_at(lte_state_t *s, int k, const place_t *p, const int sig[8], int first)
+{
+    for (int i = 0; i < p->n; i++) {
+        if (chance(p->pct[i])) see(s, first + i, i % 2 ? 101 : 100, sig[i] + noise_x10(), scan_t(k));
+    }
+    return lte_on_scan_end(s, scan_t(k) + 1000u);
+}
+
+static void stand(const place_t *p, int *moves, int *anoms)
+{
+    for (int run = 0; run < 200; run++) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        int sig[8];
+        signals(p, sig);
+        for (int k = 0; k < 480; k++) {
+            if (scan_at(&s, k, p, sig, 1)) (*anoms)++;
+            if (lte_take_macro_move(&s)) (*moves)++;
+        }
+    }
+}
+
+static void sim_weak_places(const char *name, const place_t *p)
+{
+    int moves = 0, anoms = 0;
+    stand(p, &moves, &anoms);
+    printf("%-34s 200 x 24 h: %d false moves, %d anomalies\n", name, moves, anoms);
+    assert(moves <= 10);
+    assert(anoms <= 2);
+}
+
+// Two hours at one place, then every tower replaced. delays[n] counts moves declared at scan n; [0] never.
+static void sim_replaced(const place_t *p, int delays[11])
+{
+    for (int run = 0; run < 1000; run++) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        int k = 0, here[8], there[8];
+        signals(p, here);
+        signals(p, there);
+        for (; k < 40; k++) { scan_at(&s, k, p, here, 1); lte_take_macro_move(&s); }
+        int d = 0;
+        for (int n = 1; n <= 10 && !d; n++, k++) {
+            scan_at(&s, k, p, there, 101);
+            if (lte_take_macro_move(&s)) d = n;
+        }
+        delays[d]++;
+    }
+}
+
+static void sim_moves(const char *name, const place_t *p, int within, int min_of_1000)
+{
+    int d[11] = {0}, got = 0;
+    sim_replaced(p, d);
+    for (int n = 1; n <= within; n++) got += d[n];
+    printf("%-34s 1000 moves:", name);
+    for (int n = 1; n <= 10; n++) printf(" %d", d[n]);
+    printf(" by scan 1..10, %d never; %d within %d\n", d[0], got, within);
+    assert(got >= min_of_1000);
+}
+
 // ---- single rules ----
 
 static void test_known_cell_changes(void)
@@ -288,14 +372,71 @@ static void test_scan_timing(void)
     }
 }
 
-// Two scans in a row that miss most cells make a move. The full scan after it does not make another.
+// One scan that misses most cells is not a move. Two in a row are, when the missing cells are ones
+// heard reliably here, and the full scan after them is not a second move.
 static void test_poor_scans(void)
 {
     lte_state_t s;
     int k = settle(&s);
     assert(scan_place(&s, k, 1, 1, 100) == 0 && !lte_take_macro_move(&s));
-    assert(scan_place(&s, k + 1, 1, 1, 100) == 0 && lte_take_macro_move(&s));
-    assert(scan_place(&s, k + 2, 1, 6, 100) == 0 && !lte_take_macro_move(&s));
+    assert(scan_place(&s, k + 1, 1, 6, 100) == 0 && !lte_take_macro_move(&s));
+    assert(scan_place(&s, k + 2, 1, 1, 100) == 0 && !lte_take_macro_move(&s));
+    assert(scan_place(&s, k + 3, 1, 1, 100) == 0 && lte_take_macro_move(&s));
+    assert(scan_place(&s, k + 4, 1, 6, 100) == 0 && !lte_take_macro_move(&s));
+}
+
+// A rare cell that was removed and comes back is not a first sighting: no TAC alarm then.
+static void test_returning_cell(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    see(&s, 60, 999, -800, scan_t(k));
+    assert(scan_place(&s, k, 1, 6, 100) == 0);
+    for (int j = 1; j <= 5; j++) assert(scan_place(&s, k + j, 1, 6, 100) == 0);
+    assert(find(&s, 60) && find(&s, 60)->gone);
+    see(&s, 60, 999, -500, scan_t(k + 6));   // now the strongest
+    assert(scan_place(&s, k + 6, 1, 6, 100) == 0);
+}
+
+// Too little evidence for rule B: two new towers heard twice, and none of the old ones, is a move.
+static void test_weak_place_move(void)
+{
+    lte_state_t s;
+    lte_init(&s);
+    lte_begin_safe(&s, 0, SAFE_MS);
+    for (int k = 0; k < 2; k++) assert(scan_place(&s, k, 1, 3, 100) == 0);
+    s.cells[0].p = s.cells[1].p = s.cells[2].p = 6000;   // rarely heard
+    assert(scan_place(&s, 2, 101, 2, 100) == 0 && !lte_take_macro_move(&s));
+    assert(scan_place(&s, 3, 101, 2, 100) == 0 && lte_take_macro_move(&s));
+}
+
+// A cell missed by the scan that moved is credited when the next one hears it.
+static void test_survivor_credited_late(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    for (int j = 0; j < 3; j++) { see(&s, 70, 100, -650, scan_t(k + j)); scan_place(&s, k + j, 1, 6, 100); }
+    scan_place(&s, k + 3, 101, 6, 100);
+    assert(lte_take_macro_move(&s) && find(&s, 70)->moves == 0);
+    see(&s, 70, 100, -650, scan_t(k + 4));
+    scan_place(&s, k + 4, 101, 6, 100);
+    assert(find(&s, 70)->moves == 1);
+}
+
+// An unknown TAC counts only once this place has had time to hear such a cell; strength at once.
+static void test_tac_needs_history(void)
+{
+    for (int later = 1; later <= 12; later += 11) {
+        lte_state_t s;
+        int k = settle(&s);
+        scan_place(&s, k, 101, 6, 100);
+        assert(lte_take_macro_move(&s));
+        for (int j = 1; j < later; j++) assert(scan_place(&s, k + j, 101, 6, 100) == 0);
+        see(&s, 50, 999, -300, scan_t(k + later));
+        uint8_t f = scan_place(&s, k + later, 101, 6, 100);
+        assert(f & LTE_ANOM_STRONG_UNKNOWN);
+        assert(!(f & LTE_ANOM_TAC_MISMATCH) == (later == 1));
+    }
 }
 
 // The window closes between the second and third cell of a scan, or before the first one.
@@ -375,10 +516,20 @@ int main(void)
     sim_weak_other_tac();
     sim_undecoded();
     sim_boot_elsewhere();
+    sim_weak_places("a: 1 x 1.0 + 5 x 0.3", &PLACE_A);
+    sim_weak_places("b: 4 x 0.2", &PLACE_B);
+    sim_weak_places("c: 2 x 0.95 + 6 x 0.5", &PLACE_C);
+    sim_moves("d: 6 x 0.8 to 6 others", &PLACE_6, 2, 990);
+    sim_moves("e: a to another a", &PLACE_A, 3, 950);
+    sim_moves("f: b to another b", &PLACE_B, 10, 0);
     /* SINGLE RULES */
     test_known_cell_changes();
     test_scan_timing();
     test_poor_scans();
+    test_returning_cell();
+    test_weak_place_move();
+    test_survivor_credited_late();
+    test_tac_needs_history();
     test_learning_ends_mid_scan();
     test_table_full();
     test_import_without_frequency();
