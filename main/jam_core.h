@@ -113,7 +113,8 @@ void jam_tick(jam_state_t *s, uint32_t now_ms);
 void jam_reset(jam_state_t *s);
 bool jam_active(const jam_state_t *s);
 // What to log of the verdict, fed as often as it is known. Starts and ends come in pairs: a start
-// within a minute of the last one of its kind (band mask) is left out, and its end with it.
+// within a minute of the last one of its kind (band mask) waits until the minute is over, and an
+// alarm that ends before then leaves neither.
 typedef struct { uint32_t at[8]; uint8_t set; bool up, written; } jam_log_t;
 typedef enum { JAM_LOG_NONE = 0, JAM_LOG_START, JAM_LOG_END } jam_log_act_t;
 jam_log_act_t jam_log_step(jam_log_t *l, bool jammed, uint8_t band, uint32_t now_ms);

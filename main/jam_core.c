@@ -23,9 +23,9 @@
 #define JAM_ASSERT_SECS     3     // consecutive trip-seconds to assert jammed
 #define JAM_CLEAR_SECS     10     // consecutive quiet-seconds to clear
 // Energy alone is ordinary life, and so are blocked transmissions next to a busy access point:
-// an 802.15.4 jam needs energy that lasts on the channels measured, no transmission getting
-// through, and Wi-Fi decoding collapsed. Where too little is decoded to collapse, only far
-// longer energy counts.
+// an 802.15.4 jam needs energy that lasts on the channels measured, no more transmissions getting
+// through than the channel was busy (also true when nothing was sent), and Wi-Fi decoding
+// collapsed. Where too little is decoded to collapse, only far longer energy counts.
 #define JAM_ED_HOT_MIN      8     // consecutive hot ED samples, with decoding collapsed
 #define JAM_ED_HOT_ALONE   60     // ... and where decoding says nothing
 // Decoding has collapsed when the recent sniffing seconds hold a tenth of what is usual here.
@@ -115,7 +115,8 @@ void jam_reset(jam_state_t *s)
 
 jam_log_act_t jam_log_step(jam_log_t *l, bool jammed, uint8_t band, uint32_t now_ms)
 {
-    if (jammed == l->up) return JAM_LOG_NONE;
+    if (!jammed && !l->up) return JAM_LOG_NONE;
+    if (jammed && l->up && l->written) return JAM_LOG_NONE;     // else: the start is still owed
     l->up = jammed;
     if (!jammed) return l->written ? JAM_LOG_END : JAM_LOG_NONE;
     uint8_t k = band & 7u;
@@ -286,6 +287,11 @@ void jam_feed_sdr(jam_state_t *s, const jam_sdr_sample_t *r, uint32_t now_ms)
 static bool sdr_trip(const jam_state_t *s, uint32_t now_ms)
 {
     if (!s->sdr_held) return false;
+    // A wide router close by lifts the floor too. Believe the sweep only while Wi-Fi is being
+    // listened to and no measured 802.15.4 channel says otherwise. With 802.15.4 off such a router
+    // can still alarm: a known limit.
+    if (s->wifi_held && !s->wifi.sniffing) return false;
+    if (s->ed_held && s->ed_hot < JAM_ED_HOT_MIN) return false;
     if (!decodes(s)) return s->sdr_loud_quiet >= JAM_SDR_RUN_ALONE;
     return s->sdr_loud >= JAM_SDR_RUN_ISM && decode_collapsed(s, now_ms);
 }

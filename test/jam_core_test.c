@@ -419,16 +419,14 @@ static void test_sdr_every_third_tick_jams(void) {
         for (int i = 1; i <= 120; i++, t += 1000) {
             jam_wifi_sample_t w = wsamp(0, 0);
             jam_ed_sample_t   e = esamp(15, -90, 1, 0, 0);
-            // Quiet 802.15.4 channels mean nothing wide is on the air: one loud source, a low floor.
-            jam_sdr_sample_t  r = { .center_mhz = 2440, .peak_dbm = -25,
-                                    .floor_dbm = (int8_t)(ed_on ? -95 : -30), .valid = true };
+            jam_sdr_sample_t  r = { .center_mhz = 2440, .peak_dbm = -25, .floor_dbm = -30, .valid = true };
             jam_feed_wifi(&s, &w, t);
             if (ed_on) jam_feed_ed(&s, &e, t);
             if (i % 3 == 1) jam_feed_sdr(&s, &r, t);
             jam_tick(&s, t);
             if (!at && jam_active(&s)) at = i;
         }
-        if (ed_on) CHECK(!at);                             // one source: no jammer
+        if (ed_on) CHECK(!at);                             // quiet 802.15.4 channels: no jammer
         else CHECK(at >= 20 && at <= 40 && s.band == JAM_BAND_SDR);
     }
 }
@@ -919,17 +917,80 @@ static void test_a_lost_capture_is_not_the_quietest_floor(void) {
     CHECK(s.sdr_floor_set && s.sdr_floor == -80);
 }
 
-static void test_full_band_jammer_is_found_without_802154(void) {
-    int found = 0;
+static void test_full_band_jammer_is_found_with_and_without_802154(void) {
+    for (int ed_on = 0; ed_on < 2; ed_on++) {
+        int found = 0;
+        for (uint32_t run = 1; run <= 100; run++) {
+            sim_t m;
+            sim_start(&m, run * 3u);
+            for (int k = 0; k < 180; k++)
+                sim_sec(&m, (sec_t){ .frames = hop_frames(6, 1), .sweep = -90, .ed = ed_on ? -100 : 0 });
+            for (int k = 0; k < 40 && !jam_active(&m.s); k++)
+                sim_sec(&m, (sec_t){ .sweep = -40, .wide = true, .ed = ed_on ? -40 : 0 });
+            found += jam_active(&m.s);
+        }
+        CHECK(found >= 99);
+    }
+}
+
+// A 40 MHz router close by lifts the floor with its skirts. The 802.15.4 channels stay quiet.
+static void test_a_wide_router_never_alarms(void) {
+    int runs = 0;
     for (uint32_t run = 1; run <= 100; run++) {
         sim_t m;
-        sim_start(&m, run * 3u);
-        for (int k = 0; k < 180; k++) sim_sec(&m, (sec_t){ .frames = hop_frames(6, 1), .sweep = -90 });
-        for (int k = 0; k < 40 && !jam_active(&m.s); k++)
-            sim_sec(&m, (sec_t){ .sweep = -40, .wide = true });
-        found += jam_active(&m.s);
+        sim_start(&m, run * 149u);
+        for (int i = 0; i < 180 + 3600; i++) {
+            bool office = i < 180, loud = !office && chance(.85);
+            sim_sec(&m, (sec_t){ .frames = poisson(office ? 40 : 3), .sweep = loud ? -40 : -90,
+                                 .wide = loud, .ed = -100 });
+        }
+        runs += m.alarms > 0;
     }
-    CHECK(found >= 99);
+    CHECK(runs <= 1);
+}
+
+// Nothing to decode, then the web page: Aether's own AP is all the S3 and the C6 have.
+static void test_web_page_with_a_loud_floor_never_alarms(void) {
+    for (int learned = 0; learned <= 12; learned += 12) {
+        int runs = 0;
+        for (uint32_t run = 1; run <= 100; run++) {
+            sim_t m;
+            sim_start(&m, run * 151u + (uint32_t)learned);
+            for (int i = 0; i < 180 + 600; i++)
+                sim_sec(&m, (sec_t){ .frames = i < 180 ? poisson(learned) : 0, .sweep = -90, .ed = -100 });
+            for (int i = 0; i < 3600; i++, m.t += 1000) {
+                jam_wifi_sample_t w = wsamp(0, 0);
+                w.sniffing = false;
+                jam_feed_wifi(&m.s, &w, m.t);
+                if (m.t >= m.sweep_at) {
+                    bool loud = chance(.95);
+                    jam_sdr_sample_t r = { .center_mhz = 2440, .peak_dbm = loud ? -25 : -90,
+                                           .floor_dbm = loud ? -30 : -95, .valid = true };
+                    jam_feed_sdr(&m.s, &r, m.t);
+                    m.sweep_at += 3200;
+                }
+                jam_tick(&m.s, m.t);
+                m.alarms += jam_active(&m.s);
+            }
+            runs += m.alarms > 0;
+        }
+        CHECK(runs <= 1);
+    }
+}
+
+// An alarm that outlasts the minute is logged late rather than never.
+static void test_a_long_alarm_is_always_logged(void) {
+    jam_log_t l = {0};
+    int starts = 0, ends = 0;
+    uint32_t start_at = 0;
+    for (uint32_t t = 100; t <= 7400; t++) {
+        bool up = t < 105 || (t >= 130 && t < 7330);
+        jam_log_act_t a = jam_log_step(&l, up, JAM_BAND_154, t * 1000);
+        if (t < 130) continue;                          // the first alarm
+        if (a == JAM_LOG_START) { starts++; start_at = t; }
+        if (a == JAM_LOG_END) { ends++; CHECK(t == 7330); }
+    }
+    CHECK(starts == 1 && start_at == 160 && ends == 1);
 }
 
 static void test_log_takes_one_start_a_minute(void) {
@@ -1068,7 +1129,10 @@ int main(void) {
     test_jammer_leaving_two_percent_is_found();
     test_uneven_jammer_is_found();
     test_a_lost_capture_is_not_the_quietest_floor();
-    test_full_band_jammer_is_found_without_802154();
+    test_full_band_jammer_is_found_with_and_without_802154();
+    test_a_wide_router_never_alarms();
+    test_web_page_with_a_loud_floor_never_alarms();
+    test_a_long_alarm_is_always_logged();
     test_log_takes_one_start_a_minute();
     test_log_entries_come_in_pairs();
     test_without_energy_samples_one_source_never_alarms();
