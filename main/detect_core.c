@@ -1,4 +1,14 @@
 #include "detect_core.h"
+#include <math.h>
+#include <stdlib.h>
+
+#define CFO_SIGMA_MIN_HZ 40
+// The limits for "this is that device under a new address".
+#define LINK_NEW_MS      180000u   // only an address first seen this recently
+#define LINK_SILENT_MS   10000u    // the old one has not been heard for this long
+#define LINK_OVERLAP_MS  5000      // heard together this long: two devices
+#define LINK_GAP_MS      120000
+#define LINK_RSSI_DB     15
 
 void dc_init(dc_state_t *s)
 {
@@ -55,15 +65,20 @@ dc_dev_t *dc_find(dc_state_t *s, const uint8_t id[6])
     return NULL;
 }
 
-// Evict the stalest record (oldest last_seen) to make room. A DC_F_KEEP record
-// goes only when nothing else is left.
+static int evict_rank(const dc_dev_t *d)
+{
+    return d->superseded ? 0 : (d->flags & DC_F_KEEP) ? 2 : 1;
+}
+
+// Evict the stalest record (oldest last_seen) to make room. A spent record goes
+// first, a DC_F_KEEP one only when nothing else is left.
 static dc_dev_t *evict_one(dc_state_t *s)
 {
     int oldest = 0;
     for (int i = 1; i < s->ndev; i++) {
-        int keep = s->dev[i].flags & DC_F_KEEP, okeep = s->dev[oldest].flags & DC_F_KEEP;
-        if (keep < okeep ||
-            (keep == okeep && s->dev[i].last_seen_ms < s->dev[oldest].last_seen_ms)) oldest = i;
+        int rank = evict_rank(&s->dev[i]), orank = evict_rank(&s->dev[oldest]);
+        if (rank < orank ||
+            (rank == orank && s->dev[i].last_seen_ms < s->dev[oldest].last_seen_ms)) oldest = i;
     }
     return &s->dev[oldest];
 }
@@ -125,6 +140,11 @@ void dc_ingest(dc_state_t *s, const dc_sighting_t *sg, uint32_t now_ms)
         d->rotating     = sg->rotating;
         d->rssi_ewma    = sg->rssi;
         d->first_seen_ms = now_ms;
+        if (allow_index(s, sg->id) >= 0) d->flags |= DC_F_ALLOW;
+    } else if (d->superseded) {
+        // A changed address never comes back, so this one was not replaced after
+        // all. Left spent, a wrong link would hide the device for good.
+        d->superseded = false;
         if (allow_index(s, sg->id) >= 0) d->flags |= DC_F_ALLOW;
     }
     // EWMA proximity: ewma += (rssi - ewma)/4
@@ -299,7 +319,7 @@ void dc_score(dc_state_t *s, uint32_t now_ms)
     for (int i = 0; i < s->ndev; i++) {
         dc_dev_t *d = &s->dev[i];
         bool threat = false;
-        if (!(d->flags & DC_F_ALLOW)) {
+        if (!(d->flags & DC_F_ALLOW) && !d->superseded) {
             bool close = d->rssi_ewma >= s->rssi_close;
             bool persist = persistent(s, d);
             if (d->tracker_kind != DC_TRK_NONE && d->tracker_kind < DC_TRK_COUNT) {
@@ -416,34 +436,77 @@ void dc_hint_macro_move(dc_state_t *s)
     if (s) s->macro_move_hint = true;
 }
 
-void dc_ingest_cfo(dc_state_t *s, dc_radio_t radio, const uint8_t id[6],
+void dc_shift_cfo(dc_state_t *s, int32_t delta_ppb)
+{
+    // The S3 reports transmitter minus its LO, and the LO goes as 1 / (1 + ppb):
+    // a larger correction reads higher, by 2.44 Hz per ppb at 2440 MHz.
+    int32_t hz = delta_ppb * 244 / 100;
+    for (int i = 0; i < s->ndev; i++) {
+        if (s->dev[i].has_cfo) s->dev[i].cfo_hz += hz;
+    }
+}
+
+// d is o under a new address.
+static void take_over(dc_state_t *s, dc_dev_t *d, dc_dev_t *o)
+{
+    const uint8_t trust = DC_F_ALLOW | DC_F_KEEP | DC_F_DENY;
+    // What the user already decided about the new address wins. Learning is no decision.
+    int i = allow_index(s, d->id);
+    bool decided = (d->flags & (DC_F_KEEP | DC_F_DENY)) || (i >= 0 && s->allow[i].user);
+    if (!decided && (o->flags & trust)) {
+        d->flags = (uint8_t)((d->flags & ~trust) | (o->flags & trust));
+    }
+    d->flags |= DC_F_LINKED;
+    if (o->scenes_survived > d->scenes_survived) d->scenes_survived = o->scenes_survived;
+    d->first_seen_ms = o->first_seen_ms;
+    d->in_prev_scene |= o->in_prev_scene;   // one device: counted once, and as having stayed
+    d->in_curr_scene |= o->in_curr_scene;
+
+    o->flags &= (uint8_t)~(trust | DC_F_THREAT);
+    o->scenes_survived = 0;
+    o->in_prev_scene = o->in_curr_scene = 0;
+    o->superseded = true;
+}
+
+bool dc_ingest_cfo(dc_state_t *s, dc_radio_t radio, const uint8_t id[6],
                    int32_t cfo_hz, uint16_t sigma_hz, uint32_t now_ms)
 {
-    (void)sigma_hz;   // not weighed yet: the match below is still a fixed window
-    if (!s || !id) return;
+    if (!s || !id) return false;
     dc_dev_t *d = dc_find(s, id);
-    if (!d) return;
+    if (!d) return false;
 
-    d->cfo_hz  = cfo_hz;
-    d->has_cfo = true;
-
-    // Hardware-level MAC-rotation re-link: if this device is brand-new (0 scenes),
-    // check for a vanished MAC on the same radio with matching crystal CFO (+-400 Hz).
-    if (d->scenes_survived == 0) {
-        for (int i = 0; i < s->ndev; i++) {
-            dc_dev_t *o = &s->dev[i];
-            if (o == d || o->radio != (uint8_t)radio || !o->has_cfo) continue;
-            if (o->scenes_survived == 0) continue;
-            if (memcmp(o->id, d->id, 6) == 0) continue;
-            if ((uint32_t)(now_ms - o->last_seen_ms) < 10000u) continue;
-            int32_t diff = cfo_hz - o->cfo_hz;
-            if (diff < 0) diff = -diff;
-            if (diff <= 400) {
-                d->scenes_survived = o->scenes_survived;
-                d->first_seen_ms   = o->first_seen_ms;
-                o->scenes_survived = 0; // transferred to the rotated MAC
-                break;
-            }
-        }
+    // Inverse-variance average. The floor keeps a long average from claiming more
+    // than a crystal holds still, and lets a new reading still move it.
+    float sigma = sigma_hz;
+    if (d->has_cfo) {
+        float old2 = (float)d->cfo_sigma_hz * d->cfo_sigma_hz, new2 = sigma * sigma;
+        float w = old2 / (old2 + new2);
+        cfo_hz = d->cfo_hz + (int32_t)lroundf(w * (float)(cfo_hz - d->cfo_hz));
+        sigma  = sqrtf(w * new2);
     }
+    d->cfo_hz       = cfo_hz;
+    d->cfo_sigma_hz = sigma > CFO_SIGMA_MIN_HZ ? (uint16_t)lroundf(sigma) : CFO_SIGMA_MIN_HZ;
+    d->has_cfo      = true;
+
+    if ((d->flags & DC_F_LINKED) || d->superseded || now_ms - d->first_seen_ms > LINK_NEW_MS) return false;
+
+    dc_dev_t *o = NULL;
+    for (int i = 0; i < s->ndev; i++) {
+        dc_dev_t *c = &s->dev[i];
+        if (c == d || !c->has_cfo || c->superseded || c->radio != (uint8_t)radio) continue;
+        if (now_ms - c->last_seen_ms < LINK_SILENT_MS) continue;
+        int32_t gap = (int32_t)(d->first_seen_ms - c->last_seen_ms);
+        if (gap <= -LINK_OVERLAP_MS || gap > LINK_GAP_MS) continue;
+        if (abs(d->rssi_ewma - c->rssi_ewma) > LINK_RSSI_DB) continue;
+        // Three sigma of both readings and of the drift with temperature: 100 Hz + 2 Hz/s.
+        int64_t diff  = (int64_t)d->cfo_hz - c->cfo_hz;
+        int64_t sd    = d->cfo_sigma_hz, sc = c->cfo_sigma_hz;
+        int64_t drift = 100 + (gap > 0 ? gap / 500 : 0);
+        if (diff * diff > 9 * (sd * sd + sc * sc + drift * drift)) continue;
+        if (o) return false;          // two could be it: link neither
+        o = c;
+    }
+    if (!o) return false;
+    take_over(s, d, o);
+    return true;
 }

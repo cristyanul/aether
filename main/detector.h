@@ -31,6 +31,7 @@ dc_allow_result_t detector_allow(const uint8_t id[6], bool on);
 void     detector_begin_safe(void);
 void     detector_hint_macro_move(void);
 void     detector_report_cfo(dc_radio_t radio, const uint8_t id[6], int32_t cfo_hz, uint16_t sigma_hz);
+void     detector_shift_cfo(int32_t delta_ppb);   // the S3 changed its crystal correction
 
 #ifdef __cplusplus
 }

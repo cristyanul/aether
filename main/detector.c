@@ -143,6 +143,14 @@ void detector_report_cfo(dc_radio_t radio, const uint8_t id[6], int32_t cfo_hz, 
     }
 }
 
+void detector_shift_cfo(int32_t delta_ppb)
+{
+    // Waits as long as it takes: a lost shift would leave every stored offset wrong.
+    if (!s_lock || xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return;
+    dc_shift_cfo(&s_state, delta_ppb);
+    xSemaphoreGive(s_lock);
+}
+
 int detector_threats(dc_threat_t *out, int max)
 {
     if (!s_lock) return 0;

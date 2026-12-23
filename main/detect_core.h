@@ -19,6 +19,7 @@ typedef enum { DC_TRK_NONE = 0, DC_TRK_APPLE_FINDMY, DC_TRK_SAMSUNG, DC_TRK_TILE
 #define DC_F_THREAT  0x02u   // currently scored as a follower
 #define DC_F_KEEP    0x04u   // user-trusted rotating address: the trust lives only in this record
 #define DC_F_DENY    0x08u   // user removed trust: learning skips this record
+#define DC_F_LINKED  0x10u   // has taken over an earlier address: it takes over only one
 
 // One stored trust-list entry. Also the NVS layout.
 typedef struct { uint8_t id[6]; uint8_t user; } dc_allow_ent_t;   // user 1 = the user tapped Trust
@@ -50,7 +51,9 @@ typedef struct {
     uint8_t  in_prev_scene;   // scene-model scratch
     uint8_t  in_curr_scene;
     int32_t  cfo_hz;          // PHY carrier frequency offset from S3 Sentinel (optional)
+    uint16_t cfo_sigma_hz;    // one sigma of cfo_hz, at least 40
     bool     has_cfo;
+    bool     superseded;      // the device moved to a new address: this record is spent
 } dc_dev_t;
 
 typedef struct {
@@ -188,11 +191,16 @@ void dc_ingest_peer(dc_state_t *s, const uint8_t id[6], uint8_t kind,
 // movement occurred; forces scene_change=true on the next dc_scene_tick().
 void dc_hint_macro_move(dc_state_t *s);
 
-// Attach a hardware-level Carrier Frequency Offset measurement (from the S3 SDR
-// Sentinel) to a device. If this MAC is fresh and a recently-seen vanished MAC on
-// the same radio matches within +-400 Hz, re-links persistence across MAC rotation.
-void dc_ingest_cfo(dc_state_t *s, dc_radio_t radio, const uint8_t id[6],
+// Attach a Carrier Frequency Offset measurement (from the S3 SDR Sentinel) to a
+// device. A device that is new and matches exactly one that just went silent is
+// the same one under a changed address: it takes over that record's history and
+// the user's trust decision. True when this report made such a link.
+bool dc_ingest_cfo(dc_state_t *s, dc_radio_t radio, const uint8_t id[6],
                    int32_t cfo_hz, uint16_t sigma_hz, uint32_t now_ms);
+
+// The S3 changed its crystal correction by delta_ppb: move every stored CFO to
+// match what it will measure from now on.
+void dc_shift_cfo(dc_state_t *s, int32_t delta_ppb);
 
 #ifdef __cplusplus
 }

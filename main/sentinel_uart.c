@@ -299,6 +299,7 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
     bool macro_move = false;
     bool save_base = false;
     bool send_region = false;
+    int32_t ppb_delta = 0;
     uint8_t new_anom = 0;
     lte_cell_rec_t top = {0};
 
@@ -318,6 +319,8 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
         s_rx_frames++;
         switch (m->kind) {
             case SENT_MSG_HB:
+                // The first HB has nothing to compare with: what we hold was measured under it.
+                if (s_region_synced) ppb_delta = m->d.hb.xtal_ppb - s_hb.xtal_ppb;
                 // Uptime going backwards means the S3 rebooted: send REGION again.
                 if (!s_region_synced || m->d.hb.uptime_s < s_hb.uptime_s) {
                     s_region_synced = true;
@@ -370,6 +373,7 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
         snprintf(reg_arg, sizeof(reg_arg), "%u", (unsigned)(cfg.lte_region <= 2 ? cfg.lte_region : 0));
         sentinel_send_cmd("REGION", reg_arg);
     }
+    if (ppb_delta) detector_shift_cfo(ppb_delta);
     if (m->kind == SENT_MSG_CELL) {
         if (macro_move) detector_hint_macro_move();
         if (new_anom) {
