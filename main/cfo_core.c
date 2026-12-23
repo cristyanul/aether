@@ -122,9 +122,9 @@ void cfo_ddc_words_c(const uint32_t *w, size_t n, int16_t *ch37_iq, int16_t *ch3
 // Cost on the S3 per 1.152 ms window, estimated from instruction counts in QEMU (tools/s3_core_test.sh) at one
 // per cycle and 240 MHz, not measured on hardware. Per raw sample: this function 4.7 instructions with the
 // vector kernel, 12.1 without. cfo_ddc_capture: 7.5 (1.44 ms), portable 13.9 (2.67 ms), float version before
-// 33.6 (6.45 ms). With cfo_scan_ble on a quiet window of both channels (0.38 ms) the S3 listens
-// 1.152 / (1.152 + processing) = 39 % of the time, up from 14 %; with one packet in the window the scan takes
-// 7.5 ms and that falls to 11 %.
+// 33.6 (6.45 ms). cfo_scan_ble, both channels of a window: quiet 0.36 ms, one short packet 2.4 ms, one full
+// packet 5.3 ms, two thirds of one channel open to Wi-Fi-like energy 3.5 ms. The S3 listens
+// 1.152 / (1.152 + down-conversion + scan) of the time: 39 %, 23 %, 15 % and 19 %.
 void cfo_ddc_words(const uint32_t *w, size_t n, int16_t *ch37_iq, int16_t *ch38_iq)
 {
     ddc(w, n, ch37_iq, ch38_iq, 2);
@@ -264,7 +264,7 @@ static bool energy_gate(const int16_t *iq, size_t n, cfo_work_t *w)
 }
 
 // atan2 to within 2e-5 rad (Abramowitz and Stegun 4.4.49), a fraction of the cost of atan2f. Zero for 0, 0.
-static float atan2_fast(float y, float x)
+static inline __attribute__((always_inline)) float atan2_fast(float y, float x)
 {
     float ax = fabsf(x), ay = fabsf(y);
     float hi = ax > ay ? ax : ay, lo = ax > ay ? ay : ax;
@@ -656,7 +656,9 @@ static HOT bool solve_fit(const cfo_work_t *w, int nb, float my, float *coef, fl
     float m[FIT_COLS][FIT_COLS + 2] = { { 0 } };
     for (int b = 0; b < nb; b++) {
         fit_row(w, b, nb, per_nb, mean, x);
+#pragma GCC unroll 4
         for (int i = 0; i < FIT_COLS; i++) {
+#pragma GCC unroll 4
             for (int j = i; j < FIT_COLS; j++) m[i][j] += x[i] * x[j];
             m[i][FIT_COLS] += x[i] * (w->ph[b] - my);
         }
@@ -681,6 +683,7 @@ static HOT bool solve_fit(const cfo_work_t *w, int nb, float my, float *coef, fl
     for (int b = 0; b < nb; b++) {
         fit_row(w, b, nb, per_nb, mean, x);
         float e = w->ph[b] - my;
+#pragma GCC unroll 4
         for (int i = 0; i < FIT_COLS; i++) e -= coef[i] * x[i];
         sse += e * e;
         if (fabsf(e) > rmax) rmax = fabsf(e);
