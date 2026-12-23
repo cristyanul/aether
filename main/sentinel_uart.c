@@ -59,11 +59,13 @@ static portMUX_TYPE      s_decoy_mux = portMUX_INITIALIZER_UNLOCKED;
 static own_decoys_t      s_decoys;
 
 #define SELFTEST_TIMEOUT_MS 5000u
+// Older firmware stored up to 24 records; a smaller buffer would not load them at all.
+#define LTE_STORED_MAX      24
 
 static void lte_save_baseline_unlocked(void)
 {
-    lte_baseline_rec_t recs[LTE_MAX_CELLS] = {0};
-    int n = lte_export_baseline(&s_lte, recs, LTE_MAX_CELLS);
+    lte_baseline_rec_t recs[LTE_MAX_BASELINE] = {0};
+    int n = lte_export_baseline(&s_lte, recs, LTE_MAX_BASELINE);
     if (n <= 0) return;
     nvs_handle_t h;
     if (nvs_open(LTE_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
@@ -77,7 +79,7 @@ static int lte_load_baseline_unlocked(uint32_t t)
 {
     nvs_handle_t h;
     if (nvs_open(LTE_NVS_NS, NVS_READONLY, &h) != ESP_OK) return 0;
-    lte_baseline_rec_t recs[LTE_MAX_CELLS];
+    lte_baseline_rec_t recs[LTE_STORED_MAX];
     size_t sz = sizeof(recs);
     esp_err_t err = nvs_get_blob(h, LTE_NVS_BASE_KEY, recs, &sz);
     bool old = (err == ESP_ERR_NVS_NOT_FOUND);
@@ -265,6 +267,15 @@ bool sentinel_send_cmd(const char *cmd, const char *arg)
     return w == len;
 }
 
+void sentinel_region_changed(void)
+{
+    if (!s_lock) return;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        lte_new_region(&s_lte);
+        xSemaphoreGive(s_lock);
+    }
+}
+
 void sentinel_begin_safe(void)
 {
     if (!s_lock) return;
@@ -327,7 +338,7 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
                 break;
             case SENT_MSG_SCAN_END:
                 save_base = s_lte.scan_learning;   // this scan added to the baseline
-                new_anom = lte_on_scan_end(&s_lte, t);
+                new_anom = lte_on_scan_end(&s_lte, m->d.scan_end.ncells, t);
                 macro_move = lte_take_macro_move(&s_lte);
                 if (new_anom) top = s_lte.top_anom;
                 break;
@@ -415,6 +426,11 @@ static void sentinel_rx_task(void *arg)
                      (unsigned long)raw_bytes,
                      (int)is_connected_unlocked(t));
             last_log_ms = t;
+            // Flags end after their hour even when the S3 sends no more scans.
+            if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(10)) == pdTRUE) {
+                lte_expire(&s_lte, t);
+                xSemaphoreGive(s_lock);
+            }
         }
         if (!config_get()->sentinel_enabled) {
             vTaskDelay(pdMS_TO_TICKS(500));

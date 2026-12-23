@@ -13,8 +13,8 @@
 extern "C" {
 #endif
 
-#define LTE_MAX_CELLS    24
-#define LTE_MAX_BASELINE 16   // the rest stays free for the cells around here
+#define LTE_MAX_CELLS    96   // 3 bands x 32 cells; the rest of them remembers where we were
+#define LTE_MAX_BASELINE 16   // also the size of a buffer for stored records
 
 // Anomaly bitmask flags raised on suspicious LTE cells.
 typedef enum {
@@ -23,7 +23,7 @@ typedef enum {
     LTE_ANOM_FOLLOWING_CELL = 0x04, // non-baseline cell that survived 2 moves
 } lte_anom_flags_t;
 
-// Identity is band + mhz_x10 + PCI.
+// Identity is PLMN + cell_id when decoded, band + mhz_x10 + PCI when not.
 typedef struct {
     uint16_t mhz_x10;       // 0 = baseline stored without it: any frequency, until seen
     uint16_t pci;
@@ -34,14 +34,18 @@ typedef struct {
     uint8_t  moves;         // moves a non-baseline cell survived
     bool     baseline;      // true if learned during a safe window
     bool     in_ref;        // in the reference set: what belongs to this place
+    bool     sighted;       // heard once at this place: the next sighting joins the reference
     bool     seen;          // since the last scan end
+    bool     decoded;       // cell_id decoded since the last scan end
+    bool     named;         // cell_id decoded at this place
     bool     seen_prev;     // in the scan before
     bool     is_new;        // first seen since the last scan end
     bool     changed;       // decoded cell_id or TAC changed since the last scan end
     bool     removed;       // unseen for 10 minutes: not listed, but remembered until a move
     bool     returned;      // was removed and came back: not a first sighting at this place
     bool     owed;          // missed in the scan that moved: the next one may still credit it
-    // Reference cells only:
+    bool     tac_pending;   // new and strong, but its TAC was not decoded yet
+    // p and n: reference cells. m: also a sighted one.
     uint16_t p;             // how often a scan detects it while it is around, x 65536
     uint8_t  n;             // updates of p since it joined, up to where p stops learning faster
     uint8_t  m;             // scans missed in a row, not yet counted into p
@@ -61,6 +65,10 @@ typedef struct {
     bool     scan_learning;      // learning was on at some time since the last scan end
     uint32_t learn_until_ms;
     float    tac_evidence;       // that a new strongest cell is really new: see the TAC rule
+    uint16_t frames;             // CELL frames since the last scan end
+    uint8_t  settling;           // scans left that only rebuild the reference: the region changed
+    uint8_t  since_move;         // scans since the reference was started over, up to 255
+    bool     unconfirmed;        // the reference is as loaded: none of it has been heard yet
     bool     macro_moved_pending;
 
     uint8_t        active_anom_mask;
@@ -73,9 +81,17 @@ void lte_begin_safe(lte_state_t *s, uint32_t now_ms, uint32_t dur_ms);
 // Record one CELL report from the S3 Sentinel. Nothing is decided here.
 void lte_ingest_cell(lte_state_t *s, const sentinel_cell_t *c, uint32_t now_ms);
 
-// Judge the scan that just ended: moves, anomalies, expiry. Returns the newly
-// raised anomaly flags; top_anom is then the strongest cell that raised one.
-uint8_t lte_on_scan_end(lte_state_t *s, uint32_t now_ms);
+// Judge the scan that just ended: moves, anomalies, expiry. `ncells` is the number
+// of CELL reports the scan sent; with fewer received, silence proves nothing.
+// Returns the newly raised anomaly flags; top_anom is then the strongest cell
+// that raised one.
+uint8_t lte_on_scan_end(lte_state_t *s, uint16_t ncells, uint32_t now_ms);
+
+// Drop flags older than an hour. Call regularly: scan ends may stop coming.
+void lte_expire(lte_state_t *s, uint32_t now_ms);
+
+// The S3 changed LTE region: other bands, so what was heard here starts over.
+void lte_new_region(lte_state_t *s);
 
 // Consume a pending move (zero-GPS macro-location movement hint).
 bool lte_take_macro_move(lte_state_t *s);

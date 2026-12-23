@@ -57,7 +57,7 @@ static uint32_t scan_t(int k) { return (uint32_t)k * SCAN_MS + 1000u; }
 static uint8_t scan_place(lte_state_t *s, int k, int first, int n, uint16_t tac)
 {
     for (int i = 0; i < n; i++) see(s, first + i, tac, -550 - 30 * i + noise_x10(), scan_t(k));
-    return lte_on_scan_end(s, scan_t(k) + 1000u);
+    return lte_on_scan_end(s, 0, scan_t(k) + 1000u);
 }
 
 // Six cells around one spot, the two weakest in the next tracking area.
@@ -74,7 +74,7 @@ static void sim_standing(const char *name, int lost_scan_pct)
                 if (chance(80)) see(&s, i + 1, i < 4 ? 100 : 101, sig[i] + noise_x10(), scan_t(k));
             }
             if (chance(lost_scan_pct)) continue;   // the SCAN frame never arrived
-            if (lte_on_scan_end(&s, scan_t(k) + 1000u)) anoms++;
+            if (lte_on_scan_end(&s, 0, scan_t(k) + 1000u)) anoms++;
             if (lte_take_macro_move(&s)) moves++;
         }
     }
@@ -93,7 +93,7 @@ static void sim_two_cells(int gap_x10)
         for (int k = 0; k < 20; k++) {
             see(&s, 1, 100, -600 + noise_x10(), scan_t(k));
             see(&s, 2, 101, -600 - gap_x10 + noise_x10(), scan_t(k));
-            if (lte_on_scan_end(&s, scan_t(k) + 1000u)) anoms++;
+            if (lte_on_scan_end(&s, 0, scan_t(k) + 1000u)) anoms++;
             if (lte_take_macro_move(&s)) moves++;
         }
     }
@@ -137,7 +137,7 @@ static void sim_corridor(int every, int scans, int within)
     for (int k = 0; k < scans; k++) {
         for (int i = 0; i < 6; i++) see(&s, 1 + k / every + i, 100, -600 + noise_x10(), scan_t(k));
         if (k >= 2) see(&s, 450, 100, -650 + noise_x10(), scan_t(k));   // not in the learning window
-        lte_on_scan_end(&s, scan_t(k) + 1000u);
+        lte_on_scan_end(&s, 0, scan_t(k) + 1000u);
         if (lte_take_macro_move(&s)) moves++;
         if (!delay && (flags_of(&s, 450) & LTE_ANOM_FOLLOWING_CELL)) delay = k - 2 + 1;
         for (int i = 0; i < s.ncells; i++) {
@@ -218,7 +218,7 @@ static void sim_undecoded(void)
         sentinel_cell_t c = mk_cell(1, 100, -550);
         if (j & 1) { c.cell_id = 0; c.tac = 0; c.plmn = 0; }
         lte_ingest_cell(&s, &c, scan_t(k + j));
-        if (lte_on_scan_end(&s, scan_t(k + j) + 1000u)) anoms++;
+        if (lte_on_scan_end(&s, 0, scan_t(k + j) + 1000u)) anoms++;
         lte_take_macro_move(&s);
     }
     int records = 0;
@@ -241,7 +241,7 @@ static void sim_boot_elsewhere(void)
     int anoms = 0, moves = 0;
     for (int k = 0; k < 20; k++) {
         for (int i = 0; i < 6; i++) see(&s, 201 + i, 900, -350 - 30 * i + noise_x10(), scan_t(k));
-        if (lte_on_scan_end(&s, scan_t(k) + 1000u)) anoms++;
+        if (lte_on_scan_end(&s, 0, scan_t(k) + 1000u)) anoms++;
         if (lte_take_macro_move(&s)) moves++;
     }
     printf("boot in another city:               %d move, %d anomalies\n", moves, anoms);
@@ -273,7 +273,7 @@ static uint8_t scan_at(lte_state_t *s, int k, const place_t *p, const int sig[8]
     for (int i = 0; i < p->n; i++) {
         if (chance(p->pct[i])) see(s, first + i, i % 2 ? 101 : 100, sig[i] + noise_x10(), scan_t(k));
     }
-    return lte_on_scan_end(s, scan_t(k) + 1000u);
+    return lte_on_scan_end(s, 0, scan_t(k) + 1000u);
 }
 
 static void stand(const place_t *p, int *moves, int *anoms)
@@ -331,6 +331,302 @@ static void sim_moves(const char *name, const place_t *p, int within, int min_of
     assert(got >= min_of_1000);
 }
 
+// ---- towns, corridors and many towers ----
+// Towers differ in how often they are heard, sit in several tracking areas, and SIB1 is decoded in
+// half of the scans. Signals follow from the detection rate, as above.
+
+// A sighting of tower `id`: identity only when SIB1 was decoded.
+static void hear(lte_state_t *s, int id, uint16_t tac, int sig_x10, uint32_t t)
+{
+    sentinel_cell_t c = mk_cell(id, tac, sig_x10 + noise_x10());
+    if (!chance(50)) { c.plmn = 0; c.tac = 0; c.cell_id = 0; }
+    lte_ingest_cell(s, &c, t);
+}
+
+static int sig_for(int pct)
+{
+    double r = pct / 100.0;
+    int above = pct >= 100 ? 200 : (int)lround(20.0 * log(r / (1.0 - r)));
+    return FLOOR_X10 + above;
+}
+
+static int pct_of(int id)
+{
+    static const int pct[5] = { 30, 50, 70, 80, 95 };
+    return pct[(((uint32_t)id * 2654435761u) >> 16) % 5u];
+}
+
+static void tower(lte_state_t *s, int id, uint16_t tac, uint32_t t)
+{
+    if (chance(pct_of(id))) hear(s, id, tac, sig_for(pct_of(id)) + (id * 7 % 21) - 10, t);
+}
+
+#define FOLLOWER 450
+
+static bool follower_flagged(const lte_state_t *s)
+{
+    for (int i = 0; i < s->ncells; i++) {
+        if (s->cells[i].pci == FOLLOWER && (s->cells[i].anom_flags & LTE_ANOM_FOLLOWING_CELL)) return true;
+    }
+    return false;
+}
+
+// `view` towers in sight, one replaced every `slide` scans; 16 baseline cells means leaving home.
+static int corridor_runs(int view, int baseline, int slide, bool alternate)
+{
+    int flagged = 0;
+    for (int run = 0; run < 50; run++) {
+        lte_state_t s;
+        lte_init(&s);
+        int k = 0;
+        if (baseline) {
+            lte_begin_safe(&s, 0, SAFE_MS);
+            for (; k < 10; k++) {
+                for (int i = 0; i < baseline; i++) tower(&s, 1 + i, (uint16_t)(100 + i / 8), scan_t(k));
+                if (k >= 2) hear(&s, FOLLOWER, 100, -650, scan_t(k));
+                lte_on_scan_end(&s, 0, scan_t(k) + 1000u);
+            }
+        }
+        bool got = false;
+        for (int n = 0; n < 160; n++, k++) {
+            for (int i = 0; i < view; i++) {
+                int id = 30 + run * 3 + n / slide + i;
+                tower(&s, id, (uint16_t)(200 + id / 8), scan_t(k));
+            }
+            if (!alternate || (n & 1)) hear(&s, FOLLOWER, 100, -650, scan_t(k));
+            lte_on_scan_end(&s, 0, scan_t(k) + 1000u);
+            lte_take_macro_move(&s);
+            got = got || follower_flagged(&s);
+        }
+        flagged += got;
+    }
+    return flagged;
+}
+
+static void sim_corridors(void)
+{
+    for (int alternate = 0; alternate <= 1; alternate++) {
+        for (int view = 12; view <= 20; view += 8) {
+            for (int baseline = 0; baseline <= 16; baseline += 16) {
+                for (int slide = 1; slide <= 2; slide++) {
+                    int got = corridor_runs(view, baseline, slide, alternate);
+                    printf("corridor %2d towers, %2d baseline, slide %d%s: follower flagged %d/50\n",
+                           view, baseline, slide, alternate ? ", every other scan" : "", got);
+                    assert(got >= (alternate ? 45 : 48));
+                }
+            }
+        }
+    }
+}
+
+// Home (6 cells), then four places of `towers` towers each, 5 scans at every one.
+static void sim_four_places(int towers)
+{
+    int flagged = 0;
+    for (int run = 0; run < 100; run++) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        int k = 0;
+        for (; k < 20; k++) {
+            for (int i = 0; i < 6; i++) if (chance(80)) hear(&s, 1 + i, (uint16_t)(100 + i / 4), sig_for(80) - 25 + 10 * i, scan_t(k));
+            if (k >= 5) hear(&s, FOLLOWER, 100, -770, scan_t(k));
+            lte_on_scan_end(&s, 0, scan_t(k) + 1000u);
+            lte_take_macro_move(&s);
+        }
+        for (int n = 0; n < 20; n++, k++) {
+            int place = n / 5;
+            for (int i = 0; i < towers; i++) {
+                if (chance(80)) hear(&s, 30 + place * 20 + i, (uint16_t)(200 + place * 4 + i / 4),
+                                     sig_for(80) - 30 + 60 * i / towers, scan_t(k));
+            }
+            hear(&s, FOLLOWER, 100, -770, scan_t(k));
+            lte_on_scan_end(&s, 0, scan_t(k) + 1000u);
+            lte_take_macro_move(&s);
+        }
+        flagged += follower_flagged(&s);
+    }
+    printf("four places of %2d towers, 5 scans each: follower flagged %d/100\n", towers, flagged);
+    assert(flagged >= 95);
+}
+
+// A town: towers on a jittered grid, path loss with exponent 3.5, shadowing that changes every
+// 500 m, tracking areas 6 km wide. A model, not a measurement.
+static double unit(void) { return rnd() / 4294967296.0; }
+static double gauss(void) { double v = -6; for (int i = 0; i < 12; i++) v += unit(); return v; }
+static uint32_t mix(uint32_t a) { a ^= a >> 16; a *= 0x45d9f3bu; a ^= a >> 16; a *= 0x45d9f3bu; return a ^ (a >> 16); }
+
+typedef struct {
+    double spacing_km, tx_db;   // tx_db: signal 1 km from a tower
+    int reach;                  // grid squares looked at each way
+    double heard_per_scan;      // result
+} town_t;
+
+static void town_scan(lte_state_t *s, town_t *town, double x, double y, uint32_t seed, int k)
+{
+    int gx = (int)floor(x / town->spacing_km), gy = (int)floor(y / town->spacing_km);
+    for (int i = -town->reach; i <= town->reach; i++) {
+        for (int j = -town->reach; j <= town->reach; j++) {
+            int a = gx + i, b = gy + j;
+            uint32_t h = mix((uint32_t)a * 73856093u ^ (uint32_t)b * 19349663u ^ seed);
+            double tx = (a + (h % 1000) / 1000.0) * town->spacing_km;
+            double ty = (b + (h / 1000 % 1000) / 1000.0) * town->spacing_km;
+            double dist = hypot(tx - x, ty - y);
+            if (dist < 0.05) dist = 0.05;
+            uint32_t cx = (uint32_t)(int)floor(x / 0.5), cy = (uint32_t)(int)floor(y / 0.5);
+            double shadow = 0;
+            for (uint32_t n = 0; n < 6; n++) {
+                shadow += mix(h * 7919u + cx * 104729u + cy * 1299709u + seed + n * 31u) / 4294967296.0;
+            }
+            double db = town->tx_db - 35 * log10(dist) + (shadow - 3) / 0.707 * 7 + gauss();
+            if (unit() >= 1 / (1 + exp(-(db + 80) / 2))) continue;
+            town->heard_per_scan++;
+            sentinel_cell_t c = {0};
+            uint32_t carrier = (h >> 8) % 3;
+            c.mhz_x10 = (uint16_t)(18400 + carrier * 100);
+            c.band = 3;
+            c.pci = (uint16_t)(((a + 2200) % 22) * 22 + (b + 2200) % 22);
+            c.sig_db_x10 = (int16_t)(db * 10);
+            c.width_mhz = 10;
+            if (chance(50)) {
+                c.plmn = PLMN + carrier;
+                c.tac = (uint16_t)(100 + ((int)floor(tx / 6) & 15) * 16 + ((int)floor(ty / 6) & 15));
+                c.cell_id = 1 + (h & 0xffffff);
+            }
+            lte_ingest_cell(s, &c, scan_t(k));
+        }
+    }
+}
+
+typedef struct { int flagged, flag_scans, following, strong_tac; double moves; } trips_t;
+
+// 300 trips: 20 scans parked at home, then 2 hours at 30 km/h with a wandering heading.
+static trips_t drive(town_t *town, bool follower)
+{
+    trips_t t = {0};
+    double scans = 0;
+    for (int trip = 0; trip < 300; trip++) {
+        uint32_t seed = rnd();
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        double x = 0, y = 0, heading = unit() * 6.283;
+        int got = 0;
+        bool following = false;
+        for (int k = 0; k < 60; k++) {
+            if (k >= 20) {
+                heading += gauss() * 0.3;
+                x += cos(heading) * 1.5;
+                y += sin(heading) * 1.5;
+            }
+            town_scan(&s, town, x, y, seed, k);
+            scans++;
+            if (follower && k >= 5) hear(&s, 503, 100, -600, scan_t(k));
+            uint8_t fresh = lte_on_scan_end(&s, 0, scan_t(k) + 1000u);
+            bool moved = lte_take_macro_move(&s);
+            if (k < 20) continue;
+            t.moves += moved;
+            t.strong_tac += (fresh & (LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH)) != 0;
+            for (int i = 0; i < s.ncells; i++) {
+                if (!(s.cells[i].anom_flags & LTE_ANOM_FOLLOWING_CELL)) continue;
+                if (follower && s.cells[i].pci == 503) { if (!got) got = k - 19; }
+                else following = true;
+            }
+        }
+        if (got) { t.flagged++; t.flag_scans += got; }
+        t.following += following;
+    }
+    town->heard_per_scan /= scans;
+    return t;
+}
+
+static void sim_town(void)
+{
+    town_t town = { 2.5, -60, 6, 0 };
+    trips_t with = drive(&town, true);
+    printf("town, %.1f heard/scan, follower: flagged in %d/300 after %d scans, %.1f moves/trip\n",
+           town.heard_per_scan, with.flagged, with.flagged ? with.flag_scans / with.flagged : 0,
+           with.moves / 300);
+    town.heard_per_scan = 0;
+    trips_t without = drive(&town, false);
+    printf("town, no follower: FOLLOWING in %d/300 trips, %.2f STRONG/TAC alarms per trip\n",
+           without.following, without.strong_tac / 300.0);
+    assert(with.flagged >= 285);
+    assert(without.following <= 6);
+    assert(without.strong_tac <= 90);
+}
+
+// Report only: a few towers that reach far.
+static void sim_sparse(void)
+{
+    town_t sparse = { 8.0, -52, 3, 0 };
+    trips_t t = drive(&sparse, false);
+    printf("sparse area, %.1f heard/scan, no follower: FOLLOWING in %d/300 trips, %.1f moves/trip\n",
+           sparse.heard_per_scan, t.following, t.moves / 300);
+}
+
+// Boot far from where 1 to 6 cells were saved.
+static void sim_boot_far(int saved)
+{
+    int alarmed = 0;
+    for (int run = 0; run < 2000; run++) {
+        lte_baseline_rec_t b[6] = {0};
+        for (int i = 0; i < saved; i++) {
+            int id = (int)(rnd() % 1500u);
+            sentinel_cell_t c = mk_cell(id, 100, sig_for(pct_of(id)));
+            b[i] = (lte_baseline_rec_t){ .band = c.band, .pci = c.pci, .tac = c.tac, .plmn = c.plmn,
+                                         .cell_id = c.cell_id, .sig_x10 = c.sig_db_x10, .mhz_x10 = c.mhz_x10 };
+        }
+        lte_state_t s;
+        lte_init(&s);
+        lte_import_baseline(&s, b, saved, 0);
+        int towers = 3 + (int)(rnd() % 10u), first = 2000 + (int)(rnd() % 1500u);
+        uint8_t any = 0;
+        for (int k = 0; k < 20; k++) {
+            for (int i = 0; i < towers; i++) tower(&s, first + i, (uint16_t)(300 + i / 3), scan_t(k));
+            any |= lte_on_scan_end(&s, 0, scan_t(k) + 1000u);
+            lte_take_macro_move(&s);
+        }
+        alarmed += any != 0;
+    }
+    printf("boot elsewhere, %d saved:           %d of 2000 boots with an anomaly\n", saved, alarmed);
+    assert(alarmed <= 20);
+}
+
+// 24 h without moving, 200 times. `away` first learns a home, then stands somewhere else.
+static void sim_stand_many(int towers, bool away)
+{
+    int moves = 0, anoms = 0;
+    for (int run = 0; run < 200; run++) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        int k = 0;
+        if (away) {
+            for (; k < 10; k++) {
+                for (int i = 0; i < 6; i++) hear(&s, 1 + i, 100, -550 - 30 * i, scan_t(k));
+                lte_on_scan_end(&s, 0, scan_t(k) + 1000u);
+                lte_take_macro_move(&s);
+            }
+        }
+        for (int n = 0; n < 480; n++, k++) {
+            for (int i = 0; i < towers; i++) {
+                int id = 30 + run + i;
+                tower(&s, id, (uint16_t)(100 + i / 4), scan_t(k));
+            }
+            uint8_t fresh = lte_on_scan_end(&s, 0, scan_t(k) + 1000u);
+            bool moved = lte_take_macro_move(&s);
+            if (away && n < 5) continue;   // arriving
+            anoms += fresh != 0;
+            moves += moved;
+        }
+    }
+    printf("standing %s %2d towers heard:     200 x 24 h: %d false moves, %d anomalies\n",
+           away ? "away, " : "still,", towers, moves, anoms);
+    assert(moves <= 10);
+    assert(anoms <= 2);
+}
+
 // ---- single rules ----
 
 static void test_known_cell_changes(void)
@@ -340,13 +636,13 @@ static void test_known_cell_changes(void)
     sentinel_cell_t c = mk_cell(2, 100, -580);
     c.cell_id = 4242;
     lte_ingest_cell(&s, &c, scan_t(k));
-    assert(lte_on_scan_end(&s, scan_t(k) + 1000u) == LTE_ANOM_TAC_MISMATCH);
+    assert(lte_on_scan_end(&s, 0, scan_t(k) + 1000u) == LTE_ANOM_TAC_MISMATCH);
     assert(s.top_anom.pci == 2);
 
     k = settle(&s);
     c = mk_cell(2, 555, -580);
     lte_ingest_cell(&s, &c, scan_t(k));
-    assert(lte_on_scan_end(&s, scan_t(k) + 1000u) == LTE_ANOM_TAC_MISMATCH);
+    assert(lte_on_scan_end(&s, 0, scan_t(k) + 1000u) == LTE_ANOM_TAC_MISMATCH);
 }
 
 static void test_scan_timing(void)
@@ -356,7 +652,7 @@ static void test_scan_timing(void)
 
     // An empty scan changes nothing, and nothing is decided before the scan ends.
     lte_state_t before = s;
-    assert(lte_on_scan_end(&s, scan_t(k)) == 0);
+    assert(lte_on_scan_end(&s, 0, scan_t(k)) == 0);
     assert(!lte_take_macro_move(&s) && s.ncells == before.ncells);
     assert(memcmp(s.cells, before.cells, sizeof(s.cells)) == 0);
     for (int i = 0; i < 6; i++) see(&s, 101 + i, 200, -500, scan_t(k + 1));
@@ -367,7 +663,7 @@ static void test_scan_timing(void)
     uint32_t t = scan_t(k);
     for (int n = 0; n < 6; n++, t += 5000u) {
         for (int i = 0; i < 6; i++) if (n != 3 || i) see(&s, 1 + i, 100, -550 - 30 * i, t);
-        assert(lte_on_scan_end(&s, t + 1000u) == 0);
+        assert(lte_on_scan_end(&s, 0, t + 1000u) == 0);
         assert(!lte_take_macro_move(&s));
     }
 }
@@ -407,7 +703,7 @@ static void test_long_absence(void)
     uint16_t p = find(&s, 70)->p;
     for (int j = 0; j < 600; j++) {
         assert(scan_place(&s, k + j, 1, 6, 100) == 0 && !lte_take_macro_move(&s));
-        if (j % 7 == 0) assert(lte_on_scan_end(&s, scan_t(k + j) + 2000u) == 0);   // empty: not a miss
+        if (j % 7 == 0) assert(lte_on_scan_end(&s, 0, scan_t(k + j) + 2000u) == 0);   // empty: not a miss
     }
     assert(find(&s, 70)->removed && find(&s, 70)->in_ref);
     assert(find(&s, 70)->m == UINT8_MAX && find(&s, 70)->p == p);
@@ -508,43 +804,179 @@ static void test_learning_ends_mid_scan(void)
         for (int i = 0; i < 6; i++) {
             see(&s, 1 + i, (uint16_t)(100 + i), -800 + 60 * i, i < first_late ? 9000 : 11000);
         }
-        assert(lte_on_scan_end(&s, 12000) == 0);
+        assert(lte_on_scan_end(&s, 0, 12000) == 0);
         assert(!lte_take_macro_move(&s) && !lte_has_anomaly(&s));
         for (int i = 0; i < s.ncells; i++) assert(s.cells[i].baseline == (i < first_late));
         // The same cells at the next scan raise nothing either.
         for (int i = 0; i < 6; i++) see(&s, 1 + i, (uint16_t)(100 + i), -800 + 60 * i, 190000);
-        assert(lte_on_scan_end(&s, 191000) == 0);
+        assert(lte_on_scan_end(&s, 0, 191000) == 0);
         assert(!lte_take_macro_move(&s));
     }
 }
 
+// A full table gives up, in this order: memories, stored cells away from the reference, absent
+// reference cells (least reliable first). Never a flagged cell or one of this scan.
 static void test_table_full(void)
 {
     lte_state_t s;
-    int k = settle(&s);
-    see(&s, 50, 999, -300, scan_t(k));
-    assert(scan_place(&s, k, 1, 6, 100));
-    // 40 weak cells in one scan: baseline and flagged cells stay.
-    for (int i = 0; i < 40; i++) see(&s, 100 + i, 100, -900 - i, scan_t(k + 1));
+    lte_init(&s);
+    for (int i = 0; i < LTE_MAX_CELLS; i++) see(&s, 1 + i, 100, -600, 1000);
     assert(s.ncells == LTE_MAX_CELLS);
-    for (int i = 1; i <= 6; i++) assert(find(&s, i) && find(&s, i)->baseline);
-    assert(find(&s, 50) && flags_of(&s, 50));
-    // A stronger one still gets a place, a weaker one than all does not.
-    see(&s, 160, 100, -400, scan_t(k + 1));
-    see(&s, 161, 100, -1500, scan_t(k + 1));
-    assert(find(&s, 160) && !find(&s, 161));
+    see(&s, 200, 100, -300, 1000);   // all of this scan: no room, however strong
+    assert(!find(&s, 200));
+    s.cells[0].seen = false; s.cells[0].anom_flags = LTE_ANOM_STRONG_UNKNOWN;
+    s.cells[1].seen = false; s.cells[1].baseline = true;
+    s.cells[2].seen = false; s.cells[2].in_ref = true; s.cells[2].p = 1000;
+    s.cells[3].seen = false; s.cells[3].in_ref = true; s.cells[3].p = 50000;
+    s.cells[4].seen = false;         // a memory
+    static const int gone[4] = { 5, 2, 3, 4 };
+    for (int n = 0; n < 4; n++) {
+        see(&s, 201 + n, 100, -900, 1000);
+        assert(find(&s, 201 + n) && !find(&s, gone[n]));
+    }
+    see(&s, 210, 100, -300, 1000);
+    assert(!find(&s, 210) && find(&s, 1));
 
-    // "I'm safe" in many places: the oldest baseline goes, room for the surroundings stays.
+    // "I'm safe" in many places: the oldest baseline goes, the stored records stay within theirs.
     lte_init(&s);
     for (int place = 0; place < 6; place++) {
         uint32_t t = (uint32_t)place * 3600000u;
         lte_begin_safe(&s, t, 10000);
         for (int i = 0; i < 6; i++) see(&s, 1 + place * 10 + i, 100, -600, t + 1000u);
-        lte_on_scan_end(&s, t + 2000u);
+        lte_on_scan_end(&s, 0, t + 2000u);
     }
     lte_baseline_rec_t saved[LTE_MAX_CELLS];
     assert(lte_export_baseline(&s, saved, LTE_MAX_CELLS) == LTE_MAX_BASELINE);
     for (int i = 0; i < 6; i++) assert(find(&s, 51 + i) && find(&s, 51 + i)->baseline);
+}
+
+// Another tower that reuses a PCI leaves the record of one that is not around alone.
+static void test_pci_reuse(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    scan_place(&s, k, 101, 6, 100);
+    assert(lte_take_macro_move(&s));
+    sentinel_cell_t c = mk_cell(2, 100, -900);
+    c.cell_id = 4242;
+    lte_ingest_cell(&s, &c, scan_t(k + 1));
+    assert(scan_place(&s, k + 1, 101, 6, 100) == 0);
+    int records = 0;
+    for (int i = 0; i < s.ncells; i++) records += s.cells[i].pci == 2;
+    assert(records == 2 && find(&s, 2)->cell_id == 1002 && !find(&s, 2)->changed);
+}
+
+// PLMN + cell_id keeps the record across PCI and frequency; two at once are two records.
+static void test_identity_follows_tower(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    sentinel_cell_t c = mk_cell(2, 100, -580);
+    c.pci = 300;
+    c.mhz_x10 = 8000;
+    lte_ingest_cell(&s, &c, scan_t(k));
+    assert(s.ncells == 6);
+    assert(lte_on_scan_end(&s, 0, scan_t(k) + 1000u) == 0);
+    see(&s, 2, 100, -580, scan_t(k + 1));   // back on its old PCI
+    assert(s.ncells == 6);
+    c.pci = 301;
+    lte_ingest_cell(&s, &c, scan_t(k + 1));
+    assert(s.ncells == 7);
+}
+
+// Heard now and then: part of the place at the second sighting, the misses counted.
+static void test_joins_at_second_sighting(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    for (int j = 0; j < 5; j++) {
+        if (j == 0 || j == 4) see(&s, 70, 100, -800, scan_t(k + j));
+        assert(scan_place(&s, k + j, 1, 6, 100) == 0);
+        assert(find(&s, 70)->in_ref == (j == 4));
+    }
+    assert(find(&s, 70)->p < 32768u);   // below what a cell starts with
+}
+
+// The old format had no frequency: decoded and not decoded, one tower was often stored twice.
+static void test_old_twins_merge(void)
+{
+    lte_baseline_rec_t old[3] = {
+        { .band = 3, .pci = 1, .sig_x10 = -700 },
+        { .band = 3, .pci = 1, .tac = 100, .plmn = PLMN, .cell_id = 1001, .sig_x10 = -550 },
+        { .band = 3, .pci = 2, .sig_x10 = -580 },
+    };
+    lte_state_t s;
+    lte_init(&s);
+    lte_import_baseline(&s, old, 3, 0);
+    assert(s.ncells == 2 && s.cells[0].cell_id == 1001 && s.cells[0].sig_x10 == -550);
+}
+
+// Other bands after a region change: a new place, without a move or an anomaly.
+static void test_new_region(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    see(&s, 70, 100, -800, scan_t(k));
+    scan_place(&s, k++, 1, 6, 100);
+    lte_new_region(&s);
+    assert(s.ncells == 6);
+    for (int j = 0; j < 20; j++, k++) {
+        // The first scan end is still of the old bands: the S3 was in the middle of it.
+        assert(scan_place(&s, k, j ? 101 : 1, 6, j ? 200 : 100) == 0);
+        assert(!lte_take_macro_move(&s));
+    }
+}
+
+// Frames lost on the UART: what did not arrive may well have been heard.
+static void test_incomplete_scan(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    float evidence = s.tac_evidence;
+    for (int j = 0; j < 20; j++) {
+        see(&s, 1, 100, -550, scan_t(k + j));
+        assert(lte_on_scan_end(&s, 6, scan_t(k + j) + 1000u) == 0 && !lte_take_macro_move(&s));
+    }
+    assert(find(&s, 2)->m == 0 && s.tac_evidence == evidence);
+}
+
+// SIB1 decoded only later: checked then, against what was known at the first sighting.
+static void test_late_tac(void)
+{
+    for (int move = 0; move <= 1; move++) {
+        lte_state_t s;
+        int k = settle(&s);
+        sentinel_cell_t c = mk_cell(50, 999, -500);   // strongest, under the 15 dB margin
+        sentinel_cell_t blind = c;
+        blind.plmn = 0;
+        blind.tac = 0;
+        blind.cell_id = 0;
+        lte_ingest_cell(&s, &blind, scan_t(k));
+        assert(scan_place(&s, k++, 1, 6, 100) == 0);
+        if (move) {
+            lte_ingest_cell(&s, &blind, scan_t(k));
+            scan_place(&s, k++, 101, 6, 100);
+            assert(lte_take_macro_move(&s));
+        }
+        lte_ingest_cell(&s, &c, scan_t(k));
+        uint8_t f = scan_place(&s, k, move ? 101 : 1, 6, 100);
+        assert(f == (move ? 0 : LTE_ANOM_TAC_MISMATCH));
+    }
+}
+
+// The S3 goes quiet after an alarm: the flag still ends after its hour.
+static void test_flag_expires_without_scans(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    see(&s, 50, 999, -300, scan_t(k));
+    assert(scan_place(&s, k, 1, 6, 100));
+    uint32_t raised = scan_t(k) + 1000u;
+    lte_expire(&s, raised + 3599000u);
+    assert(lte_has_anomaly(&s));
+    lte_expire(&s, raised + 3600000u);
+    assert(!lte_has_anomaly(&s));
+    printf("alarm, then no more scans:          cleared after 60 min\n");
 }
 
 // A baseline saved without its frequency matches on band and PCI, then takes the frequency seen.
@@ -584,6 +1016,18 @@ int main(void)
     sim_moves("d: 6 x 0.8 to 6 others", &PLACE_6, 2, 990);
     sim_moves("e: a to another a", &PLACE_A, 3, 950);
     sim_moves("f: b to another b", &PLACE_B, 10, 0);
+    sim_corridors();
+    sim_four_places(6);
+    sim_four_places(10);
+    sim_four_places(14);
+    sim_town();
+    sim_sparse();
+    for (int saved = 1; saved <= 6; saved++) sim_boot_far(saved);
+    sim_stand_many(5, false);
+    sim_stand_many(12, false);
+    sim_stand_many(23, false);
+    sim_stand_many(5, true);
+    sim_stand_many(12, true);
     /* SINGLE RULES */
     test_known_cell_changes();
     test_scan_timing();
@@ -598,6 +1042,14 @@ int main(void)
     test_learning_ends_mid_scan();
     test_table_full();
     test_import_without_frequency();
+    test_pci_reuse();
+    test_identity_follows_tower();
+    test_joins_at_second_sighting();
+    test_old_twins_merge();
+    test_new_region();
+    test_incomplete_scan();
+    test_late_tac();
+    test_flag_expires_without_scans();
     printf("OK\n");
     return 0;
 }
