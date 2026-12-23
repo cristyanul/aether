@@ -29,7 +29,6 @@ typedef struct {
     bool     ieee154_enabled;
     uint32_t ieee154_chan_mask; // bit c set => use channel c (valid 11..26)
     uint16_t ieee154_beacon_ms; // interval between fake beacons (ms)
-    bool     ieee154_respond;   // also answer beacon requests (keeps RX on)
     bool     thread_enabled;    // also emit a coherent fake Thread/Matter home (needs ieee154_enabled)
 
     // ---- Wi-Fi decoys ----

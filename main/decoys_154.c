@@ -250,7 +250,7 @@ static void task_154(void *arg)
             esp_ieee802154_set_coex_config(coex);
 #endif
             esp_ieee802154_set_rx_when_idle(false);
-            ESP_LOGW(TAG, "802.15.4 sensor/decoy radio starting (promisc RX + ED, respond=%d)", cfg->ieee154_respond);
+            ESP_LOGW(TAG, "802.15.4 sensor/decoy radio starting (promisc RX + ED)");
             t0 = esp_log_timestamp();
             radio_up = true;
         }

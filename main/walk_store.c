@@ -3,7 +3,7 @@
 // off: tasks and interrupts outside IRAM wait (ESP-IDF "Concurrency Constraints for Flash on SPI1").
 #include "walk_store.h"
 #include "events.h"
-#include "remote_alert.h"   // TLS_MIN_FREE
+#include "remote_alert.h"   // TLS_MIN_FREE, remote_alert_ready
 
 #include <errno.h>
 #include <stdio.h>
@@ -22,6 +22,7 @@
 static const char *TAG = "aether-walk";
 
 #define LOGS_MAX   65536u    // the two event logs, 32 KB each
+#define JOIN_FREE  16384u    // allowance for joining the Wi-Fi before the HTTPS request; not measured on hardware
 #define FS_SLACK   16384u    // LittleFS writes a block anew before it frees the old one
 
 // Only while a recording runs: the packer with its numbers, and two blocks, one filling while the other is
@@ -142,13 +143,14 @@ void walk_store_put(const walk_rec_t *r)
     xSemaphoreGive(s_lock);
 }
 
-// The buffers for `slots` numbers, only if an HTTPS alert still has room beside them: an alert matters more
-// than a recording.
+// The buffers for `slots` numbers. With an alert webhook in use only if an HTTPS alert still has room beside
+// them: an alert matters more than a recording.
 static mem_t *take_buffers(int slots)
 {
     mem_t *m = malloc(sizeof(*m) + (size_t)slots * sizeof(walk_slot_t));
-    if (m && (heap_caps_get_free_size(MALLOC_CAP_8BIT) < TLS_MIN_FREE ||
-              heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < TLS_MIN_BLOCK)) {
+    if (m && remote_alert_ready() &&
+        (heap_caps_get_free_size(MALLOC_CAP_8BIT) < TLS_MIN_FREE + JOIN_FREE ||
+         heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < TLS_MIN_BLOCK)) {
         free(m);
         m = NULL;
     }

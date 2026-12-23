@@ -92,7 +92,6 @@ void config_set_defaults(aether_cfg_t *c)
     c->ieee154_enabled   = true;
     c->ieee154_chan_mask = 0x07FFF800u; // channels 11..26 inclusive
     c->ieee154_beacon_ms = 100;
-    c->ieee154_respond   = false;       // default off: keeps RX (and radio) light
     c->thread_enabled    = true;        // coherent fake Thread/Matter home
 
     c->wifi_enabled      = true;
@@ -152,7 +151,6 @@ static void config_load_keys(nvs_handle_t h)
     load_bool  (h, "g_en",     &s_cfg.ieee154_enabled);
     nvs_get_u32(h, "g_mask",   &s_cfg.ieee154_chan_mask);
     nvs_get_u16(h, "g_beac",   &s_cfg.ieee154_beacon_ms);
-    load_bool  (h, "g_resp",   &s_cfg.ieee154_respond);
     load_bool  (h, "thr_en",   &s_cfg.thread_enabled);
 
     load_bool  (h, "wifi_en",  &s_cfg.wifi_enabled);
@@ -301,7 +299,6 @@ esp_err_t config_save(void)
     KEEP(nvs_set_u8 (h, "g_en",     s_cfg.ieee154_enabled));
     KEEP(nvs_set_u32(h, "g_mask",   s_cfg.ieee154_chan_mask));
     KEEP(nvs_set_u16(h, "g_beac",   s_cfg.ieee154_beacon_ms));
-    KEEP(nvs_set_u8 (h, "g_resp",   s_cfg.ieee154_respond));
     KEEP(nvs_set_u8 (h, "thr_en",   s_cfg.thread_enabled));
     KEEP(nvs_set_u8 (h, "wifi_en",  s_cfg.wifi_enabled));
     KEEP(nvs_set_u16(h, "wifi_int", s_cfg.wifi_interval_ms));

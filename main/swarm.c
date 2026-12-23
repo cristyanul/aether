@@ -14,8 +14,7 @@
 static const char *TAG = "aether-swarm";
 static QueueHandle_t s_swarm_queue = NULL;   // personas (decoy sharing)
 static QueueHandle_t s_threat_queue = NULL;  // peer threat reports
-static QueueHandle_t s_intel_queue = NULL;   // peer drone/jam/cell intel
-static volatile uint32_t s_peer_intel_count = 0;
+static volatile uint32_t s_peer_intel_count = 0;   // peer drone/jam/cell reports
 static const uint8_t broadcast_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 // Anti-replay counters for OUR outbound frames (see swarm.h). boot_id is loaded
@@ -153,7 +152,6 @@ static void swarm_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *d
         if (!ct_eq(expect, intel.auth, 8)) return;
         if (!replay_ok(recv_info->src_addr, intel.boot_id, intel.seq)) return;
         __atomic_fetch_add(&s_peer_intel_count, 1, __ATOMIC_RELAXED);
-        if (s_intel_queue) xQueueSend(s_intel_queue, &intel, 0);
     }
 }
 
@@ -172,7 +170,6 @@ static void prepare(void)
 
     s_swarm_queue = xQueueCreate(20, sizeof(swarm_persona_t));
     s_threat_queue = xQueueCreate(10, sizeof(swarm_threat_t));
-    s_intel_queue = xQueueCreate(12, sizeof(swarm_intel_t));
 }
 
 // ESP-NOW comes up regardless of the current swarm_enabled setting. The transport is
@@ -185,7 +182,7 @@ void swarm_init(void)
         prepared = true;
         prepare();
     }
-    if (!s_swarm_queue || !s_threat_queue || !s_intel_queue) {
+    if (!s_swarm_queue || !s_threat_queue) {
         ESP_LOGE(TAG, "swarm queue alloc failed; swarm off");
         return;
     }
@@ -284,12 +281,6 @@ void swarm_broadcast_intel(swarm_intel_t *intel)
     if (!swarm_hmac(intel, offsetof(swarm_intel_t, auth), intel->auth)) return;
     esp_err_t err = swarm_send(intel, sizeof(*intel));
     if (err != ESP_OK) ESP_LOGD(TAG, "Swarm intel broadcast failed: %d", err);
-}
-
-bool swarm_receive_intel(swarm_intel_t *out_intel)
-{
-    if (!s_intel_queue) return false;
-    return xQueueReceive(s_intel_queue, out_intel, 0) == pdTRUE;
 }
 
 uint32_t swarm_peer_intel_count(void)

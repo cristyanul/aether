@@ -97,9 +97,6 @@ typedef struct {
 // Stamp magic + auth and broadcast shared drone/jam/cell intel.
 void swarm_broadcast_intel(swarm_intel_t *intel);
 
-// Pop one authenticated peer intel report from the RX queue.
-bool swarm_receive_intel(swarm_intel_t *out_intel);
-
 // Total authenticated peer intel frames received since boot.
 uint32_t swarm_peer_intel_count(void);
 
