@@ -12,6 +12,7 @@ idf_component_register(
         "decoys_thread.c"
         "profiles.c"
         "maintenance.c"
+        "web_core.c"
         "swarm.c"
         "detect_core.c"
         "detector.c"

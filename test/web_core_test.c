@@ -1,0 +1,115 @@
+#include "web_core.h"
+#include <stdio.h>
+#include <string.h>
+
+static int g_fail;
+#define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); g_fail++; } } while (0)
+
+static void test_request_allowed(void) {
+    CHECK(web_request_allowed(NULL, NULL));                              // curl without headers
+    CHECK(web_request_allowed("192.168.4.1", NULL));
+    CHECK(web_request_allowed("192.168.4.1:80", "http://192.168.4.1"));
+    static const char *const bad_host[] = { "evil.example", "192.168.4.1:8080", "192.168.4.10",
+                                            "192.168.4.1.example.com", "192.168.4", "" /* too long */ };
+    for (size_t i = 0; i < sizeof(bad_host) / sizeof(bad_host[0]); i++) CHECK(!web_request_allowed(bad_host[i], NULL));
+    static const char *const bad_origin[] = { "http://evil.example", "https://192.168.4.1", "http://192.168.4.1:8080",
+        "http://192.168.4.1/", "http://192.168.4.1.example.com", "http://192.168.4", "null", "" };
+    for (size_t i = 0; i < sizeof(bad_origin) / sizeof(bad_origin[0]); i++) {
+        CHECK(!web_request_allowed("192.168.4.1", bad_origin[i]));
+        CHECK(!web_request_allowed(NULL, bad_origin[i]));
+    }
+}
+
+static void test_passwords(void) {
+    static const char *const LENGTH = "Access point password must be 8 to 63 characters";
+    static const char *const ASCII = "Access point password must be 8 to 63 characters, without accents";
+    char p[80];
+    CHECK(web_password_error("12345678") == NULL);
+    CHECK(web_password_error("a b~!\"\\<") == NULL);
+    CHECK(strcmp(web_password_error("1234567"), LENGTH) == 0);
+    memset(p, 'a', 63); p[63] = 0;
+    CHECK(web_password_error(p) == NULL && web_password_wpa2(p));
+    memset(p, 'a', 64); p[64] = 0;
+    CHECK(strcmp(web_password_error(p), LENGTH) == 0);
+    CHECK(web_password_wpa2(p));                         // stored 64 hex digits are a key
+    p[10] = 'g';
+    CHECK(!web_password_wpa2(p));                        // 64 characters that are not hex
+    CHECK(strcmp(web_password_error("parol\xc4\x83""12"), ASCII) == 0);
+    CHECK(strcmp(web_password_error("tab\there1"), ASCII) == 0);
+    CHECK(strcmp(web_password_error("del\x7fhere1"), ASCII) == 0);
+    CHECK(web_password_wpa2("aether-Ab12"));
+    CHECK(!web_password_wpa2("short"));
+    CHECK(!web_password_wpa2(""));
+    CHECK(!web_password_wpa2("parol\xc4\x83""12"));
+}
+
+// Just enough of a JSON reader to say whether a reply parses.
+static const char *json_value(const char *p) {
+    if (*p == '{' || *p == '[') {
+        char close = *p == '{' ? '}' : ']';
+        if (*++p == close) return p + 1;
+        for (;;) {
+            if (close == '}') {
+                if (*p != '"' || !(p = json_value(p)) || *p++ != ':') return NULL;
+            }
+            if (!(p = json_value(p))) return NULL;
+            if (*p == close) return p + 1;
+            if (*p++ != ',') return NULL;
+        }
+    }
+    if (*p == '"') {
+        const char *q = strchr(p + 1, '"');
+        return q ? q + 1 : NULL;
+    }
+    const char *q = p;
+    if (*q == '-') q++;
+    while (*q >= '0' && *q <= '9') q++;
+    return q > p && q[-1] != '-' ? q : NULL;
+}
+
+static int count(const char *s, const char *what) {
+    int n = 0;
+    for (; (s = strstr(s, what)); s++) n++;
+    return n;
+}
+
+static void test_radar_json(void) {
+    dc_radar_t dev[20];
+    uint8_t trust[32][6];
+    dc_kind_alert_t ka[4];
+    for (int i = 0; i < 20; i++) {            // the longest rows the types allow
+        memset(dev[i].id, 0xff, 6);
+        dev[i].radio = DC_RADIO_WIFI; dev[i].tracker_kind = DC_TRK_GOOGLE_FMDN; dev[i].rssi = -128;
+        dev[i].minutes = 65535; dev[i].scenes = 255; dev[i].category = DC_CAT_TRUSTED;
+    }
+    memset(trust, 0xff, sizeof(trust));
+    for (int i = 0; i < 4; i++) ka[i] = (dc_kind_alert_t){ DC_TRK_GOOGLE_FMDN, 255, 255, 255 };
+
+    static char buf[4097];
+    int n = web_radar_json(buf, 4096, dev, 20, trust, 32, ka, 4);
+    const char *end = json_value(buf);
+    CHECK(end && *end == 0 && n == (int)strlen(buf));
+    CHECK(count(buf, "\"present\":") == 4 && count(buf, "\"dist_dm\":") == 20);
+    CHECK(count(buf, "\"ffffffffffff\"") == 52);                     // 20 rows and 32 trusted
+
+    // Whatever the size: valid, inside the buffer, and no row goes while an alert is missing.
+    for (size_t size = 64; size <= 4096; size++) {
+        memset(buf, '#', sizeof(buf));
+        n = web_radar_json(buf, size, dev, 20, trust, 32, ka, 4);
+        CHECK(n >= 0 && (size_t)n < size && buf[size] == '#');
+        end = json_value(buf);
+        if (!end || *end) { printf("FAIL radar size %zu: %s\n", size, buf); g_fail++; break; }
+        if (count(buf, "\"ffffffffffff\"")) CHECK(count(buf, "\"present\":") == 4);
+    }
+    web_radar_json(buf, 4096, NULL, 0, NULL, 0, NULL, 0);
+    CHECK(strcmp(buf, "{\"kinds\":[],\"devices\":[],\"trusted\":[]}") == 0);
+}
+
+int main(void) {
+    test_request_allowed();
+    test_passwords();
+    test_radar_json();
+    if (g_fail) { printf("%d FAILED\n", g_fail); return 1; }
+    printf("OK\n");
+    return 0;
+}

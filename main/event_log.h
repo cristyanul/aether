@@ -8,6 +8,8 @@ extern "C" {
 #endif
 
 #define EVLOG_CAP 32   // forensic timeline capacity; oldest overwritten on overflow
+// Slots each for drones and for rogue access points: anyone nearby can fake them, so they may not push out the rest.
+#define EVLOG_FAKEABLE_CAP 8
 
 typedef enum {
     EVLOG_NONE = 0,
@@ -49,11 +51,11 @@ void evlog_append(evlog_t *l, const evlog_entry_t *e);
 int  evlog_read(const evlog_t *l, evlog_entry_t *out, int max);
 int  evlog_count(const evlog_t *l);
 
-// Keeps one kind of event from flooding the log. Start from EVLOG_RATE_INIT.
-typedef struct { uint8_t tokens; uint32_t last_ms; } evlog_rate_t;
+// Keeps one kind of event from flooding the log. Start from EVLOG_RATE_INIT. `dropped` counts since boot.
+typedef struct { uint8_t tokens; uint32_t last_ms; uint32_t dropped; } evlog_rate_t;
 #define EVLOG_RATE_BURST     4
 #define EVLOG_RATE_REFILL_MS 120000u
-#define EVLOG_RATE_INIT      { EVLOG_RATE_BURST, 0 }
+#define EVLOG_RATE_INIT      { EVLOG_RATE_BURST, 0, 0 }
 // Bucket of 4, one token back every 120000 ms. False means drop.
 bool evlog_rate_ok(evlog_rate_t *r, uint32_t now_ms);
 

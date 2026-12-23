@@ -17,6 +17,13 @@ bool alert_should_send(alert_state_t *s, uint8_t kind, uint32_t now_ms, uint32_t
     return true;
 }
 
+void alert_clean_text(char *s)
+{
+    for (; *s; s++) {
+        if ((unsigned char)*s < 0x20 || *s == 0x7F) *s = '?';
+    }
+}
+
 int alert_format_follower(char *buf, size_t n, const char *kind_name,
                           int radio_wifi, int rssi, int minutes)
 {
@@ -28,9 +35,12 @@ int alert_format_follower(char *buf, size_t n, const char *kind_name,
 int alert_format_jam(char *buf, size_t n, unsigned band, int peak_dbm,
                      unsigned rate, unsigned dur_s)
 {
-    const char *b = (band & 4u) ? "SDR Wideband" :
-                    (band == 3) ? "Wi-Fi + 2.4GHz RF" :
-                    (band == 2) ? "2.4GHz RF" : "Wi-Fi";
+    // Band mask (jam_core.h), with the same names as the web page.
+    static const char *const names[8] = {
+        "unknown", "Wi-Fi flood or deauth", "802.15.4", "Wi-Fi flood or deauth + 802.15.4",
+        "SDR", "Wi-Fi flood or deauth + SDR", "802.15.4 + SDR", "Wi-Fi flood or deauth + 802.15.4 + SDR",
+    };
+    const char *b = names[band & 7u];
     return snprintf(buf, n, "aether: RF jam detected (%s, %d dBm, %u/s, %us)",
                     b, peak_dbm, rate, dur_s);
 }
@@ -45,13 +55,17 @@ int alert_format_cell(char *buf, size_t n, unsigned band, unsigned pci,
 int alert_format_drone(char *buf, size_t n, const char *src, const char *label,
                        unsigned freq_mhz, int rssi)
 {
-    return snprintf(buf, n, "aether: drone/VTX (%s, %s, %u MHz, %d dBm)",
-                    src ? src : "RF", label ? label : "unknown", freq_mhz, rssi);
+    int len = snprintf(buf, n, "aether: drone/VTX (%s, %s, %u MHz, %d dBm)",
+                       src ? src : "RF", label ? label : "unknown", freq_mhz, rssi);
+    if (n) alert_clean_text(buf);
+    return len;
 }
 
 int alert_format_rogue_ap(char *buf, size_t n, const char *ssid,
                           unsigned channel, int rssi)
 {
-    return snprintf(buf, n, "aether: rogue AP / Evil Twin ('%s', ch %u, %d dBm)",
-                    ssid ? ssid : "", channel, rssi);
+    int len = snprintf(buf, n, "aether: rogue AP / Evil Twin ('%s', ch %u, %d dBm)",
+                       ssid ? ssid : "", channel, rssi);
+    if (n) alert_clean_text(buf);
+    return len;
 }

@@ -11,6 +11,7 @@
 
 #include "events.h"
 #include "remote_alert.h"
+#include "alert_core.h"   // alert_clean_text
 #include "swarm.h"
 
 static const char *TAG = "aether-world";
@@ -111,6 +112,10 @@ void world_sensor_on_wifi_beacon(const uint8_t bssid[6], int8_t rssi,
         xSemaphoreGive(s_lock);
     }
 
+    // SSIDs from the air: no control characters into the serial log, the event log or an alert.
+    alert_clean_text(evil_ssid);
+    alert_clean_text(label);
+
     if (evil_raised) {
         ESP_LOGW(TAG, "Evil-Twin AP detected: '%s' ch=%u rssi=%d", evil_ssid, channel, rssi);
         events_record_rogue_ap(channel, rssi, evil_ssid);
@@ -153,6 +158,8 @@ void world_sensor_on_wifi_action(const uint8_t src[6], int8_t rssi,
         }
         xSemaphoreGive(s_lock);
     }
+
+    alert_clean_text(label);
 
     if (new_drone) {
         events_record_drone(DRONE_SRC_WIFI_NAN, rssi, drone_freq);

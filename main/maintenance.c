@@ -38,12 +38,12 @@
 #include "jam_detect.h"
 #include "swarm.h"
 #include "events.h"
-#include "locate.h"
 #include "airtime_arb.h"
 #include "sentinel_uart.h"
 #include "world_sensor.h"
 #include "pcap_capture.h"
 #include "sniff_ble.h"
+#include "web_core.h"
 
 static const char *TAG = "aether-maint";
 
@@ -55,9 +55,13 @@ static int64_t s_epoch_offset_s = 0;
 // CONSECUTIVE timeouts (reset on any progress) so a stalled client cannot wedge the
 // single httpd worker task — and thus every endpoint — until a power cycle.
 #define RECV_MAX_TIMEOUTS 6   // ~30s of no data before we abandon the request
+// And a total limit: a client sending a byte now and then would otherwise hold the server, and with
+// it webui_stop and the BOOT button.
+#define BODY_DEADLINE_MS  10000u
+#define OTA_DEADLINE_MS  180000u
 
 // For the large replies, too big for the stack. Only the server task runs handlers, so one is enough.
-static char s_resp[3072];
+static char s_resp[4096];
 
 // ---------------------------------------------------------------- Wi-Fi SoftAP
 static void wifi_softap_start(void)
@@ -73,14 +77,22 @@ static void wifi_softap_start(void)
     wc.ap.ssid_hidden = 0;
     wc.ap.beacon_interval = 100;
     wc.ap.max_connection = 4;
-    if (strnlen(cfg.softap_pass, 64) >= 8) {
+    if (web_password_wpa2(cfg.softap_pass)) {
         memcpy(wc.ap.password, cfg.softap_pass, strnlen(cfg.softap_pass, sizeof(wc.ap.password)));
         wc.ap.authmode = WIFI_AUTH_WPA2_PSK;
     } else {
-        wc.ap.authmode = WIFI_AUTH_OPEN; // password too short for WPA2
+        wc.ap.authmode = WIFI_AUTH_OPEN; // nothing WPA2 would take
     }
 
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wc));
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &wc);
+    if (err != ESP_OK && wc.ap.authmode != WIFI_AUTH_OPEN) {
+        // Better an open access point with its warning than a restart at every button press.
+        ESP_LOGE(TAG, "Wi-Fi refused the SoftAP password (%s)", esp_err_to_name(err));
+        memset(wc.ap.password, 0, sizeof(wc.ap.password));
+        wc.ap.authmode = WIFI_AUTH_OPEN;
+        err = esp_wifi_set_config(WIFI_IF_AP, &wc);
+    }
+    ESP_ERROR_CHECK(err);
 
     ESP_LOGW(TAG, "SoftAP up: SSID='%s' auth=%s  ->  http://192.168.4.1/",
              cfg.softap_ssid,
@@ -95,19 +107,37 @@ static bool ap_is_open(void)
 }
 
 // --------------------------------------------------------------- HTTP helpers
+// One read of the request body, within `limit_ms` of `start_ms` and the stall cap.
+// Returns the bytes read, 0 when the body is complete, negative to give up.
+static int recv_some(httpd_req_t *req, char *buf, size_t want, uint32_t start_ms, uint32_t limit_ms)
+{
+    int timeouts = 0;
+    for (;;) {
+        if (esp_log_timestamp() - start_ms >= limit_ms) return -1;
+        int r = httpd_req_recv(req, buf, want);
+        if (r != HTTPD_SOCK_ERR_TIMEOUT || ++timeouts > RECV_MAX_TIMEOUTS) return r;
+    }
+}
+
+// Read and drop the rest of a body, so that closing the socket does not reset the connection before
+// the client has the answer. True when nothing is left.
+static bool drain(httpd_req_t *req, uint32_t start_ms, uint32_t limit_ms)
+{
+    char junk[256];
+    int r;
+    while ((r = recv_some(req, junk, sizeof(junk), start_ms, limit_ms)) > 0) {}
+    return r == 0;
+}
+
 static int recv_body(httpd_req_t *req, char *buf, size_t maxlen)
 {
     size_t total = 0;
-    int timeouts = 0;
+    uint32_t start = esp_log_timestamp();
     while (total < req->content_len && total + 1 < maxlen) {
         size_t want = req->content_len - total;
         if (want > maxlen - 1 - total) want = maxlen - 1 - total;
-        int r = httpd_req_recv(req, buf + total, want);
-        if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts <= RECV_MAX_TIMEOUTS) continue;
-            return -1;   // hard error, or a client that stalled past the cap
-        }
-        timeouts = 0;    // progress resets the stall counter
+        int r = recv_some(req, buf + total, want, start, BODY_DEADLINE_MS);
+        if (r <= 0) return -1;
         total += r;
     }
     buf[total] = '\0';
@@ -182,6 +212,12 @@ static esp_err_t send_cjson(httpd_req_t *req, cJSON *root) {
     return err;
 }
 
+static esp_err_t save_failed(httpd_req_t *req) {
+    httpd_resp_set_status(req, "500 Internal Server Error");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"status\":\"Could not save the settings\"}");
+}
+
 // ------------------------------------------------------------------- handlers
 static esp_err_t index_get(httpd_req_t *req) { return serve_file(req, "/littlefs/index.html", "text/html"); }
 static esp_err_t css_get(httpd_req_t *req)   { return serve_file(req, "/littlefs/app.css", "text/css"); }
@@ -253,12 +289,14 @@ static esp_err_t api_config_post(httpd_req_t *req) {
     // checked: a stored short password does not block the other settings.
     const cJSON *pw = cJSON_GetObjectItemCaseSensitive(root, "softap_pass");
     if (cJSON_IsString(pw) && pw->valuestring && pw->valuestring[0] != '\0') {
-        size_t len = strlen(pw->valuestring);
-        if (len < 8 || len > 63) {
+        const char *bad = web_password_error(pw->valuestring);
+        if (bad) {
             cJSON_Delete(root);
             httpd_resp_set_status(req, "400 Bad Request");
             httpd_resp_set_type(req, "application/json");
-            return httpd_resp_sendstr(req, "{\"status\":\"Access point password must be 8 to 63 characters\"}");
+            char reply[96];
+            snprintf(reply, sizeof(reply), "{\"status\":\"%s\"}", bad);
+            return httpd_resp_sendstr(req, reply);
         }
     }
 
@@ -337,6 +375,8 @@ static esp_err_t api_config_post(httpd_req_t *req) {
         snprintf(reg_arg, sizeof(reg_arg), "%u", (unsigned)region);
         sentinel_send_cmd("REGION", reg_arg);
     }
+    // The settings are in use either way, but they are gone after a restart if the save failed.
+    if (err != ESP_OK) return save_failed(req);
 
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
@@ -397,6 +437,14 @@ static esp_err_t api_reboot_post(httpd_req_t *req) {
                          sizeof(esp_image_segment_header_t) + \
                          sizeof(esp_app_desc_t))
 
+// Every refusal and failure of an upload: the page must get the text, so the rest is read before closing.
+static esp_err_t ota_fail(httpd_req_t *req, httpd_err_code_t code, const char *msg, uint32_t start_ms)
+{
+    httpd_resp_send_err(req, code, msg);
+    drain(req, start_ms, OTA_DEADLINE_MS);
+    return ESP_FAIL;
+}
+
 // Streams a raw firmware image (POST body) into the inactive OTA slot, then sets
 // it bootable and reboots. Hardened: rejects empty/oversized uploads, validates
 // the image + app-descriptor magic before committing, requires the full
@@ -406,12 +454,12 @@ static esp_err_t api_ota_post(httpd_req_t *req)
     // Refuse OTA while the SoftAP is open: anyone in range could reflash the device,
     // so require a WPA2 key first. Config writes stay allowed — that's how the
     // user sets a password to close the AP.
+    uint32_t start = esp_log_timestamp();
     if (ap_is_open()) {
         ESP_LOGW(TAG, "OTA rejected: SoftAP is open (set a WPA2 password first)");
-        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
+        return ota_fail(req, HTTPD_403_FORBIDDEN,
             "OTA is disabled on an open access point. Set a SoftAP password of 8 to 63 "
-            "characters, switch the web UI off and on with the BOOT button, then retry.");
-        return ESP_FAIL;
+            "characters, switch the web UI off and on with the BOOT button, then retry.", start);
     }
 
     status_led_set(LED_STATE_OTA);
@@ -419,29 +467,25 @@ static esp_err_t api_ota_post(httpd_req_t *req)
     int total = req->content_len;
     if (total <= 0) {
         status_led_set(LED_STATE_ERROR);
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty upload");
-        return ESP_FAIL;
+        return ota_fail(req, HTTPD_400_BAD_REQUEST, "empty upload", start);
     }
 
     const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
     if (!part) {
         status_led_set(LED_STATE_ERROR);
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no OTA partition");
-        return ESP_FAIL;
+        return ota_fail(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no OTA partition", start);
     }
     if ((uint32_t)total > part->size) {
         status_led_set(LED_STATE_ERROR);
         ESP_LOGE(TAG, "OTA image %d > partition %s (%lu)", total, part->label, (unsigned long)part->size);
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "image too large for partition");
-        return ESP_FAIL;
+        return ota_fail(req, HTTPD_400_BAD_REQUEST, "image too large for partition", start);
     }
     ESP_LOGW(TAG, "OTA -> %s (%d bytes incoming)", part->label, total);
 
     esp_ota_handle_t h;
     if (esp_ota_begin(part, total, &h) != ESP_OK) {
         status_led_set(LED_STATE_ERROR);
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ota_begin failed");
-        return ESP_FAIL;
+        return ota_fail(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ota_begin failed", start);
     }
 
     char    buf[1024];
@@ -449,22 +493,18 @@ static esp_err_t api_ota_post(httpd_req_t *req)
     int     head_len = 0;
     int     received = 0;
     int     next_pct = 10;
-    int     timeouts = 0;
     bool    ok = true;
     bool    header_ok = false;
 
     while (received < total) {
         int want = (total - received) < (int)sizeof(buf) ? (total - received) : (int)sizeof(buf);
-        int r = httpd_req_recv(req, buf, want);
+        // Bail on a stalled or endless upload instead of blocking the httpd worker.
+        int r = recv_some(req, buf, want, start, OTA_DEADLINE_MS);
         if (r <= 0) {
-            // Bail on a stalled upload instead of blocking the httpd worker forever
-            // (consecutive-timeout cap; any received byte resets it below).
-            if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts <= RECV_MAX_TIMEOUTS) continue;
             ESP_LOGE(TAG, "OTA recv error %d at %d/%d", r, received, total);
             ok = false;
             break;
         }
-        timeouts = 0;
 
         // Validate the firmware header once enough bytes have arrived, before
         // we trust the rest of the stream.
@@ -523,7 +563,7 @@ static esp_err_t api_ota_post(httpd_req_t *req)
         status_led_set(LED_STATE_ERROR);
         ESP_LOGE(TAG, "OTA aborted (received %d/%d, ok=%d, header_ok=%d)",
                  received, total, ok, header_ok);
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OTA failed");
+        return ota_fail(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OTA failed", start);
     }
     return ESP_OK;
 }
@@ -602,43 +642,13 @@ static esp_err_t api_radar_get(httpd_req_t *req) {
     uint8_t trust[32][6];
     int nt = detector_allowlist(trust, 32);
 
-    char *buf = s_resp;
-    int o = snprintf(buf, sizeof(s_resp), "{\"devices\":[");
-    for (int i = 0; i < nd; i++) {
-        if (o > (int)sizeof(s_resp) - 160) break;
-        o += snprintf(buf + o, sizeof(s_resp) - o,
-            "%s{\"id\":\"%02x%02x%02x%02x%02x%02x\",\"radio\":\"%s\",\"kind\":\"%s\","
-            "\"rssi\":%d,\"dist_dm\":%d,\"minutes\":%u,\"scenes\":%u,\"cat\":\"%s\"}",
-            i ? "," : "",
-            dev[i].id[0], dev[i].id[1], dev[i].id[2], dev[i].id[3], dev[i].id[4], dev[i].id[5],
-            dev[i].radio == DC_RADIO_BLE ? "ble" : "wifi",
-            evlog_tracker_name(dev[i].tracker_kind), dev[i].rssi,
-            locate_distance_dm(dev[i].rssi, -50), dev[i].minutes, dev[i].scenes,
-            dev[i].category == DC_CAT_THREAT ? "threat" :
-            dev[i].category == DC_CAT_PEER   ? "peer" : "trusted");
-    }
-    o += snprintf(buf + o, sizeof(s_resp) - o, "],\"trusted\":[");
-    for (int i = 0; i < nt; i++) {
-        if (o > (int)sizeof(s_resp) - 24) break;
-        o += snprintf(buf + o, sizeof(s_resp) - o, "%s\"%02x%02x%02x%02x%02x%02x\"",
-            i ? "," : "",
-            trust[i][0], trust[i][1], trust[i][2], trust[i][3], trust[i][4], trust[i][5]);
-    }
     // Kind-level tracker alerts: an unexplained number of one tracker kind has
     // stayed close across scene changes (rotation-proof).
     dc_kind_alert_t ka[DC_TRK_COUNT];
     int nk = detector_kind_alerts(ka, DC_TRK_COUNT);
-    o += snprintf(buf + o, sizeof(s_resp) - o, "],\"kinds\":[");
-    for (int i = 0; i < nk; i++) {
-        if (o > (int)sizeof(s_resp) - 96) break;
-        o += snprintf(buf + o, sizeof(s_resp) - o,
-            "%s{\"kind\":\"%s\",\"present\":%u,\"baseline\":%u,\"scenes\":%u}",
-            i ? "," : "", evlog_tracker_name(ka[i].kind), ka[i].present, ka[i].baseline, ka[i].scenes);
-    }
-    if (o > (int)sizeof(s_resp) - 4) o = (int)sizeof(s_resp) - 4;
-    o += snprintf(buf + o, sizeof(s_resp) - o, "]}");
+    web_radar_json(s_resp, sizeof(s_resp), dev, nd, trust, nt, ka, nk);
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, buf);
+    return httpd_resp_sendstr(req, s_resp);
 }
 
 static esp_err_t api_threatlog_get(httpd_req_t *req) {
@@ -740,6 +750,14 @@ static esp_err_t api_events_get(httpd_req_t *req) {
             default: break;
         }
         cJSON_AddItemToArray(arr, it);
+    }
+
+    uint32_t drone_dropped, rogue_dropped;
+    events_dropped(&drone_dropped, &rogue_dropped);
+    cJSON *dropped = cJSON_AddObjectToObject(root, "dropped");
+    if (dropped) {
+        cJSON_AddNumberToObject(dropped, "drone", drone_dropped);
+        cJSON_AddNumberToObject(dropped, "rogue_ap", rogue_dropped);
     }
     return send_cjson(req, root);
 }
@@ -901,7 +919,7 @@ static esp_err_t api_posture_post(httpd_req_t *req) {
     aether_cfg_t c;
     config_snapshot(&c);
     c.posture = (uint8_t)p;
-    config_apply_and_save(&c);
+    if (config_apply_and_save(&c) != ESP_OK) return save_failed(req);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
 }
@@ -1002,6 +1020,9 @@ static void ws_push_task(void *arg) {
             .len = (size_t)o,
             .final = true,
         };
+        // shortcut: the server task can close a socket and reuse its number between the check and the send;
+        // sending from the server task would close that window, but a dead client would then stall it for
+        // up to the send timeout. Move it if a stray frame is ever seen.
         for (int i = 0; i < 2; i++) {
             if (s_ws_fds[i] >= 0) {
                 // A closed socket's number can come back as a plain HTTP client: never send frames into that.
@@ -1014,6 +1035,52 @@ static void ws_push_task(void *arg) {
     }
     s_ws_task = NULL;
     vTaskDelete(NULL);
+}
+
+// NULL when the request has no such header; "" for one that does not fit, which matches nothing.
+static const char *req_hdr(httpd_req_t *req, const char *name, char *buf, size_t n)
+{
+    esp_err_t err = httpd_req_get_hdr_value_str(req, name, buf, n);
+    if (err == ESP_ERR_NOT_FOUND) return NULL;
+    return err == ESP_OK ? buf : "";
+}
+
+static void refuse(httpd_req_t *req)
+{
+    static uint32_t logged_ms;
+    uint32_t now = esp_log_timestamp();
+    if (!logged_ms || now - logged_ms >= 10000u) {
+        logged_ms = now;
+        ESP_LOGW(TAG, "request refused: wrong Host or Origin");
+    }
+    // The server answers a web socket handshake before the handler runs: then closing is all that is left.
+    if (httpd_ws_get_fd_info(req->handle, httpd_req_to_sockfd(req)) == HTTPD_WS_CLIENT_WEBSOCKET) return;
+    httpd_resp_set_status(req, "403 Forbidden");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"status\":\"Request refused: open Aether at http://192.168.4.1\"}");
+    // Only a small body is read; a large one from another site is not worth the server's time.
+    if (req->content_len <= 1024) drain(req, now, BODY_DEADLINE_MS);
+}
+
+// Every route goes through here, with its own handler in user_ctx.
+static esp_err_t guarded(httpd_req_t *req)
+{
+    esp_err_t (*handler)(httpd_req_t *) = (esp_err_t (*)(httpd_req_t *))req->user_ctx;
+    // Web socket frames after the handshake come here too: neither GET nor POST, and no headers left.
+    if (req->method != HTTP_GET && req->method != HTTP_POST) return handler(req);
+
+    char host[24], origin[24];
+    // A browser sends Origin with every POST and web socket handshake; a plain GET of ours has none.
+    bool needs_origin = req->method == HTTP_POST || handler == api_ws_get;
+    if (!web_request_allowed(req_hdr(req, "Host", host, sizeof(host)),
+                             needs_origin ? req_hdr(req, "Origin", origin, sizeof(origin)) : NULL)) {
+        refuse(req);
+        return ESP_FAIL;   // closes the socket
+    }
+    esp_err_t err = handler(req);
+    // The server would read what a handler left of the body with no time limit: do it here instead.
+    if (err == ESP_OK && req->content_len && !drain(req, esp_log_timestamp(), BODY_DEADLINE_MS)) err = ESP_FAIL;
+    return err;
 }
 
 static void http_start(void)
@@ -1054,6 +1121,8 @@ static void http_start(void)
         { .uri = "/api/ws",           .method = HTTP_GET,  .handler = api_ws_get, .is_websocket = true },
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
+        routes[i].user_ctx = (void *)routes[i].handler;
+        routes[i].handler = guarded;
         httpd_register_uri_handler(srv, &routes[i]);
     }
     s_ws_fds[0] = -1;

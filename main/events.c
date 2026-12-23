@@ -148,6 +148,12 @@ void events_record_rogue_ap(uint8_t channel, int8_t rssi, const char *ssid)
     record(&e, &s_rogue_rate);
 }
 
+void events_dropped(uint32_t *drone, uint32_t *rogue_ap)
+{
+    *drone = s_drone_rate.dropped;
+    *rogue_ap = s_rogue_rate.dropped;
+}
+
 int events_read(evlog_entry_t *out, int max)
 {
     if (!s_lock) return 0;

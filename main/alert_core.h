@@ -23,6 +23,9 @@ void alert_init(alert_state_t *s);
 // `cooldown_ms` since the last of that kind. Records the send time. Wraparound-safe.
 bool alert_should_send(alert_state_t *s, uint8_t kind, uint32_t now_ms, uint32_t cooldown_ms);
 
+// Control characters in radio text become '?' before it is logged or sent.
+void alert_clean_text(char *s);
+
 // Build the notification message into buf (snprintf semantics; returns the would-be
 // length). radio_wifi: nonzero = Wi-Fi, 0 = BLE.
 int alert_format_follower(char *buf, size_t n, const char *kind_name,

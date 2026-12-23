@@ -15,5 +15,8 @@ void events_record_cell_anomaly(uint8_t band, uint8_t flags, uint16_t pci, int16
 void events_record_drone(uint8_t src, int8_t rssi, uint16_t freq_mhz);
 void events_record_rogue_ap(uint8_t channel, int8_t rssi, const char *ssid);
 
+// How many drone and rogue access point events the rate limit has dropped since boot.
+void events_dropped(uint32_t *drone, uint32_t *rogue_ap);
+
 // Copy up to `max` entries, newest-first, for the API handler. Returns count.
 int  events_read(evlog_entry_t *out, int max);

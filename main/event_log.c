@@ -12,8 +12,31 @@ void evlog_init(evlog_t *l)
     memset(l, 0, sizeof(*l));
 }
 
+// Ring index of the entry `age` places after the oldest.
+static int slot(const evlog_t *l, int age)
+{
+    return (l->head - l->count + age + 2 * EVLOG_CAP) % EVLOG_CAP;
+}
+
+// Remove the oldest entries of this kind until one more fits under the cap. A log stored by older
+// firmware may hold many more than the cap.
+static void make_room(evlog_t *l, uint8_t kind)
+{
+    for (;;) {
+        int n = 0, oldest = 0;
+        for (int i = l->count - 1; i >= 0; i--) {
+            if (l->e[slot(l, i)].kind == kind) { oldest = i; n++; }
+        }
+        if (n < EVLOG_FAKEABLE_CAP) return;
+        for (int i = oldest; i + 1 < l->count; i++) l->e[slot(l, i)] = l->e[slot(l, i + 1)];
+        l->head = (uint8_t)((l->head + EVLOG_CAP - 1) % EVLOG_CAP);
+        l->count--;
+    }
+}
+
 void evlog_append(evlog_t *l, const evlog_entry_t *e)
 {
+    if (e->kind == EVLOG_DRONE || e->kind == EVLOG_ROGUE_AP) make_room(l, e->kind);
     l->e[l->head] = *e;
     l->head = (uint8_t)((l->head + 1) % EVLOG_CAP);
     if (l->count < EVLOG_CAP) l->count++;   // saturate; head wrap overwrites oldest
@@ -45,7 +68,7 @@ bool evlog_rate_ok(evlog_rate_t *r, uint32_t now_ms)
         r->tokens += (uint8_t)back;
         r->last_ms += back * EVLOG_RATE_REFILL_MS;
     }
-    if (!r->tokens) return false;
+    if (!r->tokens) { r->dropped++; return false; }
     r->tokens--;
     return true;
 }

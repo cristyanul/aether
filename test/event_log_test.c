@@ -125,6 +125,82 @@ static void test_rate_bucket(void) {
     for (int i = 0; i < 4; i++) CHECK(evlog_rate_ok(&w, t));
     CHECK(!evlog_rate_ok(&w, t + 119999u));
     CHECK(evlog_rate_ok(&w, t + 120000u));
+
+    evlog_rate_t c = EVLOG_RATE_INIT;           // what was dropped is counted
+    for (int i = 0; i < 7; i++) evlog_rate_ok(&c, 5);
+    CHECK(c.dropped == 3);
+}
+
+static evlog_entry_t kind_evt(uint8_t kind, uint16_t when) {
+    evlog_entry_t e = {0};
+    e.kind = kind; e.uptime_min = when;
+    return e;
+}
+
+static void add(evlog_t *l, uint8_t kind, uint16_t when) {
+    evlog_entry_t e = kind_evt(kind, when);
+    evlog_append(l, &e);
+}
+
+static int of_kind(const evlog_t *l, uint8_t kind) {
+    evlog_entry_t out[EVLOG_CAP];
+    int n = evlog_read(l, out, EVLOG_CAP), k = 0;
+    for (int i = 0; i < n; i++) k += out[i].kind == kind;
+    return k;
+}
+
+// Newest first means strictly falling times: the order survives a removal from the middle.
+static int in_order(const evlog_t *l) {
+    evlog_entry_t out[EVLOG_CAP];
+    int n = evlog_read(l, out, EVLOG_CAP);
+    for (int i = 1; i < n; i++) if (out[i].uptime_min >= out[i - 1].uptime_min) return 0;
+    return 1;
+}
+
+static void test_fakeable_kinds_hold_eight_slots(void) {
+    evlog_t l; evlog_init(&l);
+    uint16_t t = 0;
+    add(&l, EVLOG_JAM, t++);
+    add(&l, EVLOG_DRONE, t++);                       // time 1: the oldest drone
+    add(&l, EVLOG_FOLLOWER, t++);
+    for (int i = 0; i < 7; i++) add(&l, EVLOG_DRONE, t++);
+    CHECK(of_kind(&l, EVLOG_DRONE) == 8 && evlog_count(&l) == 10);
+    add(&l, EVLOG_DRONE, t++);                       // the ninth replaces time 1
+    CHECK(of_kind(&l, EVLOG_DRONE) == 8 && evlog_count(&l) == 10 && in_order(&l));
+    evlog_entry_t out[EVLOG_CAP];
+    int n = evlog_read(&l, out, EVLOG_CAP);
+    CHECK(out[0].uptime_min == 10 && out[n - 1].kind == EVLOG_JAM && out[n - 2].kind == EVLOG_FOLLOWER);
+    CHECK(out[n - 3].uptime_min == 3);
+
+    for (int i = 0; i < 200; i++) add(&l, i & 1 ? EVLOG_DRONE : EVLOG_ROGUE_AP, t++);
+    CHECK(of_kind(&l, EVLOG_DRONE) == 8 && of_kind(&l, EVLOG_ROGUE_AP) == 8);
+    CHECK(of_kind(&l, EVLOG_JAM) == 1 && of_kind(&l, EVLOG_FOLLOWER) == 1 && in_order(&l));
+}
+
+static void test_full_log_keeps_other_kinds(void) {
+    evlog_t l; evlog_init(&l);
+    uint16_t t = 0;
+    for (int i = 0; i < EVLOG_CAP - 8; i++) add(&l, EVLOG_JAM, t++);
+    for (int i = 0; i < 100; i++) add(&l, EVLOG_DRONE, t++);    // wraps the ring many times over
+    CHECK(evlog_count(&l) == EVLOG_CAP && of_kind(&l, EVLOG_JAM) == EVLOG_CAP - 8 && in_order(&l));
+    for (int i = 0; i < 3; i++) add(&l, EVLOG_JAM, t++);        // other kinds still push out the oldest
+    CHECK(evlog_count(&l) == EVLOG_CAP && of_kind(&l, EVLOG_DRONE) == 8 && in_order(&l));
+}
+
+static void test_old_log_with_more_than_eight(void) {
+    evlog_t l; evlog_init(&l);
+    uint16_t t = 0;
+    for (int i = 0; i < EVLOG_CAP + 5; i++) {        // as stored by the older firmware: no limit
+        l.e[l.head] = kind_evt(EVLOG_DRONE, t++);
+        l.head = (uint8_t)((l.head + 1) % EVLOG_CAP);
+        if (l.count < EVLOG_CAP) l.count++;
+    }
+    CHECK(of_kind(&l, EVLOG_DRONE) == EVLOG_CAP);
+    add(&l, EVLOG_JAM, t++);
+    CHECK(of_kind(&l, EVLOG_DRONE) == EVLOG_CAP - 1 && in_order(&l));
+    add(&l, EVLOG_DRONE, t++);
+    CHECK(of_kind(&l, EVLOG_DRONE) == 8 && of_kind(&l, EVLOG_JAM) == 1 && in_order(&l));
+    CHECK(sizeof(evlog_t) == 2 + EVLOG_CAP * sizeof(evlog_entry_t));   // the stored blob keeps its layout
 }
 
 static void check_json(const evlog_entry_t *e, const char *want) {
@@ -191,6 +267,9 @@ int main(void) {
     test_cell_anomaly_round_trips();
     test_drone_and_rogue_ap_round_trip();
     test_rate_bucket();
+    test_fakeable_kinds_hold_eight_slots();
+    test_full_log_keeps_other_kinds();
+    test_old_log_with_more_than_eight();
     test_json_for_every_kind();
     if (g_fail) { printf("%d FAILED\n", g_fail); return 1; }
     printf("OK\n");

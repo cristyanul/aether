@@ -55,6 +55,23 @@ static void test_cell_kind_independent(void) {
     CHECK(!alert_should_send(&s, ALERT_CELL, 2000, 60000));
 }
 
+static void test_jam_names_and_radio_text(void) {
+    static const char *const want[] = { "(Wi-Fi flood or deauth, ", "(802.15.4, ", "(SDR, ", "(802.15.4 + SDR, " };
+    static const unsigned band[] = { 1, 2, 4, 6 };
+    char buf[160];
+    for (int i = 0; i < 4; i++) {
+        alert_format_jam(buf, sizeof(buf), band[i], -40, 0, 10);
+        CHECK(strstr(buf, want[i]) != NULL);
+    }
+    alert_format_rogue_ap(buf, sizeof(buf), "a\nb\x1b[2J\x7f\xc4\x83", 6, -40);
+    CHECK(strstr(buf, "('a?b?[2J?\xc4\x83', ch 6") != NULL);   // UTF-8 stays
+    alert_format_drone(buf, sizeof(buf), "WiFi-RID", "x\r\ny", 2437, -40);
+    CHECK(strstr(buf, "x??y") != NULL);
+    char s[] = "\x01ok\x02";
+    alert_clean_text(s);
+    CHECK(strcmp(s, "?ok?") == 0);
+}
+
 int main(void) {
     test_first_send_passes();
     test_cooldown_blocks();
@@ -62,6 +79,7 @@ int main(void) {
     test_kinds_independent();
     test_format_sanity();
     test_cell_kind_independent();
+    test_jam_names_and_radio_text();
     if (g_fail) { printf("%d FAILED\n", g_fail); return 1; }
     printf("OK\n");
     return 0;

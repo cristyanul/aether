@@ -14,12 +14,17 @@ const api = {
         { kind: 'drone', boot: 1, uptime_min: 2, src: LABEL, rssi: -40, freq: 2437 },
         { kind: LABEL, boot: 1, uptime_min: 2 },
         { kind: 'follower', boot: 1, uptime_min: 2, radio: 0, tracker: LABEL, rssi: -40, minutes: 3 },
+    ], dropped: { drone: 7, rogue_ap: 2 } },
+    '/api/threatlog': { log: [
+        { boot: 1, uptime_min: 2, kind: LABEL, id: 'aabbccddeeff', rssi: -50, minutes: 3, scenes: 2 },
+        { boot: 1, uptime_min: 3, kind: '=1+1', id: 'aabbccddeeff', rssi: -50, minutes: 3, scenes: 2 },
     ] },
 };
 
 const els = {};
 const canvas = new Proxy({}, { get: () => () => {} });
-const element = () => ({ innerHTML: '', textContent: '', style: {}, getContext: () => canvas, click() {} });
+const element = () => ({ innerHTML: '', textContent: '', style: {}, getContext: () => canvas, click() {}, appendChild() {} });
+const sockets = [];
 const files = [];
 const page = vm.createContext({
     document: {
@@ -30,6 +35,8 @@ const page = vm.createContext({
     fetch: async url => ({ ok: true, json: async () => api[url] }),
     Blob: class { constructor(parts) { files.push(parts.join('')); } },
     URL: { createObjectURL: () => '', revokeObjectURL() {} },
+    WebSocket: class { constructor() { sockets.push(this); } },
+    location: { protocol: 'http:', host: '192.168.4.1' },
 });
 vm.runInContext(fs.readFileSync(path.join(__dirname, '../webui/app.js'), 'utf8'), page);
 
@@ -39,11 +46,35 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../webui/app.js'), 'utf8')
 
     await page.fetchWorld();
     await page.fetchEvents();
-    for (const id of ['drone-table', 'event-log-table']) {
+    await page.fetchThreatLog();
+    page.renderKindAlerts([{ kind: LABEL, present: 3, baseline: 1, scenes: 2 }]);
+    page.showBlip({ id: 'aabbccddeeff', cat: 'threat', rssi: -50, kind: LABEL, radio: LABEL, minutes: 3, scenes: 2 });
+    // Case-insensitive: the blip detail writes the radio in capitals.
+    for (const id of ['drone-table', 'event-log-table', 'log-table', 'kind-alerts', 'blip-detail']) {
         const html = els[id].innerHTML;
-        assert(html.includes('&lt;img src=x'), id + ' did not render the label');
-        assert(!html.includes('<img'), id + ' has raw markup');
+        assert(/&lt;img src=x/i.test(html), id + ' did not render the label');
+        assert(!/<img/i.test(html), id + ' has raw markup');
     }
+    const events = els['event-log-table'].innerHTML;
+    assert(events.includes('7 more drone sightings were not logged (too many at once)'));
+    assert(events.includes('2 more fake access points were not logged (too many at once)'));
+
+    page.downloadLogCsv();
+    page.downloadEventsCsv();
+    const [logCsv, eventsCsv] = files.splice(0);
+    assert(logCsv.includes(',"' + LABEL.replace(/"/g, '""') + '",'), 'threat CSV quotes');
+    assert(logCsv.includes(',"\'=1+1",'), 'threat CSV formula cell');
+    assert(eventsCsv.includes(',"' + LABEL.replace(/"/g, '""') + '",'), 'event CSV quotes');
+    assert(eventsCsv.includes('"{""kind"":""rogue_ap""'), 'event CSV detail');
+
+    // The live tick clears old bars as soon as the sweep is gone.
+    page.connectWs();
+    const tick = spec => sockets[0].onmessage({ data: JSON.stringify({ type: 'tick', spec }) });
+    tick({ center_mhz: 2440, bw_mhz: 80, peak_dbm: -40, floor_dbm: -90, bins: [-90, -40] });
+    assert(els['spec-bars'].innerHTML.includes('spec-bar'));
+    tick(null);
+    assert.strictEqual(els['spec-bars'].innerHTML, '');
+    assert(els['sent-spec-label'].textContent.includes('no spectrum data'));
 
     page.exportKml();
     page.exportTakCot();

@@ -38,8 +38,8 @@ function connectWs() {
         ws.onmessage = (ev) => {
             try {
                 const m = JSON.parse(ev.data);
-                if (m.type === 'tick' && m.spec) {
-                    drawSparkline(m.spec);
+                if (m.type === 'tick') {
+                    drawSparkline(m.spec);   // null clears the bars at once
                     drawWaterfall(m.spec);
                 }
             } catch (e) { /* ignore malformed frame */ }
@@ -186,13 +186,13 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         };
         xhr.onload = () => {
-            status.innerText = xhr.responseText || 'Done.';
+            let text = xhr.responseText;
+            try { text = JSON.parse(text).status || text; } catch (e) { /* plain text */ }
+            status.innerText = text || (xhr.status === 200 ? 'Done.' : 'Error ' + xhr.status);
             btn.disabled = false;
         };
         xhr.onerror = () => {
-            // On success the device reboots and aborts the request mid-response,
-            // which surfaces here as a network error — that's the expected path.
-            status.innerText = 'Upload finished; device is rebooting into new firmware.';
+            status.innerText = 'Connection lost before the device answered. The update may not be installed.';
             btn.disabled = false;
         };
         status.innerText = 'Uploading ' + file.name + ' (' + (file.size / 1024).toFixed(0) + ' KB)...';
@@ -507,6 +507,10 @@ async function fetchEvents() {
         if (log.length === 0) {
             html += '<tr><td colspan="3" style="color:#a1a1aa;">No events recorded.</td></tr>';
         }
+        [['drone', 'drone sightings'], ['rogue_ap', 'fake access points']].forEach(([kind, what]) => {
+            const n = Number(data.dropped?.[kind]) || 0;
+            if (n) html += '<tr><td colspan="3">' + n + ' more ' + what + ' were not logged (too many at once)</td></tr>';
+        });
         log.forEach(e => {
             let label = e.kind, detail = '';
             if (e.kind === 'jam') {
@@ -730,7 +734,7 @@ function drawSparkline(spec) {
     const lbl = document.getElementById('sent-spec-label');
     if (!lbl) return;
     if (!spec || !spec.bins || !spec.bins.length) {
-        lbl.textContent = 'Wideband RF Spectrum (waiting for S3…)';
+        lbl.textContent = 'Wideband RF Spectrum (no spectrum data)';
         if (bars) bars.innerHTML = '';
         return;
     }
@@ -847,11 +851,12 @@ function highlightPosture(p) {
 async function setPosture(p) {
     highlightPosture(p);
     try {
-        await fetch('/api/posture', {
+        const res = await fetch('/api/posture', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ posture: p })
         });
+        if (!res.ok) alert((await res.json().catch(() => null))?.status || 'Error ' + res.status);
     } catch (e) { /* offline */ }
 }
 
