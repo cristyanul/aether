@@ -45,6 +45,15 @@ static const lte_cell_rec_t *find(const lte_state_t *s, int id)
     return NULL;
 }
 
+// The same cell without its system information.
+static void see_blind(lte_state_t *s, int id, int sig_x10, uint32_t t)
+{
+    sentinel_cell_t c = mk_cell(id, 0, sig_x10);
+    c.plmn = 0;
+    c.cell_id = 0;
+    lte_ingest_cell(s, &c, t);
+}
+
 static uint8_t flags_of(const lte_state_t *s, int id)
 {
     const lte_cell_rec_t *r = find(s, id);
@@ -168,8 +177,17 @@ static void sim_strong_newcomer(void)
     const uint8_t both = LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH;
     lte_state_t s;
 
-    // It disappears after one scan.
+    // Heard once: nothing. Driving past a mast does that all day.
     int k = settle(&s);
+    see(&s, 50, 999, -300, scan_t(k));
+    assert(scan_place(&s, k, 1, 6, 100) == 0);
+    assert(scan_place(&s, k + 1, 1, 6, 100) == 0 && !lte_has_anomaly(&s));
+
+    // It disappears after two scans.
+    k = settle(&s);
+    see(&s, 50, 999, -300, scan_t(k));
+    assert(scan_place(&s, k, 1, 6, 100) == 0);
+    k++;
     see(&s, 50, 999, -300, scan_t(k));
     assert(scan_place(&s, k, 1, 6, 100) == both);
     assert(lte_has_anomaly(&s) && s.top_anom.pci == 50);
@@ -179,7 +197,7 @@ static void sim_strong_newcomer(void)
         assert(scan_place(&s, k + j, 1, 6, 100) == 0);
         if (!lte_has_anomaly(&s)) gone = j;
     }
-    printf("strong newcomer leaves:             flagged after 1 scan, clear %d scans later\n", gone);
+    printf("strong newcomer leaves:             flagged at the second scan, clear %d scans later\n", gone);
     assert(gone > 0 && (uint32_t)gone * SCAN_MS <= 10u * 60000u + SCAN_MS);
     assert(!find(&s, 50));
 
@@ -188,9 +206,9 @@ static void sim_strong_newcomer(void)
     gone = 0;
     for (int j = 0; !gone && j < 40; j++) {
         see(&s, 50, 999, -300, scan_t(k + j));
-        assert(scan_place(&s, k + j, 1, 6, 100) == (j ? 0 : both));
+        assert(scan_place(&s, k + j, 1, 6, 100) == (j == 1 ? both : 0));
         assert(!lte_take_macro_move(&s));
-        if (!lte_has_anomaly(&s)) gone = j;
+        if (j > 1 && !lte_has_anomaly(&s)) gone = j - 1;
     }
     printf("strong newcomer stays:              clear %d scans after the alarm\n", gone);
     assert((uint32_t)gone * SCAN_MS == 60u * 60000u);
@@ -500,8 +518,8 @@ static void town_scan(lte_state_t *s, town_t *town, double x, double y, uint32_t
 
 typedef struct { int flagged, flag_scans, following, strong_tac; double moves; } trips_t;
 
-// Trips: 20 scans parked at home, then `hours` at 30 km/h with a wandering heading.
-static trips_t drive(town_t *town, bool follower, int hours, int trips)
+// Trips: 20 scans parked at home, then `hours` at `kmh` with a wandering heading.
+static trips_t drive(town_t *town, bool follower, int hours, int trips, int kmh)
 {
     trips_t t = {0};
     double scans = 0;
@@ -516,8 +534,8 @@ static trips_t drive(town_t *town, bool follower, int hours, int trips)
         for (int k = 0; k < 20 + 20 * hours; k++) {
             if (k >= 20) {
                 heading += gauss() * 0.3;
-                x += cos(heading) * 1.5;
-                y += sin(heading) * 1.5;
+                x += cos(heading) * (kmh * 0.05);   // a scan every 3 minutes
+                y += sin(heading) * (kmh * 0.05);
             }
             town_scan(&s, town, x, y, seed, k);
             scans++;
@@ -543,13 +561,13 @@ static trips_t drive(town_t *town, bool follower, int hours, int trips)
 static void sim_town(void)
 {
     town_t town = { 2.5, -60, 6, 0 };
-    trips_t with = drive(&town, true, 2, 300);
+    trips_t with = drive(&town, true, 2, 300, 30);
     printf("town, %.1f heard/scan, follower: flagged in %d/300 after %d scans, %.1f moves/trip\n",
            town.heard_per_scan, with.flagged, with.flagged ? with.flag_scans / with.flagged : 0,
            with.moves / 300);
     town.heard_per_scan = 0;
     // The limit is a rate, 2 %. 4,800 trips to measure it: 1,200 scatter from 15 to 28 around 17.
-    trips_t without = drive(&town, false, 2, 4800);
+    trips_t without = drive(&town, false, 2, 4800, 30);
     printf("town, no follower: FOLLOWING in %d/4800 trips, %.2f STRONG/TAC alarms per trip\n",
            without.following, without.strong_tac / 4800.0);
     assert(with.flagged >= 285);
@@ -561,11 +579,11 @@ static void sim_town(void)
 static void sim_sparse(void)
 {
     town_t sparse = { 8.0, -52, 3, 0 };
-    trips_t without = drive(&sparse, false, 2, 300);
+    trips_t without = drive(&sparse, false, 2, 300, 30);
     printf("sparse area, %.1f heard/scan, no follower: FOLLOWING in %d/300 trips, %.1f moves/trip\n",
            sparse.heard_per_scan, without.following, without.moves / 300);
     for (int hours = 2; hours <= 4; hours += 2) {   // report only
-        trips_t with = drive(&sparse, true, hours, 300);
+        trips_t with = drive(&sparse, true, hours, 300, 30);
         printf("sparse area, follower, %d h:          flagged in %d/300 trips\n", hours, with.flagged);
     }
     assert(without.following <= 9);
@@ -575,12 +593,50 @@ static void sim_sparse(void)
 static void sim_edge(void)
 {
     town_t edge = { 3.5, -60, 5, 0 };
-    trips_t with = drive(&edge, true, 2, 300);
+    trips_t with = drive(&edge, true, 2, 300, 30);
     double heard = edge.heard_per_scan;
     edge.heard_per_scan = 0;
-    trips_t without = drive(&edge, false, 2, 300);
+    trips_t without = drive(&edge, false, 2, 300, 30);
     printf("edge, %.1f heard/scan: follower flagged in %d/300 trips, without one FOLLOWING in %d/300\n",
            heard, with.flagged, without.following);
+}
+
+// The town at motorway speed: each false STRONG or TAC can send an alert.
+static void sim_motorway(void)
+{
+    town_t town = { 2.5, -60, 6, 0 };
+    trips_t without = drive(&town, false, 2, 300, 90);
+    printf("motorway, 90 km/h, no follower: %.2f STRONG/TAC alarms per trip\n", without.strong_tac / 300.0);
+    assert(without.strong_tac <= 90);   // 0.3 per trip
+}
+
+// 10 towers at home, then `lost` of them gone and as many new for 24 h, then a fake: 25 dB
+// stronger than any, in a tracking area of its own.
+static void sim_moved_a_little(int lost)
+{
+    int flagged = 0;
+    for (int run = 0; run < 500; run++) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        int k = 0;
+        for (; k < 520; k++) {
+            int first = k < 40 ? 0 : lost;
+            for (int i = first; i < first + 10; i++) {
+                if (chance(90)) see(&s, 1 + i, 100, -550 - 20 * i + noise_x10(), scan_t(k));
+            }
+            lte_on_scan_end(&s, 0, scan_t(k) + 1000u);
+        }
+        uint8_t f = 0;
+        for (int n = 0; n < 2; n++, k++) {   // the second scan end is when it must be told
+            for (int i = lost; i < lost + 10; i++) see(&s, 1 + i, 100, -550 - 20 * i, scan_t(k));
+            see(&s, 300, 999, -250, scan_t(k));
+            f = lte_on_scan_end(&s, 0, scan_t(k) + 1000u);
+        }
+        flagged += (f & (LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH)) != 0;
+    }
+    printf("%d of 10 towers replaced, 24 h:      strong fake flagged in %d/500 runs\n", lost, flagged);
+    assert(flagged >= 475);
 }
 
 // Boot far from where 1 to 6 cells were saved.
@@ -783,19 +839,24 @@ static void test_survivor_credited_late(void)
     assert(find(&s, 70)->moves == 1);
 }
 
-// An unknown TAC counts only once this place has had time to hear such a cell; strength at once.
+// Nothing is strange just after a move. Then strength counts, and an unknown TAC only once this
+// place has had time to hear such a cell.
 static void test_tac_needs_history(void)
 {
-    for (int later = 1; later <= 12; later += 11) {
+    static const int after[3] = { 1, 5, 12 };
+    for (int i = 0; i < 3; i++) {
+        int later = after[i];
         lte_state_t s;
         int k = settle(&s);
         scan_place(&s, k, 101, 6, 100);
         assert(lte_take_macro_move(&s));
         for (int j = 1; j < later; j++) assert(scan_place(&s, k + j, 101, 6, 100) == 0);
         see(&s, 50, 999, -300, scan_t(k + later));
-        uint8_t f = scan_place(&s, k + later, 101, 6, 100);
-        assert(f & LTE_ANOM_STRONG_UNKNOWN);
-        assert(!(f & LTE_ANOM_TAC_MISMATCH) == (later == 1));
+        assert(scan_place(&s, k + later, 101, 6, 100) == 0);
+        see(&s, 50, 999, -300, scan_t(k + later + 1));
+        uint8_t f = scan_place(&s, k + later + 1, 101, 6, 100);
+        assert(!(f & LTE_ANOM_STRONG_UNKNOWN) == (later < 5));
+        assert(!(f & LTE_ANOM_TAC_MISMATCH) == (later < 12));
     }
 }
 
@@ -884,22 +945,84 @@ static void test_pci_reuse(void)
     assert(records == 2 && find(&s, 2)->cell_id == 1002 && !find(&s, 2)->changed);
 }
 
-// PLMN + cell_id keeps the record across PCI and frequency; two at once are two records.
+// PLMN + cell_id keeps the record of a cell that is not baseline across PCI and frequency;
+// two at once are two records.
 static void test_identity_follows_tower(void)
 {
     lte_state_t s;
-    int k = settle(&s);
-    sentinel_cell_t c = mk_cell(2, 100, -580);
+    int k = settle_with_guest(&s);
+    sentinel_cell_t c = mk_cell(70, 100, -800);
     c.pci = 300;
     c.mhz_x10 = 8000;
     lte_ingest_cell(&s, &c, scan_t(k));
-    assert(s.ncells == 6);
+    assert(s.ncells == 7);
     assert(lte_on_scan_end(&s, 0, scan_t(k) + 1000u) == 0);
-    see(&s, 2, 100, -580, scan_t(k + 1));   // back on its old PCI
-    assert(s.ncells == 6);
+    see(&s, 70, 100, -800, scan_t(k + 1));   // back on its old PCI
+    assert(s.ncells == 7);
     c.pci = 301;
     lte_ingest_cell(&s, &c, scan_t(k + 1));
-    assert(s.ncells == 7);
+    assert(s.ncells == 8);
+}
+
+// A cell that copies the identity of a stored tower on its own PCI and frequency is a cell of its
+// own: strong at home, and following when it comes along.
+static void test_copy_of_home_tower(void)
+{
+    for (int decoded_pct = 100; decoded_pct >= 0; decoded_pct -= 50) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        int k = 0;
+        for (; k < 15; k++) scan_place(&s, k, 1, 10, 100);
+        sentinel_cell_t copy = mk_cell(3, 100, -300);
+        copy.pci = 450;
+        copy.mhz_x10 = 18100;
+        sentinel_cell_t blind = copy;
+        blind.plmn = 0;
+        blind.tac = 0;
+        blind.cell_id = 0;
+        lte_ingest_cell(&s, decoded_pct ? &copy : &blind, scan_t(k));
+        assert(scan_place(&s, k++, 1, 10, 100) == 0);
+        lte_ingest_cell(&s, decoded_pct ? &copy : &blind, scan_t(k));
+        assert(scan_place(&s, k++, 1, 10, 100) & LTE_ANOM_STRONG_UNKNOWN);
+        if (!decoded_pct) continue;
+
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        for (k = 0; k < 15; k++) scan_place(&s, k, 1, 10, 100);
+        copy.sig_db_x10 = blind.sig_db_x10 = -560;
+        bool following = false;
+        for (int place = 1; place <= 5; place++) {
+            for (int j = 0; j < 20; j++, k++) {
+                lte_ingest_cell(&s, chance(decoded_pct) ? &copy : &blind, scan_t(k));
+                scan_place(&s, k, place * 30, 10, 100);
+                for (int i = 0; i < s.ncells; i++) {
+                    following = following || (s.cells[i].pci == 450 && (s.cells[i].anom_flags & LTE_ANOM_FOLLOWING_CELL));
+                }
+            }
+        }
+        assert(following);
+    }
+}
+
+// One CELL report of every scan never arrives: after three scans that is how scans are.
+static void test_cell_never_arrives(void)
+{
+    lte_state_t s;
+    lte_init(&s);
+    lte_begin_safe(&s, 0, SAFE_MS);
+    int k = 0, moves = 0;
+    bool following = false;
+    for (int place = 0; place <= 5; place++) {
+        for (int j = 0; j < 20; j++, k++) {
+            for (int i = 0; i < 10; i++) see(&s, 1 + place * 30 + i, 100, -550 - 20 * i, scan_t(k));
+            if (place) see(&s, FOLLOWER, 100, -650, scan_t(k));
+            lte_on_scan_end(&s, place ? 12 : 11, scan_t(k) + 1000u);
+            moves += lte_take_macro_move(&s);
+            following = following || follower_flagged(&s);
+        }
+    }
+    assert(moves >= 5 && following);
 }
 
 // Heard now and then: part of the place at the second sighting, the misses counted.
@@ -945,17 +1068,19 @@ static void test_new_region(void)
     }
 }
 
-// Frames lost on the UART: what did not arrive may well have been heard.
+// Frames lost on the UART: what did not arrive may well have been heard. For three scans; a
+// report that still does not arrive is not going to.
 static void test_incomplete_scan(void)
 {
     lte_state_t s;
     int k = settle(&s);
     float evidence = s.tac_evidence;
-    for (int j = 0; j < 20; j++) {
+    for (int j = 0; j < 4; j++) {
         see(&s, 1, 100, -550, scan_t(k + j));
         assert(lte_on_scan_end(&s, 6, scan_t(k + j) + 1000u) == 0 && !lte_take_macro_move(&s));
+        if (j < 3) assert(find(&s, 2)->m == 0 && s.tac_evidence == evidence);
     }
-    assert(find(&s, 2)->m == 0 && s.tac_evidence == evidence);
+    assert(find(&s, 2)->m == 1 && s.tac_evidence > evidence);
 }
 
 // SIB1 decoded only later: checked then, against what was known at the first sighting.
@@ -1019,11 +1144,55 @@ static void test_view_band(void)
     }
 }
 
+// Stored cells on other bands: the import says nothing about the new region.
+static void test_new_region_after_import(void)
+{
+    lte_baseline_rec_t saved[6] = {0};
+    for (int i = 0; i < 6; i++) {
+        saved[i] = (lte_baseline_rec_t){ .band = 3, .pci = (uint16_t)(1 + i), .tac = 100, .plmn = PLMN,
+                                         .cell_id = 1001u + (uint32_t)i, .sig_x10 = -600,
+                                         .mhz_x10 = (uint16_t)(18400 + (1 + i) % 3) };
+    }
+    lte_state_t s;
+    lte_init(&s);
+    lte_import_baseline(&s, saved, 6, 0);
+    lte_new_region(&s);
+    int k = 0;
+    for (; k < 20; k++) assert(scan_place(&s, k, 101, 10, 100) == 0);
+    see(&s, 300, 999, -250, scan_t(k));
+    assert(scan_place(&s, k, 101, 10, 100) == 0);
+    see(&s, 300, 999, -250, scan_t(k + 1));
+    assert(scan_place(&s, k + 1, 101, 10, 100) & LTE_ANOM_STRONG_UNKNOWN);
+}
+
+// At home after a boot with SIB1 never decoded: two stored cells at once are confirmation enough.
+static void test_confirmed_without_decoding(void)
+{
+    lte_state_t s;
+    settle(&s);
+    lte_baseline_rec_t saved[LTE_MAX_BASELINE];
+    int n = lte_export_baseline(&s, saved, LTE_MAX_BASELINE);
+    lte_init(&s);
+    lte_import_baseline(&s, saved, n, 0);
+    int k = 0;
+    for (; k < 5; k++) {
+        for (int i = 0; i < 6; i++) see_blind(&s, 1 + i, -550 - 30 * i, scan_t(k));
+        assert(lte_on_scan_end(&s, 0, scan_t(k) + 1000u) == 0);
+    }
+    for (int n = 0; n < 2; n++, k++) {
+        for (int i = 0; i < 6; i++) see_blind(&s, 1 + i, -550 - 30 * i, scan_t(k));
+        see_blind(&s, 300, -250, scan_t(k));
+        assert(lte_on_scan_end(&s, 0, scan_t(k) + 1000u) == (n ? LTE_ANOM_STRONG_UNKNOWN : 0));
+    }
+}
+
 // The S3 goes quiet after an alarm: the flag still ends after its hour.
 static void test_flag_expires_without_scans(void)
 {
     lte_state_t s;
     int k = settle(&s);
+    see(&s, 50, 999, -300, scan_t(k));
+    scan_place(&s, k++, 1, 6, 100);
     see(&s, 50, 999, -300, scan_t(k));
     assert(scan_place(&s, k, 1, 6, 100));
     uint32_t raised = scan_t(k) + 1000u;
@@ -1077,6 +1246,8 @@ int main(void)
     sim_town();
     sim_sparse();
     sim_edge();
+    sim_motorway();
+    for (int lost = 1; lost <= 5; lost++) sim_moved_a_little(lost);
     for (int saved = 1; saved <= 6; saved++) sim_boot_far(saved);
     sim_stand_many(5, false);
     sim_stand_many(12, false);
@@ -1106,6 +1277,10 @@ int main(void)
     test_late_tac();
     test_follower_moves_by_view();
     test_view_band();
+    test_copy_of_home_tower();
+    test_cell_never_arrives();
+    test_new_region_after_import();
+    test_confirmed_without_decoding();
     test_flag_expires_without_scans();
     printf("OK\n");
     return 0;

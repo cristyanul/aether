@@ -306,10 +306,12 @@ static esp_err_t api_config_post(httpd_req_t *req) {
     esp_err_t err = config_apply_and_save(&c);
     ESP_LOGW(TAG, "config saved via API (%s)", esp_err_to_name(err));
 
-    if (c.lte_region != prev_region) sentinel_region_changed();
-    if (c.sentinel_enabled && c.lte_region != prev_region) {
+    // As saved: config_apply_and_save turns a region above 2 into 0.
+    uint8_t region = c.lte_region <= 2 ? c.lte_region : 0;
+    if (region != prev_region) sentinel_region_changed();
+    if (c.sentinel_enabled && region != prev_region) {
         char reg_arg[4];
-        snprintf(reg_arg, sizeof(reg_arg), "%u", (unsigned)(c.lte_region <= 2 ? c.lte_region : 0));
+        snprintf(reg_arg, sizeof(reg_arg), "%u", (unsigned)region);
         sentinel_send_cmd("REGION", reg_arg);
     }
 

@@ -34,6 +34,7 @@ static const char *TAG = "aether-sent";
 
 static SemaphoreHandle_t s_lock;
 static lte_state_t       s_lte;
+static volatile bool     s_region_changed;
 static sentinel_spec_t   s_spec;
 static bool              s_spec_valid;
 static sentinel_hb_t     s_hb;
@@ -269,11 +270,7 @@ bool sentinel_send_cmd(const char *cmd, const char *arg)
 
 void sentinel_region_changed(void)
 {
-    if (!s_lock) return;
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        lte_new_region(&s_lte);
-        xSemaphoreGive(s_lock);
-    }
+    s_region_changed = true;   // the UART task applies it: a busy lock must not lose it
 }
 
 void sentinel_begin_safe(void)
@@ -320,6 +317,10 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
         s_last_rx_ms = t;
         s_ever_rx = true;
         s_rx_frames++;
+        if (s_region_changed) {   // before anything of the new bands is taken in
+            s_region_changed = false;
+            lte_new_region(&s_lte);
+        }
         switch (m->kind) {
             case SENT_MSG_HB:
                 // The first HB has nothing to compare with: what we hold was measured under it.

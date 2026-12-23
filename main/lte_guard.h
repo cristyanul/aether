@@ -45,6 +45,7 @@ typedef struct {
     bool     returned;      // was removed and came back: not a first sighting at this place
     bool     owed;          // missed in the scan that moved: the next one may still credit it
     bool     tac_pending;   // new and strong, but its TAC was not decoded yet
+    uint8_t  held;          // flags of a first sighting: raised if the next scan hears it too
     // p and n: reference cells. m: also a sighted one.
     uint16_t p;             // how often a scan detects it while it is around, x 65536
     uint8_t  n;             // updates of p since it joined, up to where p stops learning faster
@@ -71,6 +72,8 @@ typedef struct {
     uint8_t  settling;           // scans left that only rebuild the reference: the region changed
     uint8_t  since_move;         // scans since the reference was started over, up to 255
     bool     unconfirmed;        // the reference is as loaded: none of it has been heard yet
+    uint8_t  quiet;              // scans left after a move in which no cell is called strange
+    uint8_t  short_scans;        // incomplete scans in a row
     bool     macro_moved_pending;
 
     uint8_t        active_anom_mask;

@@ -147,6 +147,16 @@ int main(void)
     assert(!sentinel_parse_line("", &m));
     assert(!sentinel_parse_line("FOO,1,2", &m));
 
+    // PLMN as the S3 sends it: 0 when SIB1 held something that is none, so the frame stays valid.
+    assert(sentinel_plmn(226, 1, 2) == 22601);
+    assert(sentinel_plmn(310, 410, 3) == 310410);
+    assert(sentinel_plmn(999, 99, 2) == 99999);
+    assert(sentinel_plmn(1665, 1, 2) == 0);     // digits above 9
+    assert(sentinel_plmn(226, 165, 2) == 0);
+    assert(sentinel_plmn(226, 1665, 3) == 0);
+    assert(sentinel_plmn(-1, 1, 2) == 0);       // MCC absent on the first entry
+    assert(sentinel_plmn(226, -1, 2) == 0);
+
     // 10. Command formatting + CRC verification
     char cmd[128];
     int len = sentinel_format_cmd(cmd, sizeof(cmd), "SCAN_LTE", NULL);

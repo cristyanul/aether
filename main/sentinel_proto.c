@@ -112,6 +112,13 @@ static bool parse_hb(char *tok[], int ntok, sentinel_msg_t *out)
     return true;
 }
 
+uint32_t sentinel_plmn(int mcc, int mnc, int mnc_digits)
+{
+    int mult = mnc_digits == 3 ? 1000 : 100;
+    if (mcc < 0 || mcc > 999 || mnc < 0 || mnc >= mult) return 0;
+    return (uint32_t)(mcc * mult + mnc);
+}
+
 static bool parse_cell(char *tok[], int ntok, sentinel_msg_t *out)
 {
     if (ntok != 10) return false;

@@ -125,6 +125,10 @@ typedef struct {
 // CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF).
 uint16_t sentinel_crc16(const uint8_t *data, size_t len);
 
+// PLMN as CELL carries it (MCC then MNC), or 0 when the decoded digits are none: a frame with a
+// value out of range would be dropped whole.
+uint32_t sentinel_plmn(int mcc, int mnc, int mnc_digits);
+
 // Parse one NUL-terminated line from the S3 Sentinel. Returns true on success.
 bool sentinel_parse_line(const char *line, sentinel_msg_t *out);
 

@@ -255,8 +255,9 @@ static void emit_cell(const struct cell *c)
     uint32_t tac = 0;
     uint32_t cid = 0;
     if (c->sib1 && c->si.nplmn > 0) {
-        int mult = (c->si.plmn[0].mnc_digits == 3) ? 1000 : 100;
-        plmn = (uint32_t)(c->si.plmn[0].mcc * mult + c->si.plmn[0].mnc);
+        plmn = sentinel_plmn(c->si.plmn[0].mcc, c->si.plmn[0].mnc, c->si.plmn[0].mnc_digits);
+    }
+    if (plmn) {
         tac = (uint32_t)c->si.tac;
         cid = (uint32_t)c->si.cell_id;
     }
