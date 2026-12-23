@@ -14,6 +14,7 @@
 #include <esp_sdr/esp_sdr.h>
 #include "sdr_os.h"
 #include "spec_core.h"
+#include "vtx_core.h"
 
 extern int32_t esp_sdr_fofs_khz; /* reset kHz sub-offset before whole-MHz sweep */
 
@@ -27,6 +28,7 @@ extern int32_t esp_sdr_fofs_khz; /* reset kHz sub-offset before whole-MHz sweep 
 #define OOB_STAGE   4           // 0..2 the centres, 3 the FHSS window, 4 and 5 the out-of-band spots
 #define STAGES      6
 #define LOST_SWEEPS 5           // a centre lost this often in a row is left out
+#define LOOKS_GAP_US 12000000   // drone looks further apart than this do not belong together
 
 // Gain table indices, not dB. That a higher index is more gain, and about 1 dB per step, is an assumption
 // about Espressif's table, not measured on hardware. HI is used unless a capture would clip, then LO. A
@@ -56,6 +58,7 @@ static bool    s_lo_next[STAGES];// the stage's signals would have clipped at s_
 static float   s_thr_last;       // lowest busy threshold of the last sweep's centres, 0 before the first
 static float   s_thr_lo;         // lowest ever seen at low gain, where the ADC's own noise sets it; 0 unknown
 static uint8_t s_lost[3];        // sweeps in a row without a capture at each centre
+static fhss_t  s_fhss;
 
 static int8_t pwr_to_dbm(float pwr)
 {
@@ -210,28 +213,37 @@ static int cmp_i8(const void *a, const void *b)
 }
 
 // Time-spaced narrowband-hop ELRS / FHSS detector.
-// Captures 6 bursts spaced 8 ms apart (48 ms total span, covering real 50–500 Hz
-// ELRS hops) at 2440 MHz / 40 MS/s. Folds inner ±16 MHz into 16 x 2 MHz sub-bins
-// (peak FFT bin per sub-bin) and requires a sharp narrowband spike (>= 18 dB above
-// median floor and >= 12 dB above ±4 MHz shoulders, rejecting 20 MHz Wi-Fi) that
-// hops across >= 3 distinct sub-bins.
+// Captures 12 bursts at uneven times over 48 ms (vtx_core.c) at 2440 MHz / 40 MS/s. Folds inner ±16 MHz into
+// 16 x 2 MHz sub-bins (peak FFT bin per sub-bin) and requires a sharp narrowband spike (>= 18 dB above median
+// floor and >= 12 dB above ±4 MHz shoulders, rejecting 20 MHz Wi-Fi) that stays for two bursts in a row, in
+// >= 3 distinct sub-bins over the last sweeps. Bluetooth Classic hops too, but leaves a channel sooner.
 static bool detect_elrs_fhss(sentinel_vtx_t *hit)
 {
     if (!hit) return false;
     stage_gain(FHSS_STAGE);
     if (!tune(2440)) return false;
 
-    uint16_t hop_mask = 0;
+    fhss_begin(&s_fhss);
     int8_t best_dbm = -98;
     uint16_t best_mhz = 2440;
     bool over = false;
     const float *psd = s_scratch->psd;
 
-    for (int b = 0; b < 6; b++) {
-        if (b > 0) sdr_sleep_ms(8);
+    int64_t start = esp_timer_get_time(), last = 0;
+    for (int b = 0; b < FHSS_BURSTS; b++) {
+        if (b > 0) {
+            // A burst taken again at another gain comes late: the next one still keeps its distance.
+            int64_t due = start + fhss_at_us[b], now = esp_timer_get_time();
+            if (due < last + FHSS_GAP_US) due = last + FHSS_GAP_US;
+            if (due > now) sdr_sleep_us((uint32_t)(due - now));
+        }
         size_t n = 0;
         const int16_t *iq = stage_capture(FHSS_N, &n, &over);
-        if (!iq) continue;
+        last = esp_timer_get_time();
+        if (!iq) {
+            (void)fhss_burst(&s_fhss, -1);
+            continue;
+        }
         spec_acc_init(&s_scratch->acc);
         spec_acc_add(&s_scratch->acc, iq, n, gain_scale());
         read_psd(2);                         // suppresses LO leakage at DC ±2
@@ -259,20 +271,18 @@ static bool detect_elrs_fhss(sentinel_vtx_t *hit)
         for (int i = 3; i <= 13; i++) {
             if (db[i] > db[pk]) pk = i;
         }
-        if ((int)db[pk] >= (int)floor_dbm + 18 &&
-            (int)db[pk] >= (int)db[pk - 2] + 12 &&
-            (int)db[pk] >= (int)db[pk + 2] + 12) {
-            hop_mask |= (uint16_t)(1u << pk);
-            if (db[pk] > best_dbm) {
-                best_dbm = db[pk];
-                best_mhz = (uint16_t)(2425 + pk * 2);
-            }
+        bool sharp = (int)db[pk] >= (int)floor_dbm + 18 &&
+                     (int)db[pk] >= (int)db[pk - 2] + 12 &&
+                     (int)db[pk] >= (int)db[pk + 2] + 12;
+        if (fhss_burst(&s_fhss, sharp ? pk : -1) && db[pk] > best_dbm) {
+            best_dbm = db[pk];
+            best_mhz = (uint16_t)(2425 + pk * 2);
         }
     }
 
     s_lo_next[FHSS_STAGE] = over;
 
-    if (__builtin_popcount(hop_mask) >= 3) {
+    if (fhss_found(&s_fhss)) {
         hit->mhz      = best_mhz;
         hit->bw_mhz   = 2;
         hit->peak_dbm = best_dbm;
@@ -286,7 +296,8 @@ static bool detect_elrs_fhss(sentinel_vtx_t *hit)
 // (tools/s3_core_test.sh) at one per cycle and 240 MHz, with 4.4 ms assumed for every retune. spec_acc_add of
 // 16380 samples: 3.9 million instructions, 4.5 with a threshold, so the three centres take 162 ms. Words into
 // I,Q 10 ms (counted from the loop), out-of-band and FHSS 11 ms, retunes, waits and air time 95 ms: about
-// 280 ms for a quiet sweep and 300 ms next to a router. A gain change costs a retune pair and a retaken
+// 280 ms for a quiet sweep and 300 ms next to a router. The FHSS window is 49 ms of that: the work on its 12
+// bursts falls into the pauses between them. A gain change costs a retune pair and a retaken
 // capture, so the first sweep next to a sudden loud signal takes about 340 ms, and the first after boot about
 // 320 ms with its looks at low gain. The float unit's stalls come on top; if the device needs more than
 // 350 ms, lower CAPTURES to 2. With a sweep about every 3 s the S3 is away from listening about 9 % of the
@@ -387,7 +398,13 @@ static int sweep(sentinel_spec_t *spec, sentinel_vtx_t *vtx_out, int vtx_max, in
         }
     }
 
-    // Detect time-spaced narrowband-hop ELRS / FHSS (6 bursts x 8 ms = 48 ms window).
+    // What earlier sweeps showed counts only while the sweeps follow each other, about every 3 s.
+    static int64_t looked_us;
+    int64_t now_us = esp_timer_get_time();
+    if (now_us - looked_us > LOOKS_GAP_US) memset(&s_fhss, 0, sizeof(s_fhss));
+    looked_us = now_us;
+
+    // Detect time-spaced narrowband-hop ELRS / FHSS (12 bursts in 48 ms).
     if (vtx_out && found < vtx_max) {
         if (detect_elrs_fhss(&vtx_out[found])) {
             found++;

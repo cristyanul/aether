@@ -7,6 +7,7 @@ idf_component_register(
         "lte_sched.c"
         "sdr_cfo.c"
         "sdr_spec.c"
+        "vtx_core.c"
         "../../main/spec_core.c"
         "sdr_tx.c"
         "../../main/sentinel_proto.c"
