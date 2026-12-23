@@ -395,6 +395,10 @@ static void run_lte_scan(void)
         run_spec_once();
         vTaskDelay(pdMS_TO_TICKS(250));
     }
+    // The C6 judges the scan as a whole, so it is told where the scan ends, found or not.
+    char done[16];
+    snprintf(done, sizeof(done), "SCAN,%d", total_cells);
+    emit_frame(done);
     ESP_LOGI(TAG, "LTE scan complete (%s): %d cell(s) found", region_name(reg), total_cells);
 }
 

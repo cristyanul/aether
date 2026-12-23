@@ -132,6 +132,17 @@ int main(void)
     sentinel_mac_to_addr(decoy, addr);
     assert(memcmp(addr, (uint8_t[6]){ 0x11, 0x00, 0x10, 0xe7, 0x0a, 0xc6 }, 6) == 0);
 
+    // 8g. End of one LTE scan, also when it found nothing
+    make_framed(frame, sizeof(frame), "SCAN,12");
+    assert(sentinel_parse_line(frame, &m));
+    assert(m.kind == SENT_MSG_SCAN_END && m.d.scan_end.ncells == 12);
+    assert(sentinel_parse_line("SCAN,0", &m) && m.kind == SENT_MSG_SCAN_END && m.d.scan_end.ncells == 0);
+    assert(!sentinel_parse_line("SCAN", &m));
+    assert(!sentinel_parse_line("SCAN,", &m));
+    assert(!sentinel_parse_line("SCAN,-1", &m));
+    assert(!sentinel_parse_line("SCAN,65536", &m));
+    assert(!sentinel_parse_line("SCAN,1,2", &m));
+
     // 9. Unknown message type & empty line
     assert(!sentinel_parse_line("", &m));
     assert(!sentinel_parse_line("FOO,1,2", &m));

@@ -139,6 +139,15 @@ static bool parse_cell(char *tok[], int ntok, sentinel_msg_t *out)
     return true;
 }
 
+static bool parse_scan_end(char *tok[], int ntok, sentinel_msg_t *out)
+{
+    uint32_t ncells = 0;
+    if (ntok != 2 || !parse_u32_range(tok[1], 0, 65535, &ncells)) return false;
+    out->kind = SENT_MSG_SCAN_END;
+    out->d.scan_end.ncells = (uint16_t)ncells;
+    return true;
+}
+
 static bool parse_spec(char *tok[], int ntok, sentinel_msg_t *out)
 {
     if (ntok != 6) return false;
@@ -287,6 +296,7 @@ bool sentinel_parse_line(const char *line, sentinel_msg_t *out)
 
     if (strcmp(tok[0], "HB") == 0)   return parse_hb(tok, ntok, out);
     if (strcmp(tok[0], "CELL") == 0) return parse_cell(tok, ntok, out);
+    if (strcmp(tok[0], "SCAN") == 0) return parse_scan_end(tok, ntok, out);
     if (strcmp(tok[0], "SPEC") == 0) return parse_spec(tok, ntok, out);
     if (strcmp(tok[0], "CFO") == 0)  return parse_cfo(tok, ntok, out);
     if (strcmp(tok[0], "VTX") == 0)  return parse_vtx(tok, ntok, out);

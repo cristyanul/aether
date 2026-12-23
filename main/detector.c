@@ -3,7 +3,6 @@
 #include "swarm.h"
 #include "events.h"
 #include "remote_alert.h"
-#include "sentinel_uart.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -336,7 +335,6 @@ static void detector_task(void *arg)
             allow_save();
         }
         xSemaphoreGive(s_lock);
-        if (scene_due) sentinel_on_scene_change();
     }
 }
 

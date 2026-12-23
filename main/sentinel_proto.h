@@ -37,6 +37,7 @@ typedef enum {
     SENT_MSG_CFO,
     SENT_MSG_VTX,
     SENT_MSG_TX,
+    SENT_MSG_SCAN_END,
 } sentinel_msg_kind_t;
 
 // HB,<uptime_s>,<mode>,<xtal_ppb>,<temp_c>,<lte_ready>[,<tx_caps>,<tx_pkts>[,<cfo_window_ms>,<cfo_hits>]]
@@ -64,6 +65,11 @@ typedef struct {
     int16_t  snr_db_x10;
     uint8_t  width_mhz;
 } sentinel_cell_t;
+
+// SCAN,<ncells>: the S3 finished one full LTE scan, after its CELL frames.
+typedef struct {
+    uint16_t ncells;
+} sentinel_scan_end_t;
 
 // SPEC,<center_mhz>,<bw_mhz>,<peak_dbm>,<floor_dbm>,<b0>:<b1>:...
 typedef struct {
@@ -112,6 +118,7 @@ typedef struct {
         sentinel_cfo_t    cfo;
         sentinel_vtx_t    vtx;
         sentinel_tx_evt_t tx;
+        sentinel_scan_end_t scan_end;
     } d;
 } sentinel_msg_t;
 

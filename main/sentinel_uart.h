@@ -2,7 +2,7 @@
 //
 // Connects over a dedicated UART (zero Wi-Fi/BLE airtime conflict) using the
 // CRC-16 framed ASCII protocol in sentinel_proto.h. Dispatches:
-//   - CELL -> lte_guard (Stingray heuristics + macro-move hint to detector)
+//   - CELL, SCAN -> lte_guard (Stingray heuristics + macro-move hint to detector)
 //   - SPEC -> jam_detect (wideband cellular/ISM SDR jam sensing + UI sparkline)
 //   - CFO  -> detector (hardware-level MAC-rotation re-linking)
 //   - HB   -> heartbeat / crystal calibration status
@@ -53,7 +53,6 @@ int  sentinel_get_cells(lte_cell_rec_t *out, int max);
 bool sentinel_get_spec(sentinel_spec_t *out);
 bool sentinel_lte_anomaly(void);
 void sentinel_begin_safe(void);
-void sentinel_on_scene_change(void);
 bool sentinel_send_cmd(const char *cmd, const char *arg);
 void sentinel_sync_posture(uint8_t posture, bool allow_tx, bool s3_tx_en);
 bool sentinel_trigger_bistatic(uint8_t ch, uint8_t gain);

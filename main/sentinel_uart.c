@@ -29,7 +29,8 @@ static const char *TAG = "aether-sent";
 #define SENT_LINK_TTL_MS   15000u
 #define SENT_SAFE_MS       180000u
 #define LTE_NVS_NS         "aether_lte"
-#define LTE_NVS_BASE_KEY   "base"
+#define LTE_NVS_BASE_KEY   "base2"
+#define LTE_NVS_OLD_KEY    "base"   // same records, without a frequency
 
 static SemaphoreHandle_t s_lock;
 static lte_state_t       s_lte;
@@ -61,7 +62,7 @@ static own_decoys_t      s_decoys;
 
 static void lte_save_baseline_unlocked(void)
 {
-    lte_baseline_rec_t recs[LTE_MAX_CELLS];
+    lte_baseline_rec_t recs[LTE_MAX_CELLS] = {0};
     int n = lte_export_baseline(&s_lte, recs, LTE_MAX_CELLS);
     if (n <= 0) return;
     nvs_handle_t h;
@@ -79,9 +80,16 @@ static int lte_load_baseline_unlocked(uint32_t t)
     lte_baseline_rec_t recs[LTE_MAX_CELLS];
     size_t sz = sizeof(recs);
     esp_err_t err = nvs_get_blob(h, LTE_NVS_BASE_KEY, recs, &sz);
+    bool old = (err == ESP_ERR_NVS_NOT_FOUND);
+    if (old) {
+        sz = sizeof(recs);
+        err = nvs_get_blob(h, LTE_NVS_OLD_KEY, recs, &sz);
+    }
     nvs_close(h);
     if (err != ESP_OK || sz < sizeof(lte_baseline_rec_t)) return 0;
     int count = (int)(sz / sizeof(lte_baseline_rec_t));
+    // In older records the frequency's place was padding, so it holds anything.
+    for (int i = 0; old && i < count; i++) recs[i].mhz_x10 = 0;
     lte_import_baseline(&s_lte, recs, count, t);
     return count;
 }
@@ -269,22 +277,6 @@ void sentinel_begin_safe(void)
     }
 }
 
-void sentinel_on_scene_change(void)
-{
-    if (!s_lock || !config_get()->sentinel_enabled) return;
-    uint8_t flags = 0;
-    lte_cell_rec_t top = {0};
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        flags = lte_on_scene_change(&s_lte, now_ms());
-        if (flags) top = s_lte.top_anom;
-        xSemaphoreGive(s_lock);
-    }
-    if (flags) {
-        events_record_cell_anomaly(top.band, flags, top.pci, top.sig_x10);
-        remote_alert_cell(top.band, top.pci, flags, top.sig_x10 / 10);
-    }
-}
-
 bool sentinel_is_own_decoy(const uint8_t addr[6])
 {
     portENTER_CRITICAL(&s_decoy_mux);
@@ -330,18 +322,15 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
                 // Resend POSTURE after every HB: the S3 lets it expire (S3_TX_PERM_TTL_MS).
                 s_posture_synced = false;
                 break;
-            case SENT_MSG_CELL: {
-                bool was_learning = s_lte.learning;
-                int prev_ncells = s_lte.ncells;
-                new_anom = lte_ingest_cell(&s_lte, &m->d.cell, t);
+            case SENT_MSG_CELL:
+                lte_ingest_cell(&s_lte, &m->d.cell, t);
+                break;
+            case SENT_MSG_SCAN_END:
+                save_base = s_lte.scan_learning;   // this scan added to the baseline
+                new_anom = lte_on_scan_end(&s_lte, t);
                 macro_move = lte_take_macro_move(&s_lte);
-                if ((was_learning && s_lte.ncells > prev_ncells) ||
-                    (was_learning && !s_lte.learning)) {
-                    save_base = true;
-                }
                 if (new_anom) top = s_lte.top_anom;
                 break;
-            }
             case SENT_MSG_SPEC:
                 s_spec = m->d.spec;
                 s_spec_valid = true;
@@ -374,7 +363,7 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
         sentinel_send_cmd("REGION", reg_arg);
     }
     if (ppb_delta) detector_shift_cfo(ppb_delta);
-    if (m->kind == SENT_MSG_CELL) {
+    if (m->kind == SENT_MSG_SCAN_END) {
         if (macro_move) detector_hint_macro_move();
         if (new_anom) {
             ESP_LOGW(TAG, "LTE anomaly: B%u PCI=%u flags=0x%02x sig=%.1fdB",

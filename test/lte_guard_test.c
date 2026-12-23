@@ -1,82 +1,387 @@
+// Simulations of the LTE guard: one scan per 180 s, fixed seed.
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 #include "lte_guard.h"
 
-static sentinel_cell_t mk_cell(uint8_t band, uint16_t pci, uint32_t plmn,
-                               uint16_t tac, uint32_t cid, int16_t sig_x10)
+#define SCAN_MS 180000u
+#define SAFE_MS 180000u
+#define PLMN    22601u
+#define ANY_FLAG (LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH | LTE_ANOM_FOLLOWING_CELL)
+
+static uint32_t s_rng = 0x5EED1234u;
+static uint32_t rnd(void) { s_rng ^= s_rng << 13; s_rng ^= s_rng >> 17; s_rng ^= s_rng << 5; return s_rng; }
+static bool chance(int pct) { return (int)(rnd() % 100u) < pct; }
+static int noise_x10(void) { return (int)(rnd() % 41u) - 20; }   // uniform +/-2 dB
+
+// Cell `id` has its own PCI and cell_id.
+static sentinel_cell_t mk_cell(int id, uint16_t tac, int sig_x10)
 {
     sentinel_cell_t c = {0};
-    c.mhz_x10 = (band == 1) ? 21400 : 18625;
-    c.band = band;
-    c.pci = pci;
-    c.plmn = plmn;
+    c.mhz_x10 = 18400 + (id % 3);
+    c.band = 3;
+    c.pci = (uint16_t)(id % 504);
+    c.plmn = PLMN;
     c.tac = tac;
-    c.cell_id = cid;
-    c.sig_db_x10 = sig_x10;
+    c.cell_id = 1000u + (uint32_t)id;
+    c.sig_db_x10 = (int16_t)sig_x10;
     c.snr_db_x10 = 100;
     c.width_mhz = 10;
     return c;
 }
 
-int main(void)
+static void see(lte_state_t *s, int id, uint16_t tac, int sig_x10, uint32_t t)
+{
+    sentinel_cell_t c = mk_cell(id, tac, sig_x10);
+    lte_ingest_cell(s, &c, t);
+}
+
+static const lte_cell_rec_t *find(const lte_state_t *s, int id)
+{
+    for (int i = 0; i < s->ncells; i++) {
+        if (s->cells[i].pci == id % 504 && s->cells[i].mhz_x10 == 18400 + (id % 3)) return &s->cells[i];
+    }
+    return NULL;
+}
+
+static uint8_t flags_of(const lte_state_t *s, int id)
+{
+    const lte_cell_rec_t *r = find(s, id);
+    return r ? r->anom_flags : 0;
+}
+
+static uint32_t scan_t(int k) { return (uint32_t)k * SCAN_MS + 1000u; }
+
+// Cells ids first..first+n-1, all detected, 3 dB apart from -55 dB.
+static uint8_t scan_place(lte_state_t *s, int k, int first, int n, uint16_t tac)
+{
+    for (int i = 0; i < n; i++) see(s, first + i, tac, -550 - 30 * i + noise_x10(), scan_t(k));
+    return lte_on_scan_end(s, scan_t(k) + 1000u);
+}
+
+// Six cells around one spot, the two weakest in the next tracking area.
+static void sim_standing(const char *name, int lost_scan_pct)
+{
+    static const int sig[6] = { -500, -560, -620, -680, -740, -800 };
+    int moves = 0, anoms = 0;
+    for (int run = 0; run < 200; run++) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        for (int k = 0; k < 480; k++) {
+            for (int i = 0; i < 6; i++) {
+                if (chance(80)) see(&s, i + 1, i < 4 ? 100 : 101, sig[i] + noise_x10(), scan_t(k));
+            }
+            if (chance(lost_scan_pct)) continue;   // the SCAN frame never arrived
+            if (lte_on_scan_end(&s, scan_t(k) + 1000u)) anoms++;
+            if (lte_take_macro_move(&s)) moves++;
+        }
+    }
+    printf("%-34s 200 x 24 h: %d false moves, %d anomalies\n", name, moves, anoms);
+    assert(moves <= 10);
+    assert(anoms == 0);
+}
+
+static void sim_two_cells(int gap_x10)
+{
+    int moves = 0, anoms = 0;
+    for (int run = 0; run < 200; run++) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, SAFE_MS);
+        for (int k = 0; k < 20; k++) {
+            see(&s, 1, 100, -600 + noise_x10(), scan_t(k));
+            see(&s, 2, 101, -600 - gap_x10 + noise_x10(), scan_t(k));
+            if (lte_on_scan_end(&s, scan_t(k) + 1000u)) anoms++;
+            if (lte_take_macro_move(&s)) moves++;
+        }
+    }
+    printf("two cells, gap %d.%d dB                200 x 1 h: %d false moves, %d anomalies\n",
+           gap_x10 / 10, gap_x10 % 10, moves, anoms);
+    assert(moves == 0);
+    assert(anoms == 0);
+}
+
+static void sim_all_replaced(void)
 {
     lte_state_t s;
     lte_init(&s);
-    lte_begin_safe(&s, 0, 10000);
+    lte_begin_safe(&s, 0, SAFE_MS);
+    int k = 0, anoms = 0;
+    for (; k < 10; k++) {
+        if (scan_place(&s, k, 1, 6, 100)) anoms++;
+        assert(!lte_take_macro_move(&s));
+    }
+    int delay = 0;
+    for (; delay == 0 && k < 20; k++) {
+        if (scan_place(&s, k, 101, 6, 200)) anoms++;
+        if (lte_take_macro_move(&s)) delay = k - 9;
+    }
+    for (int j = 0; j < 10; j++, k++) {
+        if (scan_place(&s, k, 101, 6, 200)) anoms++;
+        assert(!lte_take_macro_move(&s));   // one move, not two
+    }
+    printf("all cells replaced:                 move after %d scan(s), %d anomalies\n", delay, anoms);
+    assert(delay == 1);
+    assert(anoms == 0);
+}
 
-    // 1. Baseline learning: normal serving tower at -70.0 dB
-    sentinel_cell_t base = mk_cell(1, 37, 22601, 4321, 1001, -700);
-    assert(lte_ingest_cell(&s, &base, 1000) == 0);
-    assert(!lte_has_anomaly(&s));
-    assert(!lte_take_macro_move(&s));
-
-    // Same cell again — no handover
-    assert(lte_ingest_cell(&s, &base, 5000) == 0);
-    assert(!lte_take_macro_move(&s));
-
-    // 2. Post-learning: strong unknown cell on same PLMN with different TAC
-    sentinel_cell_t rogue = mk_cell(1, 404, 22601, 9999, 7777, -450);
-    uint8_t flags = lte_ingest_cell(&s, &rogue, 15000);
-    assert(flags & LTE_ANOM_STRONG_UNKNOWN);
-    assert(flags & LTE_ANOM_TAC_MISMATCH);
-    assert(lte_has_anomaly(&s));
-    // Strongest serving cell changed -> macro movement hint!
-    assert(lte_take_macro_move(&s));
-    assert(!lte_take_macro_move(&s)); // cleared on read
-
-    // 3. Sorted strongest-first
-    lte_cell_rec_t out[4];
-    int n = lte_get_cells(&s, out, 4);
-    assert(n == 2);
-    assert(out[0].pci == 404);
-    assert(out[1].pci == 37);
-
-    // 4. Following cell across >= 2 scene changes (even if not stronger)
+// A window of six cells slides by one every two scans; one cell comes along.
+static void sim_corridor(void)
+{
+    lte_state_t s;
     lte_init(&s);
-    lte_begin_safe(&s, 0, 5000);
-    assert(lte_ingest_cell(&s, &base, 1000) == 0);
+    lte_begin_safe(&s, 0, SAFE_MS);
+    int moves = 0, delay = 0, others = 0;
+    for (int k = 0; k < 80; k++) {
+        for (int i = 0; i < 6; i++) see(&s, 1 + k / 2 + i, 100, -600 + noise_x10(), scan_t(k));
+        if (k >= 2) see(&s, 300, 100, -650 + noise_x10(), scan_t(k));   // not in the learning window
+        lte_on_scan_end(&s, scan_t(k) + 1000u);
+        if (lte_take_macro_move(&s)) moves++;
+        if (!delay && (flags_of(&s, 300) & LTE_ANOM_FOLLOWING_CELL)) delay = k - 2 + 1;
+        for (int i = 0; i < s.ncells; i++) {
+            if (s.cells[i].pci != 300 && s.cells[i].anom_flags) others++;
+        }
+        assert(!(flags_of(&s, 300) & (LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH)));
+    }
+    printf("corridor, 80 scans:                 %d moves, follower flagged after %d scans, %d other flags\n",
+           moves, delay, others);
+    assert(delay > 0);
+    assert(others == 0);
+    lte_cell_rec_t out[LTE_MAX_CELLS];
+    int n = lte_get_cells(&s, out, LTE_MAX_CELLS);
+    for (int i = 0; i < n; i++) assert(!out[i].gone);   // removed cells are not listed
+}
 
-    sentinel_cell_t tail = mk_cell(3, 211, 22699, 1111, 2002, -750);
-    assert(lte_ingest_cell(&s, &tail, 10000) == 0);
-    assert(lte_on_scene_change(&s, 11000) == 0); // 1 scene
-    assert(lte_ingest_cell(&s, &tail, 20000) == 0);
-    assert(lte_on_scene_change(&s, 21000) & LTE_ANOM_FOLLOWING_CELL); // 2 scenes -> alert!
-    assert(lte_has_anomaly(&s));
+// Learns six cells, then stands for a few scans.
+static int settle(lte_state_t *s)
+{
+    lte_init(s);
+    lte_begin_safe(s, 0, SAFE_MS);
+    for (int k = 0; k < 5; k++) assert(scan_place(s, k, 1, 6, 100) == 0);
+    return 5;
+}
 
-    // 5. Export / import baseline across reboot
-    lte_baseline_rec_t saved[8];
-    int nb = lte_export_baseline(&s, saved, 8);
-    assert(nb == 1);
-    assert(saved[0].pci == 37 && saved[0].plmn == 22601);
+static void sim_strong_newcomer(void)
+{
+    const uint8_t both = LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH;
+    lte_state_t s;
 
-    lte_state_t s2;
-    lte_init(&s2);
-    lte_import_baseline(&s2, saved, nb, 0);
-    // Same strong rogue cell immediately flags post-reboot without re-learning
-    uint8_t flags2 = lte_ingest_cell(&s2, &rogue, 1000);
-    assert(flags2 & LTE_ANOM_STRONG_UNKNOWN);
-    assert(flags2 & LTE_ANOM_TAC_MISMATCH);
+    // It disappears after one scan.
+    int k = settle(&s);
+    see(&s, 50, 999, -300, scan_t(k));
+    assert(scan_place(&s, k, 1, 6, 100) == both);
+    assert(lte_has_anomaly(&s) && s.top_anom.pci == 50);
+    assert(!lte_take_macro_move(&s));
+    int gone = 0;
+    for (int j = 1; !gone && j < 20; j++) {
+        assert(scan_place(&s, k + j, 1, 6, 100) == 0);
+        if (!lte_has_anomaly(&s)) gone = j;
+    }
+    printf("strong newcomer leaves:             flagged after 1 scan, clear %d scans later\n", gone);
+    assert(gone > 0 && (uint32_t)gone * SCAN_MS <= 10u * 60000u + SCAN_MS);
+    assert(!find(&s, 50));
 
+    // It stays.
+    k = settle(&s);
+    gone = 0;
+    for (int j = 0; !gone && j < 40; j++) {
+        see(&s, 50, 999, -300, scan_t(k + j));
+        assert(scan_place(&s, k + j, 1, 6, 100) == (j ? 0 : both));
+        assert(!lte_take_macro_move(&s));
+        if (!lte_has_anomaly(&s)) gone = j;
+    }
+    printf("strong newcomer stays:              clear %d scans after the alarm\n", gone);
+    assert((uint32_t)gone * SCAN_MS == 60u * 60000u);
+    assert(find(&s, 50) && flags_of(&s, 50) == 0);
+}
+
+static void sim_weak_other_tac(void)
+{
+    lte_state_t s;
+    int k = settle(&s), anoms = 0;
+    for (int j = 0; j < 40; j++) {
+        see(&s, 60, 999, -800 + noise_x10(), scan_t(k + j));
+        if (scan_place(&s, k + j, 1, 6, 100)) anoms++;
+        assert(!lte_take_macro_move(&s));
+    }
+    printf("weaker tower, other TAC:            %d anomalies\n", anoms);
+    assert(anoms == 0 && !lte_has_anomaly(&s));
+}
+
+static void sim_undecoded(void)
+{
+    lte_state_t s;
+    int k = settle(&s), anoms = 0;
+    for (int j = 0; j < 20; j++) {
+        sentinel_cell_t c = mk_cell(1, 100, -550);
+        if (j & 1) { c.cell_id = 0; c.tac = 0; c.plmn = 0; }
+        lte_ingest_cell(&s, &c, scan_t(k + j));
+        if (lte_on_scan_end(&s, scan_t(k + j) + 1000u)) anoms++;
+        lte_take_macro_move(&s);
+    }
+    int records = 0;
+    for (int i = 0; i < s.ncells; i++) records += s.cells[i].pci == 1;
+    const lte_cell_rec_t *r = find(&s, 1);
+    printf("decoded / not decoded:              %d record, %d anomalies\n", records, anoms);
+    assert(records == 1 && anoms == 0 && r->cell_id == 1001 && r->tac == 100 && r->plmn == PLMN);
+}
+
+static void sim_boot_elsewhere(void)
+{
+    lte_state_t s;
+    settle(&s);
+    lte_baseline_rec_t saved[LTE_MAX_CELLS];
+    int n = lte_export_baseline(&s, saved, LTE_MAX_CELLS);
+    assert(n == 6);
+
+    lte_init(&s);
+    lte_import_baseline(&s, saved, n, 0);
+    int anoms = 0, moves = 0;
+    for (int k = 0; k < 20; k++) {
+        for (int i = 0; i < 6; i++) see(&s, 201 + i, 900, -350 - 30 * i + noise_x10(), scan_t(k));
+        if (lte_on_scan_end(&s, scan_t(k) + 1000u)) anoms++;
+        if (lte_take_macro_move(&s)) moves++;
+    }
+    printf("boot in another city:               %d move, %d anomalies\n", moves, anoms);
+    assert(moves == 1 && anoms == 0);
+}
+
+// ---- single rules ----
+
+static void test_known_cell_changes(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    sentinel_cell_t c = mk_cell(2, 100, -580);
+    c.cell_id = 4242;
+    lte_ingest_cell(&s, &c, scan_t(k));
+    assert(lte_on_scan_end(&s, scan_t(k) + 1000u) == LTE_ANOM_TAC_MISMATCH);
+    assert(s.top_anom.pci == 2);
+
+    k = settle(&s);
+    c = mk_cell(2, 555, -580);
+    lte_ingest_cell(&s, &c, scan_t(k));
+    assert(lte_on_scan_end(&s, scan_t(k) + 1000u) == LTE_ANOM_TAC_MISMATCH);
+}
+
+static void test_scan_timing(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+
+    // An empty scan changes nothing, and nothing is decided before the scan ends.
+    lte_state_t before = s;
+    assert(lte_on_scan_end(&s, scan_t(k)) == 0);
+    assert(!lte_take_macro_move(&s) && s.ncells == before.ncells);
+    assert(memcmp(s.cells, before.cells, sizeof(s.cells)) == 0);
+    for (int i = 0; i < 6; i++) see(&s, 101 + i, 200, -500, scan_t(k + 1));
+    assert(!lte_take_macro_move(&s));
+
+    // Scans seconds apart, one of them with a cell missing.
+    k = settle(&s);
+    uint32_t t = scan_t(k);
+    for (int n = 0; n < 6; n++, t += 5000u) {
+        for (int i = 0; i < 6; i++) if (n != 3 || i) see(&s, 1 + i, 100, -550 - 30 * i, t);
+        assert(lte_on_scan_end(&s, t + 1000u) == 0);
+        assert(!lte_take_macro_move(&s));
+    }
+}
+
+// Two scans in a row that miss most cells make a move. The full scan after it does not make another.
+static void test_poor_scans(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    assert(scan_place(&s, k, 1, 1, 100) == 0 && !lte_take_macro_move(&s));
+    assert(scan_place(&s, k + 1, 1, 1, 100) == 0 && lte_take_macro_move(&s));
+    assert(scan_place(&s, k + 2, 1, 6, 100) == 0 && !lte_take_macro_move(&s));
+}
+
+// The window closes between the second and third cell of a scan, or before the first one.
+static void test_learning_ends_mid_scan(void)
+{
+    for (int first_late = 0; first_late <= 2; first_late += 2) {
+        lte_state_t s;
+        lte_init(&s);
+        lte_begin_safe(&s, 0, 10000);
+        for (int i = 0; i < 6; i++) {
+            see(&s, 1 + i, (uint16_t)(100 + i), -800 + 60 * i, i < first_late ? 9000 : 11000);
+        }
+        assert(lte_on_scan_end(&s, 12000) == 0);
+        assert(!lte_take_macro_move(&s) && !lte_has_anomaly(&s));
+        for (int i = 0; i < s.ncells; i++) assert(s.cells[i].baseline == (i < first_late));
+        // The same cells at the next scan raise nothing either.
+        for (int i = 0; i < 6; i++) see(&s, 1 + i, (uint16_t)(100 + i), -800 + 60 * i, 190000);
+        assert(lte_on_scan_end(&s, 191000) == 0);
+        assert(!lte_take_macro_move(&s));
+    }
+}
+
+static void test_table_full(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    see(&s, 50, 999, -300, scan_t(k));
+    assert(scan_place(&s, k, 1, 6, 100));
+    // 40 weak cells in one scan: baseline and flagged cells stay.
+    for (int i = 0; i < 40; i++) see(&s, 100 + i, 100, -900 - i, scan_t(k + 1));
+    assert(s.ncells == LTE_MAX_CELLS);
+    for (int i = 1; i <= 6; i++) assert(find(&s, i) && find(&s, i)->baseline);
+    assert(find(&s, 50) && flags_of(&s, 50));
+    // A stronger one still gets a place, a weaker one than all does not.
+    see(&s, 160, 100, -400, scan_t(k + 1));
+    see(&s, 161, 100, -1500, scan_t(k + 1));
+    assert(find(&s, 160) && !find(&s, 161));
+
+    // "I'm safe" in many places: the oldest baseline goes, room for the surroundings stays.
+    lte_init(&s);
+    for (int place = 0; place < 6; place++) {
+        uint32_t t = (uint32_t)place * 3600000u;
+        lte_begin_safe(&s, t, 10000);
+        for (int i = 0; i < 6; i++) see(&s, 1 + place * 10 + i, 100, -600, t + 1000u);
+        lte_on_scan_end(&s, t + 2000u);
+    }
+    lte_baseline_rec_t saved[LTE_MAX_CELLS];
+    assert(lte_export_baseline(&s, saved, LTE_MAX_CELLS) == LTE_MAX_BASELINE);
+    for (int i = 0; i < 6; i++) assert(find(&s, 51 + i) && find(&s, 51 + i)->baseline);
+}
+
+// A baseline saved without its frequency matches on band and PCI, then takes the frequency seen.
+static void test_import_without_frequency(void)
+{
+    lte_baseline_rec_t old[2] = {
+        { .band = 3, .pci = 1, .tac = 100, .plmn = PLMN, .cell_id = 1001, .sig_x10 = -550 },
+        { .band = 3, .pci = 2, .tac = 100, .plmn = PLMN, .cell_id = 1002, .sig_x10 = -580 },
+    };
+    lte_state_t s;
+    lte_init(&s);
+    lte_import_baseline(&s, old, 2, 0);
+    for (int k = 0; k < 3; k++) assert(scan_place(&s, k, 1, 2, 100) == 0);
+    assert(s.ncells == 2 && find(&s, 1) && find(&s, 2) && find(&s, 1)->baseline);
+    assert(!lte_take_macro_move(&s));
+}
+
+int main(void)
+{
+    sim_standing("standing still, 6 cells", 0);
+    sim_standing("standing still, 10% SCAN lost", 10);
+    sim_two_cells(5);
+    sim_two_cells(10);
+    sim_two_cells(30);
+    sim_all_replaced();
+    sim_corridor();
+    sim_strong_newcomer();
+    sim_weak_other_tac();
+    sim_undecoded();
+    sim_boot_elsewhere();
+    /* SINGLE RULES */
+    test_known_cell_changes();
+    test_scan_timing();
+    test_poor_scans();
+    test_learning_ends_mid_scan();
+    test_table_full();
+    test_import_without_frequency();
     printf("OK\n");
     return 0;
 }
