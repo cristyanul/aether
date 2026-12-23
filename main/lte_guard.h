@@ -38,11 +38,13 @@ typedef struct {
     bool     seen_prev;     // in the scan before
     bool     is_new;        // first seen since the last scan end
     bool     changed;       // decoded cell_id or TAC changed since the last scan end
-    bool     gone;          // removed as unseen, but remembered until a move
+    bool     removed;       // unseen for 10 minutes: not listed, but remembered until a move
     bool     returned;      // was removed and came back: not a first sighting at this place
-    bool     solid;         // reference cells: heard reliably here at some time since the last move
     bool     owed;          // missed in the scan that moved: the next one may still credit it
-    uint16_t p;             // reference cells: how often a scan here detects it, x 65536
+    // Reference cells only:
+    uint16_t p;             // how often a scan detects it while it is around, x 65536
+    uint8_t  n;             // updates of p since it joined, up to where p stops learning faster
+    uint8_t  m;             // scans missed in a row, not yet counted into p
     uint32_t plmn;
     uint32_t cell_id;
     uint32_t last_ms;

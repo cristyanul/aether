@@ -127,31 +127,31 @@ static void sim_all_replaced(void)
     assert(anoms == 0);
 }
 
-// A window of six cells slides by one every two scans; one cell comes along.
-static void sim_corridor(void)
+// A window of six cells slides by one every `every` scans; one cell comes along.
+static void sim_corridor(int every, int scans, int within)
 {
     lte_state_t s;
     lte_init(&s);
     lte_begin_safe(&s, 0, SAFE_MS);
     int moves = 0, delay = 0, others = 0;
-    for (int k = 0; k < 80; k++) {
-        for (int i = 0; i < 6; i++) see(&s, 1 + k / 2 + i, 100, -600 + noise_x10(), scan_t(k));
-        if (k >= 2) see(&s, 300, 100, -650 + noise_x10(), scan_t(k));   // not in the learning window
+    for (int k = 0; k < scans; k++) {
+        for (int i = 0; i < 6; i++) see(&s, 1 + k / every + i, 100, -600 + noise_x10(), scan_t(k));
+        if (k >= 2) see(&s, 450, 100, -650 + noise_x10(), scan_t(k));   // not in the learning window
         lte_on_scan_end(&s, scan_t(k) + 1000u);
         if (lte_take_macro_move(&s)) moves++;
-        if (!delay && (flags_of(&s, 300) & LTE_ANOM_FOLLOWING_CELL)) delay = k - 2 + 1;
+        if (!delay && (flags_of(&s, 450) & LTE_ANOM_FOLLOWING_CELL)) delay = k - 2 + 1;
         for (int i = 0; i < s.ncells; i++) {
-            if (s.cells[i].pci != 300 && s.cells[i].anom_flags) others++;
+            if (s.cells[i].pci != 450 && s.cells[i].anom_flags) others++;
         }
-        assert(!(flags_of(&s, 300) & (LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH)));
+        assert(!(flags_of(&s, 450) & (LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH)));
     }
-    printf("corridor, 80 scans:                 %d moves, follower flagged after %d scans, %d other flags\n",
-           moves, delay, others);
-    assert(delay > 0);
+    printf("corridor, slide every %d, %3d scans:  %d moves, follower flagged after %d scans, %d other flags\n",
+           every, scans, moves, delay, others);
+    assert(delay > 0 && delay <= within);
     assert(others == 0);
     lte_cell_rec_t out[LTE_MAX_CELLS];
     int n = lte_get_cells(&s, out, LTE_MAX_CELLS);
-    for (int i = 0; i < n; i++) assert(!out[i].gone);   // removed cells are not listed
+    for (int i = 0; i < n; i++) assert(!out[i].removed);   // removed cells are not listed
 }
 
 // Learns six cells, then stands for a while.
@@ -372,17 +372,63 @@ static void test_scan_timing(void)
     }
 }
 
-// One scan that misses most cells is not a move. Two in a row are, when the missing cells are ones
-// heard reliably here, and the full scan after them is not a second move.
+// Two scans that miss most cells are not a move. Three are, when the missing cells are ones heard
+// reliably here, and the full scan after them is not a second move.
 static void test_poor_scans(void)
 {
     lte_state_t s;
     int k = settle(&s);
-    assert(scan_place(&s, k, 1, 1, 100) == 0 && !lte_take_macro_move(&s));
-    assert(scan_place(&s, k + 1, 1, 6, 100) == 0 && !lte_take_macro_move(&s));
-    assert(scan_place(&s, k + 2, 1, 1, 100) == 0 && !lte_take_macro_move(&s));
-    assert(scan_place(&s, k + 3, 1, 1, 100) == 0 && lte_take_macro_move(&s));
-    assert(scan_place(&s, k + 4, 1, 6, 100) == 0 && !lte_take_macro_move(&s));
+    for (int j = 0; j < 2; j++) assert(scan_place(&s, k + j, 1, 1, 100) == 0 && !lte_take_macro_move(&s));
+    assert(scan_place(&s, k + 2, 1, 6, 100) == 0 && !lte_take_macro_move(&s));
+
+    k = settle(&s);
+    for (int j = 0; j < 2; j++) assert(scan_place(&s, k + j, 1, 1, 100) == 0 && !lte_take_macro_move(&s));
+    assert(scan_place(&s, k + 2, 1, 1, 100) == 0 && lte_take_macro_move(&s));
+    assert(scan_place(&s, k + 3, 1, 6, 100) == 0 && !lte_take_macro_move(&s));
+}
+
+// Learns six cells, then a seventh that is not baseline joins the reference. Returns the next scan.
+static int settle_with_guest(lte_state_t *s)
+{
+    int k = settle(s);
+    for (int j = 0; j < 5; j++, k++) {
+        see(s, 70, 100, -800, scan_t(k));
+        assert(scan_place(s, k, 1, 6, 100) == 0);
+    }
+    assert(find(s, 70)->in_ref && !find(s, 70)->baseline);
+    return k;
+}
+
+// A tower that stays away for days: the run of misses stops at its top, and its rate waits.
+static void test_long_absence(void)
+{
+    lte_state_t s;
+    int k = settle_with_guest(&s);
+    uint16_t p = find(&s, 70)->p;
+    for (int j = 0; j < 600; j++) {
+        assert(scan_place(&s, k + j, 1, 6, 100) == 0 && !lte_take_macro_move(&s));
+        if (j % 7 == 0) assert(lte_on_scan_end(&s, scan_t(k + j) + 2000u) == 0);   // empty: not a miss
+    }
+    assert(find(&s, 70)->removed && find(&s, 70)->in_ref);
+    assert(find(&s, 70)->m == UINT8_MAX && find(&s, 70)->p == p);
+    see(&s, 70, 100, -800, scan_t(k + 600));
+    assert(scan_place(&s, k + 600, 1, 6, 100) == 0);
+    assert(!find(&s, 70)->removed && find(&s, 70)->m == 0 && find(&s, 70)->p < p);
+}
+
+// In a full table memories go before an absent reference cell, which is evidence of having left.
+static void test_table_full_on_the_way(void)
+{
+    lte_state_t s;
+    int k = settle_with_guest(&s);
+    const int once = LTE_MAX_CELLS - 7;
+    for (int i = 0; i < once; i++) see(&s, 100 + i, 100, -900, scan_t(k));   // heard once, never part of it
+    for (int j = 0; j < 3; j++) assert(scan_place(&s, k + j, 1, 6, 100) == 0);   // and cell 70 leaves
+    assert(s.ncells == LTE_MAX_CELLS);
+    for (int i = 0; i < once; i++) see(&s, 200 + i, 100, -700, scan_t(k + 3));
+    assert(find(&s, 70) && find(&s, 70)->in_ref && find(&s, 70)->m == 3);
+    see(&s, 300, 100, -700, scan_t(k + 3));   // no memory left: now it goes
+    assert(!find(&s, 70) && find(&s, 300));
 }
 
 // A rare cell that was removed and comes back is not a first sighting: no TAC alarm then.
@@ -393,7 +439,7 @@ static void test_returning_cell(void)
     see(&s, 60, 999, -800, scan_t(k));
     assert(scan_place(&s, k, 1, 6, 100) == 0);
     for (int j = 1; j <= 5; j++) assert(scan_place(&s, k + j, 1, 6, 100) == 0);
-    assert(find(&s, 60) && find(&s, 60)->gone);
+    assert(find(&s, 60) && find(&s, 60)->removed);
     see(&s, 60, 999, -500, scan_t(k + 6));   // now the strongest
     assert(scan_place(&s, k + 6, 1, 6, 100) == 0);
 }
@@ -437,6 +483,19 @@ static void test_tac_needs_history(void)
         assert(f & LTE_ANOM_STRONG_UNKNOWN);
         assert(!(f & LTE_ANOM_TAC_MISMATCH) == (later == 1));
     }
+}
+
+// A gone cell's frozen rate says nothing about a new cell: the strongest one still here counts.
+static void test_tac_ignores_gone_cell(void)
+{
+    lte_state_t s;
+    int k = settle(&s);
+    lte_cell_rec_t *strongest = (lte_cell_rec_t *)find(&s, 1);
+    strongest->p = 16384;   // rarely heard, and away long enough to be gone
+    strongest->m = 30;
+    float before = s.tac_evidence;
+    assert(scan_place(&s, k, 2, 5, 100) == 0);
+    assert(s.tac_evidence - before > 1.5f);   // its own rate would add 0.3
 }
 
 // The window closes between the second and third cell of a scan, or before the first one.
@@ -511,7 +570,10 @@ int main(void)
     sim_two_cells(10);
     sim_two_cells(30);
     sim_all_replaced();
-    sim_corridor();
+    sim_corridor(2, 80, 80);
+    sim_corridor(1, 160, 40);
+    sim_corridor(4, 160, 80);
+    sim_corridor(4, 80, 80);    // 20 slides
     sim_strong_newcomer();
     sim_weak_other_tac();
     sim_undecoded();
@@ -527,9 +589,12 @@ int main(void)
     test_scan_timing();
     test_poor_scans();
     test_returning_cell();
+    test_long_absence();
+    test_table_full_on_the_way();
     test_weak_place_move();
     test_survivor_credited_late();
     test_tac_needs_history();
+    test_tac_ignores_gone_cell();
     test_learning_ends_mid_scan();
     test_table_full();
     test_import_without_frequency();

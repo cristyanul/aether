@@ -12,11 +12,12 @@ _Static_assert(sizeof(lte_baseline_rec_t) == 20, "stored in NVS: older blobs hav
 #define LTE_CELL_STALE_MS       (10u * 60u * 1000u)
 #define LTE_FLAG_TTL_MS         (60u * 60u * 1000u)
 #define LTE_P_START             32768u   // detection rate of a new reference cell: 0.5
-#define LTE_P_CAP               62258u   // 0.95: no single miss is proof
-#define LTE_P_SOLID             52429u   // 0.80: rule D counts this cell
-#define LTE_MOVE_EVIDENCE       11.0f    // rule A: cells missing in two scans
+#define LTE_P_CAP               62258u   // 0.95 as evidence: no single miss is proof
+#define LTE_P_SLOWEST           8        // p weighs an update 1/(n+2) until that reaches 1/8
+#define LTE_GONE_EVIDENCE       6.9f     // a run of misses this unlikely (0.1 %): the cell is gone
+#define LTE_MOVE_EVIDENCE       21.0f    // rule A: evidence of all gone cells together
 #define LTE_ELSEWHERE_EVIDENCE  2.5f     // rule B: nothing known in one scan
-#define LTE_TAC_EVIDENCE        7.0f     // TAC check: how sure we are that we would have heard it
+#define LTE_TAC_EVIDENCE        10.0f    // TAC check: how sure we are that we would have heard it
 #define LTE_ONE_PLACE_FLAGS     (LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH)
 
 void lte_init(lte_state_t *s)
@@ -24,10 +25,31 @@ void lte_init(lte_state_t *s)
     memset(s, 0, sizeof(*s));
 }
 
-// Evidence that one missing scan gives about a cell heard with probability p.
+// Evidence that one missing scan gives about a cell heard with probability p, which is also
+// the cell's weight in the reference set.
 static float miss_evidence(uint16_t p)
 {
-    return -logf(1.0f - (float)p / 65536.0f);
+    return -logf(1.0f - (float)(p < LTE_P_CAP ? p : LTE_P_CAP) / 65536.0f);
+}
+
+static bool is_gone(unsigned missed, float weight)
+{
+    return missed >= 2 && (float)missed * weight >= LTE_GONE_EVIDENCE;
+}
+
+static void update_rate(lte_cell_rec_t *r, bool heard)
+{
+    if (r->n + 2 < LTE_P_SLOWEST) r->n++;
+    int p = r->p + ((heard ? 65536 : 0) - r->p) / (r->n + 2);
+    r->p = (uint16_t)p;
+}
+
+static void join_ref(lte_cell_rec_t *r)
+{
+    r->in_ref = true;
+    r->p = LTE_P_START;
+    r->n = 0;
+    r->m = 0;
 }
 
 static void recompute_summary(lte_state_t *s)
@@ -72,7 +94,7 @@ void lte_begin_safe(lte_state_t *s, uint32_t now_ms, uint32_t dur_ms)
     s->scan_learning = true;
     s->learn_until_ms = now_ms + dur_ms;
     for (int i = 0; i < s->ncells; i++) {
-        if (s->cells[i].gone) continue;
+        if (s->cells[i].removed) continue;
         s->cells[i].baseline = true;
         s->cells[i].anom_flags = 0;
         s->cells[i].moves = 0;
@@ -100,12 +122,14 @@ static int find_cell(const lte_state_t *s, const sentinel_cell_t *c)
     return no_mhz;
 }
 
-// Higher stays longer in a full table.
+// Higher stays longer in a full table. Memories of cells that were never part of this place go
+// first, then absent reference cells, which are the evidence of having left.
 static int keep_rank(const lte_cell_rec_t *r)
 {
-    if (r->anom_flags) return 3;
-    if (r->baseline) return 2;
-    return (r->seen || r->seen_prev) ? 1 : 0;
+    if (r->anom_flags) return 4;
+    if (r->baseline) return 3;
+    if (r->seen || r->seen_prev) return 2;
+    return r->in_ref ? 1 : 0;
 }
 
 // A free slot, or the least worth keeping; NULL when the newcomer is worth less.
@@ -114,10 +138,13 @@ static lte_cell_rec_t *alloc_cell(lte_state_t *s, int16_t sig_x10)
     if (s->ncells < LTE_MAX_CELLS) return &s->cells[s->ncells++];
     int v = 0;
     for (int i = 1; i < s->ncells; i++) {
-        int a = keep_rank(&s->cells[i]), b = keep_rank(&s->cells[v]);
-        if (a < b || (a == b && s->cells[i].sig_x10 < s->cells[v].sig_x10)) v = i;
+        const lte_cell_rec_t *r = &s->cells[i], *w = &s->cells[v];
+        int a = keep_rank(r), b = keep_rank(w);
+        // Among absent reference cells the least reliable one says the least.
+        bool less = a == 1 ? r->p < w->p : r->sig_x10 < w->sig_x10;
+        if (a < b || (a == b && less)) v = i;
     }
-    int rank = s->learning ? 2 : 1;
+    int rank = s->learning ? 3 : 2;
     int worst = keep_rank(&s->cells[v]);
     if (worst > rank || (worst == rank && s->cells[v].sig_x10 >= sig_x10)) return NULL;
     return &s->cells[v];
@@ -131,22 +158,24 @@ void lte_ingest_cell(lte_state_t *s, const sentinel_cell_t *c, uint32_t now_ms)
     int idx = find_cell(s, c);
     lte_cell_rec_t *r = idx >= 0 ? &s->cells[idx] : alloc_cell(s, c->sig_db_x10);
     if (!r) return;
-    if (idx >= 0 && !r->gone) {
+    if (idx >= 0 && !r->removed) {
         r->sig_x10 = (int16_t)(r->sig_x10 + (c->sig_db_x10 - r->sig_x10) / 4);
     } else {
-        bool in_ref = idx >= 0 && r->in_ref;   // a removed cell that returns is still part of it
-        uint16_t p = in_ref ? r->p : LTE_P_START;
-        bool solid = in_ref && r->solid;
-        bool returned = idx >= 0;
+        // A removed cell that returns is still the reference cell it was, with its rate and misses.
+        lte_cell_rec_t was = {0};
+        if (idx >= 0) was = *r;
         memset(r, 0, sizeof(*r));
-        r->band    = c->band;
-        r->pci     = c->pci;
-        r->sig_x10 = c->sig_db_x10;
-        r->is_new  = true;
-        r->in_ref  = in_ref;
-        r->p       = p;
-        r->solid   = solid;
-        r->returned = returned;
+        r->band     = c->band;
+        r->pci      = c->pci;
+        r->sig_x10  = c->sig_db_x10;
+        r->is_new   = true;
+        r->returned = idx >= 0;
+        if (was.in_ref) {
+            r->in_ref = true;
+            r->p = was.p;
+            r->n = was.n;
+            r->m = was.m;
+        }
     }
 
     // 0 = the S3 found the cell without its system information.
@@ -201,8 +230,7 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint32_t now_ms)
     s->scan_learning = s->learning;
 
     int nseen = 0, nref = 0, seen_ref = 0, prev_ref = 0, both_unknown = 0;
-    float missed = 0, all = 0;   // evidence of one scan: reference cells missed twice, and all
-    int solid = 0, solid_removed = 0;
+    float all = 0, gone_weight = 0, gone_evidence = 0;   // over the reference cells
     int16_t ref_sig = INT16_MIN;
     for (int i = 0; i < s->ncells; i++) {
         lte_cell_rec_t *r = &s->cells[i];
@@ -217,14 +245,13 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint32_t now_ms)
         nref++;
         seen_ref += r->seen;
         prev_ref += r->seen_prev;
-        if (r->solid) {
-            solid++;
-            solid_removed += !r->seen && !r->seen_prev &&
-                             (uint32_t)(now_ms - r->last_ms) >= LTE_CELL_STALE_MS;
+        float w = miss_evidence(r->p);
+        all += w;
+        unsigned missed = r->seen ? 0 : r->m + 1u;   // this scan included
+        if (is_gone(missed, w)) {
+            gone_weight += w;
+            gone_evidence += (float)missed * w;
         }
-        float e = miss_evidence(r->p);
-        all += e;
-        if (!r->seen && !r->seen_prev) missed += e;
         if (r->sig_x10 > ref_sig) ref_sig = r->sig_x10;
     }
     if (nseen == 0) {   // an empty scan says nothing about where we are
@@ -235,10 +262,9 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint32_t now_ms)
     // With no reference yet there is nothing to have moved from, or to compare with.
     bool judge = !learning && nref > 0;
     bool moved = judge &&
-        ((2 * missed >= LTE_MOVE_EVIDENCE && missed >= all / 2) ||                 // A
+        ((gone_evidence >= LTE_MOVE_EVIDENCE && gone_weight >= all / 2) ||         // A: they stay away
          (nseen >= 2 && seen_ref == 0 && all >= LTE_ELSEWHERE_EVIDENCE) ||         // B
-         (both_unknown >= 2 && seen_ref == 0 && prev_ref == 0) ||                  // C: weak towers only
-         (solid >= 3 && 2 * solid_removed > solid));                               // D: slow drift
+         (both_unknown >= 2 && seen_ref == 0 && prev_ref == 0));                   // C: weak towers only
 
     uint8_t newly = 0;
     int top = -1;
@@ -250,7 +276,7 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint32_t now_ms)
         r->owed = false;
         if (moved) {
             r->anom_flags &= (uint8_t)~LTE_ONE_PLACE_FLAGS;
-            if (!r->baseline && r->in_ref && !r->gone) {
+            if (!r->baseline && r->in_ref && !r->removed) {
                 if (r->seen) survived = true;
                 else         r->owed = true;
             }
@@ -280,23 +306,25 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint32_t now_ms)
         lte_cell_rec_t *r = &s->cells[i];
         bool joins = !r->in_ref && r->seen && (!judge || r->seen_prev);
         if (moved) {
-            r->in_ref = r->seen;
-            r->p = LTE_P_START;
-            r->solid = false;
+            r->in_ref = false;
+            if (r->seen) join_ref(r);
         } else if (joins) {
-            r->in_ref = true;
-            r->p = LTE_P_START;
-        } else if (r->in_ref) {
-            int p = r->p + ((r->seen ? 65536 : 0) - r->p) / 8;
-            r->p = (uint16_t)(p < (int)LTE_P_CAP ? p : (int)LTE_P_CAP);
-            if (r->p >= LTE_P_SOLID) r->solid = true;
+            join_ref(r);
+        } else if (r->in_ref && r->seen) {
+            // It was around all along, so the scans that missed it count against its rate now.
+            for (; r->m; r->m--) update_rate(r, false);
+            update_rate(r, true);
+        } else if (r->in_ref && r->m < UINT8_MAX) {
+            r->m++;   // away, perhaps for good: its rate stays as it was
         }
     }
     // A cell stronger than all of these is heard at least as often as the strongest of them, so
-    // each scan without it counts as much as a scan without that one.
+    // each scan without it counts as much as a scan without that one. A gone cell says nothing.
     int strongest = -1;
     for (int i = 0; i < s->ncells; i++) {
-        if (s->cells[i].in_ref && (strongest < 0 || s->cells[i].sig_x10 > s->cells[strongest].sig_x10)) {
+        const lte_cell_rec_t *r = &s->cells[i];
+        if (r->in_ref && !is_gone(r->m, miss_evidence(r->p)) &&
+            (strongest < 0 || r->sig_x10 > s->cells[strongest].sig_x10)) {
             strongest = i;
         }
     }
@@ -316,7 +344,7 @@ uint8_t lte_on_scan_end(lte_state_t *s, uint32_t now_ms)
                 *r = s->cells[--s->ncells];
                 continue;
             }
-            r->gone = true;
+            r->removed = true;
             r->moves = 0;
         }
         r->seen_prev = r->seen;
@@ -348,7 +376,7 @@ int lte_get_cells(const lte_state_t *s, lte_cell_rec_t *out, int max)
     while (n < max) {
         int best = -1;
         for (int i = 0; i < s->ncells; i++) {
-            if (used[i] || s->cells[i].gone) continue;
+            if (used[i] || s->cells[i].removed) continue;
             if (best < 0 || s->cells[i].sig_x10 > s->cells[best].sig_x10) {
                 best = i;
             }
@@ -393,8 +421,7 @@ void lte_import_baseline(lte_state_t *s, const lte_baseline_rec_t *in, int count
         r->mhz_x10  = in[i].mhz_x10;
         r->last_ms  = now_ms;
         r->baseline = true;
-        r->in_ref   = true;
-        r->p        = LTE_P_START;
+        join_ref(r);
     }
     trim_baseline(s);
 }
