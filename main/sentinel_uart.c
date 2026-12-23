@@ -277,7 +277,9 @@ void sentinel_begin_safe(void)
 {
     if (!s_lock) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        lte_begin_safe(&s_lte, now_ms(), SENT_SAFE_MS);
+        // Without the S3 the window would learn whatever it reports first, wherever that is then.
+        uint32_t t = now_ms();
+        if (is_connected_unlocked(t)) lte_begin_safe(&s_lte, t, SENT_SAFE_MS);
         xSemaphoreGive(s_lock);
     }
     if (config_get()->sentinel_enabled) {
@@ -314,6 +316,8 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
     }
 
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        // The link was lost: what comes now may be from another place, so no window stays open.
+        if (s_ever_rx && !is_connected_unlocked(t)) s_lte.learning = s_lte.scan_learning = false;
         s_last_rx_ms = t;
         s_ever_rx = true;
         s_rx_frames++;
@@ -329,6 +333,7 @@ static void handle_msg(const sentinel_msg_t *m, uint32_t t)
                 if (!s_region_synced || m->d.hb.uptime_s < s_hb.uptime_s) {
                     s_region_synced = true;
                     send_region = true;
+                    s_lte.has_progress = false;   // its count started over
                 }
                 s_hb = m->d.hb;
                 // Resend POSTURE after every HB: the S3 lets it expire (S3_TX_PERM_TTL_MS).

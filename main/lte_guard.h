@@ -77,7 +77,9 @@ typedef struct {
     bool     has_progress;       // the S3 says how far over the raster it got
     uint16_t progress;           // as last told
     uint8_t  circle;             // sixteenths of the raster visited since the place began, saturating
-    bool     at_home;            // the stored baseline is what is on the air here, and no move since
+    uint8_t  circle_was;         // circle before the last progress report
+    bool     stored;             // the baseline was loaded, and no move since
+    bool     at_home;            // and half of it was on the air in one scan
     bool     unconfirmed;        // the reference is as loaded: none of it has been heard yet
     uint8_t  quiet;              // scans left after a move in which no cell is called strange
     uint8_t  short_scans;        // incomplete scans in a row

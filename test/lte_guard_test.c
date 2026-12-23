@@ -1274,11 +1274,11 @@ static void test_first_look(void)
 static void test_first_look_circle(void)
 {
     static const struct { int scans, per_step, reboot_at; bool flagged; } k[] = {
-        { 16, 1, 0, false },   // 16 sixteenths may be a little less than a circle
-        { 17, 1, 0, true },    // fewer than 20 scans are enough
-        { 32, 2, 0, false },   // and 32 are not, when the S3 got only 16 far
-        { 34, 2, 0, true },
-        { 17, 1, 10, false },  // 9 before the reboot, 7 after it
+        { 17, 1, 0, false },   // 17 complete with this scan: judged against the 16 before
+        { 18, 1, 0, true },    // fewer than 20 scans are enough
+        { 34, 2, 0, false },   // and 34 are not, when the S3 got only 16 far before them
+        { 35, 2, 0, true },
+        { 18, 1, 10, false },  // 9 before the reboot, 7 after it
     };
     for (int i = 0; i < 5; i++) {
         lte_state_t s;
@@ -1329,6 +1329,12 @@ static void test_first_look_at_home(void)
     for (; k < 10; k++) assert(scan_place(&s, k, 1, 6, 100) == 0);   // for the TAC rule
     assert(odd_newcomer(&s, k, 1, 100) == (LTE_ANOM_STRONG_UNKNOWN | LTE_ANOM_TAC_MISMATCH));
 
+    // Not yet in the first two scans: a stored tower that was missed while learning shows up there.
+    lte_init(&s);
+    lte_import_baseline(&s, saved, n, 0);
+    lte_scan_progress(&s, 0);
+    assert(odd_newcomer(&s, 0, 1, 100) == 0);
+
     lte_init(&s);
     lte_import_baseline(&s, saved, n, 0);
     k = 0;
@@ -1338,6 +1344,55 @@ static void test_first_look_at_home(void)
     assert(lte_take_macro_move(&s));
     for (int end = k + 10; k < end; k++) assert(scan_place(&s, k, 101, 6, 200) == 0);
     assert(odd_newcomer(&s, k, 101, 200) == 0);
+}
+
+// Home takes half of the stored cells, three or more, in one scan. One cell known by PCI alone does not
+// even end the doubt, so it does not stand in the way of a move either; its cell_id would.
+static void test_home_needs_half(void)
+{
+    lte_state_t s;
+    settle(&s);
+    lte_baseline_rec_t saved[LTE_MAX_BASELINE];
+    int n = lte_export_baseline(&s, saved, LTE_MAX_BASELINE);
+    assert(n == 6);
+    for (int heard = 1; heard <= 3; heard++) {
+        lte_init(&s);
+        lte_import_baseline(&s, saved, n, 0);
+        for (int i = 0; i < heard; i++) see_blind(&s, 1 + i, -550 - 30 * i, scan_t(0));
+        lte_on_scan_end(&s, 0, scan_t(0) + 1000u);
+        assert(s.unconfirmed == (heard < 2) && s.at_home == (heard >= 3));
+    }
+    lte_init(&s);
+    lte_import_baseline(&s, saved, n, 0);
+    see(&s, 1, 100, -550, scan_t(0));
+    assert(!s.unconfirmed && !s.at_home);
+    // Stored without identity, the case where only the PCI can speak.
+    for (int i = 0; i < n; i++) saved[i].cell_id = saved[i].plmn = saved[i].tac = 0;
+    lte_init(&s);
+    lte_import_baseline(&s, saved, n, 0);
+    see_blind(&s, 1, -550, scan_t(0));
+    assert(s.unconfirmed);
+    lte_init(&s);
+    lte_import_baseline(&s, saved, 1, 0);
+    see_blind(&s, 1, -550, scan_t(0));
+    assert(!s.unconfirmed && !s.at_home);
+    // Two stored cells are too few to call any place home.
+    lte_init(&s);
+    lte_import_baseline(&s, saved, 2, 0);
+    for (int i = 0; i < 2; i++) see_blind(&s, 1 + i, -550 - 30 * i, scan_t(0));
+    lte_on_scan_end(&s, 0, scan_t(0) + 1000u);
+    assert(!s.unconfirmed && !s.at_home);
+}
+
+// More cells than the baseline holds: the weakest go, not the first ones found.
+static void test_trim_keeps_strong(void)
+{
+    lte_state_t s;
+    lte_init(&s);
+    lte_begin_safe(&s, 0, SAFE_MS);
+    see(&s, 1, 100, -300, 1000);   // found first
+    for (int i = 2; i <= LTE_MAX_BASELINE + 4; i++) see(&s, i, 100, -600 - 10 * i, 1000u + (uint32_t)i);
+    assert(find(&s, 1)->baseline && find(&s, 2)->baseline && !find(&s, LTE_MAX_BASELINE + 4)->baseline);
 }
 
 // A baseline saved without its frequency matches on band and PCI, then takes the frequency seen.
@@ -1500,6 +1555,8 @@ int main(void)
     test_first_look_circle();
     test_first_look_at_home();
     test_learning_gives_up();
+    test_home_needs_half();
+    test_trim_keeps_strong();
     sim_fake_misses_scans(95);
     sim_fake_misses_scans(80);
     sim_fake_misses_scans(60);
