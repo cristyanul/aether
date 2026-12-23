@@ -31,8 +31,8 @@ extern int32_t esp_sdr_fofs_khz; /* reset kHz sub-offset before whole-MHz sweep 
 // Gain table indices, not dB. That a higher index is more gain, and about 1 dB per step, is an assumption
 // about Espressif's table, not measured on hardware. HI is used unless a capture would clip, then LO. A
 // refused HI falls back to REF, a refused REF to the hardware AGC, whose levels are not comparable.
-// shortcut: how far the ADC's noise lifts the floor at LO is unknown; if a clipping signal under about -45 dBm
-// reads as noise or as a jammed band on the device, raise GAIN_LO.
+// shortcut: GAIN_LO is not measured. On the device, lower it if index 30 still clips next to a strong router,
+// and raise it if the converter noise at index 30 is above about 2 steps.
 #define GAIN_HI     60
 #define GAIN_LO     30
 #define GAIN_REF    40          // the driver's AGC_DEFAULT_INDEX: the index the dBm constant is meant for
@@ -59,12 +59,14 @@ static uint8_t s_lost[3];        // sweeps in a row without a capture at each ce
 
 static int8_t pwr_to_dbm(float pwr)
 {
-    // Rough calibration mapping 10-bit ADC FFT power at gain GAIN_REF to -97..+20 dBm, all the C6 accepts. An estimate, not
-    // measured on hardware. -98 is left to mean "not captured": the C6 learns no floor from that.
+    // Rough calibration mapping 10-bit ADC FFT power at gain GAIN_REF to -97..+20 dBm, all the C6 accepts.
+    // An estimate, not measured on hardware. -98 is left to mean "not captured": the C6 learns no floor from
+    // that.
     if (pwr < 1e-6f) pwr = 1e-6f;
     float db = 10.0f * log10f(pwr) - 96.0f;
     if (db < -97.0f) db = -97.0f;
-    // A lower limit would stop a strong peak while the floor still rises: a router would look as flat as a jammer.
+    // A lower limit would stop a strong peak while the floor still rises: a router would look as flat as a
+    // jammer.
     if (db > 20.0f) db = 20.0f;
     return (int8_t)lroundf(db);
 }

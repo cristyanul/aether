@@ -1,10 +1,12 @@
 // sentinel_s3 — Dual-Core ESP32-S3 SDR Sentinel for Aether (ESP32-C6).
 //
 // Integrates:
-//   1. NoModem receive-only LTE cell scanner (PSS/SSS/PBCH/MIB/SIB1 + xtal cal)
-//      — zero TX code linked (enforced at build time by no_tx.cmake).
+//   1. NoModem LTE cell scanner (PSS/SSS/PBCH/MIB/SIB1 + xtal cal). LTE is receive-only.
 //   2. Raw-I/Q 40 MS/s 128-pt Hann FFT 2.4 GHz spectrum analyzer + VTX/FHSS detector
 //      + out-of-band 2375 / 2505 MHz FPV checks.
+//   3. BLE carrier offset listening on advertising channels 37 and 38.
+//   4. 2.4 GHz transmission (decoys, bistatic ping, self-test), only while the C6's posture and switch
+//      allow it. No LTE transmit code may be linked: ism_tx_only.cmake checks the image after the build.
 //
 // Wiring to ESP32-C6 Aether (UART1, 115200 8N1):
 //   Seeed XIAO ESP32S3 D6 / TX (GPIO43) -> C6 RX (GPIO17)

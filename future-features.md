@@ -7,17 +7,16 @@ A deep, architecture-grounded analysis of high-leverage capabilities to build ne
 ## 1. Executive Overview & Untapped Headroom
 
 Aether already has an unusually clean foundation:
-- **Dual-MCU split:** An **ESP32-C6** primary node handles tri-radio passive sniffing (Wi-Fi 6, BLE 5 Coded PHY, IEEE 802.15.4), follower/tracker/Evil-Twin/RemoteID/jam detection, posture-gated airtime arbitration, SoftAP Web UI, and OTA. A **Seeed Studio XIAO ESP32-S3** SDR Sentinel handles receive-only LTE cell scanning (`NoModem`, zero TX enforced by `no_tx.cmake`) and 40 MS/s raw-I/Q 128-pt Hann FFT 2.4 GHz sweeps over a shared CRC-16 UART link (`sentinel_proto.{h,c}`).
-- **Testable pure-C cores:** 17 host-tested pure-C modules (`-Wall -Wextra -Werror -std=c11`) decouple detection, protocol parsing, and arbitration logic from FreeRTOS and ESP-IDF.
+- **Dual-MCU split:** An **ESP32-C6** primary node handles tri-radio passive sniffing (Wi-Fi 6, BLE 5 Coded PHY, IEEE 802.15.4), follower/tracker/Evil-Twin/RemoteID/jam detection, posture-gated airtime arbitration, SoftAP Web UI, and OTA. A **Seeed Studio XIAO ESP32-S3** SDR Sentinel handles LTE cell scanning (`NoModem`, LTE is receive-only) and 40 MS/s raw-I/Q 128-pt Hann FFT 2.4 GHz sweeps over a shared CRC-16 UART link (`sentinel_proto.{h,c}`). On 2.4 GHz the S3 can transmit when the posture and the switch allow it; `sentinel_s3/ism_tx_only.cmake` checks that no LTE transmit code is linked.
+- **Testable pure-C cores:** host-tested pure-C modules (`-Wall -Wextra -Werror -std=c11`) decouple detection, protocol parsing, and arbitration logic from FreeRTOS and ESP-IDF.
 - **Multi-chip readiness:** `main/hw_caps.h` centralizes compile-time and runtime capability gating across `esp32`, `esp32s3`, `esp32c3`, `esp32c6`, and `esp32c5`.
-- **Swarm transport:** Authenticated, anti-replay ESP-NOW framing (`SPL4`, truncated HMAC-SHA256 + `(boot_id, seq)`) is already live in `main/swarm.h`.
+- **Swarm transport:** Authenticated, anti-replay ESP-NOW framing (`SPL5`, truncated HMAC-SHA256 + `(boot_id, seq)`) is already live in `main/swarm.h`.
 
-Because of that groundwork, several high-value features are **half-wired already**:
-- `SENT_MSG_CFO`, `sentinel_uart.c`, `detector_report_cfo()`, and `dc_ingest_cfo()` exist on the C6—only the S3 emitter is missing.
-- `AETHER_HAS_WIFI_5G` is already defined for `esp32c5` in `main/hw_caps.h`.
+Some groundwork for further features exists:
+- `AETHER_HAS_WIFI_5G` is already defined for `esp32c5` in `main/hw_caps.h`. That chip is not built or checked.
 - `drone_detect.h` already models `lat_e7`, `lon_e7`, `alt_m`, and 5.8 GHz VTX hits.
-- `CMD,ALERT,<msg>` and `CMD,SAFE` already cross the UART from C6 to S3, but S3 currently only logs them.
-- `lte_guard.c` already tracks serving-cell handovers for zero-GPS macro-movement hints.
+
+This is a roadmap. Entries marked `[x] Implemented` keep their original plan text, so not every detail in them was built, and nothing was run on hardware. What the firmware does is described in the [README](README.md) and [docs/limits.md](docs/limits.md).
 
 ---
 
@@ -26,16 +25,16 @@ Because of that groundwork, several high-value features are **half-wired already
 ### 2.1 Complete PHY Carrier Frequency Offset (CFO) RF Fingerprinting — `[x] Implemented`
 - **Impact:** Very High | **Effort:** Medium–High
 - **Existing hooks:**
-  - `SENT_MSG_CFO` in [`main/sentinel_proto.h`](main/sentinel_proto.h#L29-L72)
-  - `detector_report_cfo()` in [`main/detector.h`](main/detector.h#L32)
-  - `dc_ingest_cfo()` and `dc_dev_t.cfo_hz` in [`main/detect_core.h`](main/detect_core.h#L45-L46) and [`main/detect_core.c`](main/detect_core.c#L367-L385)
-  - RX dispatch in [`main/sentinel_uart.c`](main/sentinel_uart.c#L176-L206)
+  - `SENT_MSG_CFO` in [`main/sentinel_proto.h`](main/sentinel_proto.h)
+  - `detector_report_cfo()` in [`main/detector.h`](main/detector.h)
+  - `dc_ingest_cfo()` and `dc_dev_t.cfo_hz` in [`main/detect_core.h`](main/detect_core.h) and [`main/detect_core.c`](main/detect_core.c)
+  - RX dispatch in [`main/sentinel_uart.c`](main/sentinel_uart.c)
 - **Why it matters:** Modern phones and commercial trackers randomize their MAC addresses aggressively, limiting pure MAC-based follower detection. Every radio's crystal oscillator produces a distinct, slowly drifting Carrier Frequency Offset (CFO) that survives MAC rotation.
-- **Approach:** Implement a BLE/Wi-Fi preamble CFO estimator on `sentinel_s3` using `esp_sdr` raw I/Q captures corrected by the already-calibrated `s_xtal_ppb` value in [`sentinel_s3/main/main.c`](sentinel_s3/main/main.c#L65-L212). Emit `$CFO,<radio>,<mac>,<cfo_hz>,<rssi>,<ch>*XXXX` frames to feed the C6's existing `dc_ingest_cfo()` correlator.
+- **Approach:** Implement a BLE/Wi-Fi preamble CFO estimator on `sentinel_s3` using `esp_sdr` raw I/Q captures corrected by the already-calibrated `s_xtal_ppb` value in [`sentinel_s3/main/main.c`](sentinel_s3/main/main.c). Emit `$CFO,<radio>,<mac>,<cfo_hz>,<rssi>,<ch>*XXXX` frames to feed the C6's existing `dc_ingest_cfo()` correlator.
 
 ### 2.2 Live Spectrum Waterfall & Real-Time UI Streaming (WebSockets / SSE) — `[x] Implemented`
 - **Impact:** High | **Effort:** Medium
-- **Existing hooks:** `$SPEC` frames in [`main/sentinel_proto.h`](main/sentinel_proto.h#L55-L63), HTTP server in [`main/maintenance.c`](main/maintenance.c), frontend in [`webui/index.html`](webui/index.html) and `webui/app.js`.
+- **Existing hooks:** `$SPEC` frames in [`main/sentinel_proto.h`](main/sentinel_proto.h), HTTP server in [`main/maintenance.c`](main/maintenance.c), frontend in [`webui/index.html`](webui/index.html) and `webui/app.js`.
 - **Why it matters:** Polling REST endpoints wastes airtime on a single-radio SoftAP and makes fast-changing RF events (FHSS RC links, analog FPV bursts, intermittent jamming) hard to see.
 - **Approach:** Add a lightweight Server-Sent Events (SSE) or WebSocket endpoint in `maintenance.c` to push:
   - Rolling 2.4 GHz waterfall spectrogram rows directly from `$SPEC` bursts
@@ -45,8 +44,8 @@ Because of that groundwork, several high-value features are **half-wired already
 ### 2.3 Browser-Assisted Clock Sync, Offline Drone/Cell Mapping & Tactical Exports — `[x] Implemented`
 - **Impact:** High | **Effort:** Medium
 - **Existing hooks:**
-  - `evlog_entry_t` (`boot`, `uptime_min`) in [`main/event_log.h`](main/event_log.h#L25-L37)
-  - `drone_rec_t` (`lat_e7`, `lon_e7`, `alt_m`) in [`main/drone_detect.h`](main/drone_detect.h#L31-L43)
+  - `evlog_entry_t` (`boot`, `uptime_min`) in [`main/event_log.h`](main/event_log.h)
+  - `drone_rec_t` (`lat_e7`, `lon_e7`, `alt_m`) in [`main/drone_detect.h`](main/drone_detect.h)
   - LTE cell records in [`main/lte_guard.c`](main/lte_guard.c)
 - **Why it matters:** Aether has no onboard RTC or GPS, so forensic events are currently stamped only as `(boot, uptime_min)` and decoded ASTM F3411 drone coordinates have nowhere to render spatially.
 - **Approach:**
@@ -57,9 +56,9 @@ Because of that groundwork, several high-value features are **half-wired already
 ### 2.4 Persistent LTE Baseline & Regional Band Profiles — `[x] Implemented`
 - **Impact:** High | **Effort:** Low–Medium
 - **Existing hooks:**
-  - Hardcoded `s_eu_lte_ranges` in [`sentinel_s3/main/main.c`](sentinel_s3/main/main.c#L51-L56)
-  - `lte_begin_safe()` and handover tracking in [`main/lte_guard.c`](main/lte_guard.c#L16-L160)
-  - `CMD,SAFE` handler in [`sentinel_s3/main/main.c`](sentinel_s3/main/main.c#L240-L241)
+  - Hardcoded `s_eu_lte_ranges` in [`sentinel_s3/main/main.c`](sentinel_s3/main/main.c)
+  - `lte_begin_safe()` and handover tracking in [`main/lte_guard.c`](main/lte_guard.c)
+  - `CMD,SAFE` handler in [`sentinel_s3/main/main.c`](sentinel_s3/main/main.c)
 - **Why it matters:** Hardcoding EU bands (`B3`/`B1`/`B7`) limits portability outside Europe, and losing learned cell baselines on reboot causes false positives until a new safe window completes.
 - **Approach:**
   - Store selectable regional band plans (EU, NA, APAC, custom kHz ranges) in NVS and push them from C6 to S3 over `$CMD`.
@@ -72,7 +71,7 @@ Because of that groundwork, several high-value features are **half-wired already
 
 ### 3.1 ESP32-C5 5 GHz Primary Node
 - **Impact:** High | **Effort:** Medium
-- **Existing hooks:** `AETHER_HAS_WIFI_5G` in [`main/hw_caps.h`](main/hw_caps.h#L19-L25) and CI matrix target `esp32c5` in [`.github/workflows/ci.yml`](.github/workflows/ci.yml#L23).
+- **Existing hooks:** `AETHER_HAS_WIFI_5G` in [`main/hw_caps.h`](main/hw_caps.h).
 - **Capabilities unlocked:**
   - 5 GHz Wi-Fi beacon/NAN RemoteID monitoring
   - 5 GHz Evil-Twin, downgrade, and deauth/disassoc flood detection
@@ -80,7 +79,7 @@ Because of that groundwork, several high-value features are **half-wired already
 
 ### 3.2 5.8 GHz FPV VTX Scanner (RX5808 over SPI)
 - **Impact:** High | **Effort:** Low–Medium
-- **Existing hooks:** `drone_ingest_vtx()` and 5.8 GHz comment in [`main/drone_detect.h`](main/drone_detect.h#L7-L65).
+- **Existing hooks:** `drone_ingest_vtx()` and 5.8 GHz comment in [`main/drone_detect.h`](main/drone_detect.h).
 - **Capabilities unlocked:** Most modern analog and many digital FPV drones transmit video in 5.8 GHz (`5645–5945 MHz`), which neither the C6 nor the S3 SDR can tune directly. Adding an inexpensive SPI-modded **RX5808** module on `sentinel_s3` enables fast RSSI sweeps across standard Raceband/Fatshark/Band-A–E channels and feeds real 5.8 GHz VTX alerts directly into `drone_ingest_vtx()`.
 
 ### 3.3 Sub-GHz (433 / 868 / 915 MHz) Expansion (CC1101 / SX1262)
@@ -91,10 +90,10 @@ Because of that groundwork, several high-value features are **half-wired already
   - **TPMS (Tire Pressure Monitoring System)** vehicle-ID follower detection
   - Industrial ISM band jamming detection
 
-### 3.4 True Out-of-Band Alert Relay on `sentinel_s3`
+### 3.4 Out-of-Band Alert Relay
 - **Impact:** High | **Effort:** Medium
-- **Existing hooks:** `remote_alert.c` fallback to `sentinel_relay_alert()` ([`main/remote_alert.c`](main/remote_alert.c#L59-L61)) and `CMD,ALERT,<msg>` in [`sentinel_s3/main/main.c`](sentinel_s3/main/main.c#L242-L244) (currently `ESP_LOGW`-only).
-- **Capabilities unlocked:** When Wi-Fi STA has no upstream internet—or is actively jammed—webhook alerts fail. Turning `CMD,ALERT` into a real out-of-band relay via **LoRa / Meshtastic (SX1262)** or a **BLE GATT notification** to a paired phone makes alerting resilient under hostile RF conditions.
+- **Existing hooks:** alerts go out over a home Wi-Fi or phone hotspot (`main/remote_alert.c`) and to a paired phone over Bluetooth (`main/ble_companion.c`). The old UART relay through the S3 had no receiver and was removed.
+- **Capabilities unlocked:** Both paths are on 2.4 GHz, so a jammer can stop both. A **LoRa / Meshtastic (SX1262)** module would be a path on another band.
 
 ---
 
@@ -126,7 +125,7 @@ Because of that groundwork, several high-value features are **half-wired already
 
 ### 4.4 Deep Forensic Storage & PCAPng Capture — `[x] Implemented`
 - **Impact:** Medium–High | **Effort:** Medium
-- **Existing hooks:** 32-entry NVS ring buffer in [`main/event_log.h`](main/event_log.h#L9) and `ui` partition in [`partitions.csv`](partitions.csv#L8).
+- **Existing hooks:** 32-entry NVS ring buffer in [`main/event_log.h`](main/event_log.h) and `ui` partition in [`partitions.csv`](partitions.csv).
 - **Enhancements:**
   - Mirror structured events as **JSONL** files on LittleFS (or an optional **microSD** slot on the XIAO S3/carrier board) with automatic rotation.
   - Capture rolling **PCAPng** evidence snippets (management frames with radiotap RSSI/channel headers) triggered automatically on RemoteID, Evil-Twin, or deauth alerts for later inspection in Wireshark.
@@ -136,7 +135,7 @@ Because of that groundwork, several high-value features are **half-wired already
 ## 5. Tier 4 — Pocket Ergonomics, Companion UX & Field Ops
 
 - **Eyes-Free Hardware UX:** Small I2C OLED/e-ink display for posture, threat count, battery, and Sentinel link health; distinct piezo/haptic pulse patterns for follower vs. jam vs. drone alerts; battery fuel-gauge telemetry.
-- **BLE GATT Companion Protocol — `[x] Implemented`:** Minimal NimBLE GATT service (`main/ble_companion.{h,c}`) for silent phone status reads and posture switching (`0..3`) without enabling the Wi-Fi SoftAP.
+- **BLE GATT Companion Protocol — `[x] Implemented`:** NimBLE GATT service (`main/ble_companion.{h,c}`) for phone status reads, alert notifications and posture switching (`0..3`) without enabling the Wi-Fi SoftAP. Off by default. It transmits while on. Its pairing security has had no independent review.
 - **Low-Power Unattended Sentry Mode — `[x] Implemented`:** Idle `WIFI_PS_MAX_MODEM` + 250 ms polling when `sentry_mode` is enabled with no active alerts or Web UI.
 
 ---
@@ -147,4 +146,4 @@ Because of that groundwork, several high-value features are **half-wired already
 |---|---|---|---|---|
 | **Phase 1 — Quick Wins & Existing Hooks** | Browser clock sync + KML/GeoJSON/CSV export; Persistent LTE baselines & regional band plans; SSE/WebSocket live `$SPEC` waterfall | `main/maintenance.c`, `main/lte_guard.c`, `sentinel_s3/main/main.c`, `webui/*` | Low–Medium | Uses data already decoded on-device with zero new hardware. |
 | **Phase 2 — Deeper RF Intelligence** | S3 CFO emitter → C6 correlator; Advanced Wi-Fi attacks (downgrade/Karma/targeted deauth); FMDN/DULT tracker expansion; Rolling JSONL/PCAPng evidence | `sentinel_s3/`, `main/detect_core.c`, `main/tech_sensor.c`, `main/tracker_id.c`, `main/event_log.h` | Medium–High | Directly defeats MAC randomization and deepens forensic value. |
-| **Phase 3 — Spectrum & Mesh Expansion** | 5.8 GHz RX5808 VTX scanner; Out-of-band LoRa/BLE alert relay on `CMD,ALERT`; Swarm v2 (`SPL5`); ESP32-C5 5 GHz node; Sub-GHz CC1101/SX1262; Low-power sentry mode | `main/swarm.h`, `main/hw_caps.h`, `sentinel_s3/` + add-on RF modules | Medium–High | Turns Aether into a full-spectrum, multi-node field platform. |
+| **Phase 3 — Spectrum & Mesh Expansion** | 5.8 GHz RX5808 VTX scanner; Out-of-band LoRa alert relay; Swarm v2 (`SPL5`); ESP32-C5 5 GHz node; Sub-GHz CC1101/SX1262; Low-power sentry mode | `main/swarm.h`, `main/hw_caps.h`, `sentinel_s3/` + add-on RF modules | Medium–High | Turns Aether into a full-spectrum, multi-node field platform. |
