@@ -21,14 +21,14 @@ typedef struct {
     uint8_t  mode;         // find_mode_t
     uint8_t  radio;        // dc_radio_t
     uint8_t  id[6];        // in frame order
-    uint8_t  channel;      // Wi-Fi: where it was heard last, 0 not yet
+    uint8_t  channel;      // Wi-Fi: where it was heard last, first the one asked with; 0 not known
     bool     heard;
     int16_t  level_x16;    // smoothed dBm
     int8_t   best;
     uint32_t last_ms;      // heard last; the start while it was not heard yet
 } find_t;
 
-void find_ask(find_t *f, uint8_t radio, const uint8_t id[6]);
+void find_ask(find_t *f, uint8_t radio, const uint8_t id[6], uint8_t channel);   // Wi-Fi: 0 not known
 void find_go(find_t *f, uint32_t now_ms);    // the page was closed: starts what was asked for
 void find_stop(find_t *f);                   // the page was opened
 void find_heard(find_t *f, uint8_t radio, const uint8_t id[6], int8_t rssi, uint8_t channel, uint32_t now_ms);

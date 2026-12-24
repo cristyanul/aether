@@ -19,6 +19,8 @@ idf_component_register(
         "place_core.c"
         "find_core.c"
         "finder.c"
+        "near_core.c"
+        "nearby.c"
         "ring_core.c"
         "ring_tag.c"
         "detector.c"

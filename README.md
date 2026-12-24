@@ -141,12 +141,14 @@ The LTE scanner covers three frequency bands for the region you choose (Europe, 
 
 ## Find it and make it ring
 
-Tap a device on the "Threat Radar".
+Tap a device on the "Threat Radar", or pick any device under "Around you".
 
 - **Find it.** Press "Find it" and close the page. The light on Aether flashes white, faster the stronger the signal. Dim violet means that it is not heard right now. Walk slowly and turn around: your body blocks the signal. Sensing goes on. Press BOOT to end; a search also ends 15 minutes after the device was last heard. Recording devices have the same button.
 - **Make it ring.** Only for a tag of Apple's or Google's network that is away from its owner. Aether connects to it once the page is closed and asks it to play its sound. The page says how it went when you open it again. **Whoever put the tag there may hear it too. If you do not feel safe, go to a public place or to the police first.** Aether transmits for this, also in Silent Sensor. Samsung and Tile tags are not supported.
 
-Neither was tried with a real tag.
+**"Around you"** lists what Aether heard in the minutes before you opened the page, for example the router or a Wi-Fi camera in a hotel room. Access points come first, by signal. Then come the other devices, those that sent most first, so a camera that is streaming is near the top. Leave the page closed for a few minutes in the room, then open it. A camera can also be an access point itself. Not being on the list does not mean that there is no camera (see [docs/limits.md](docs/limits.md)). The list is only kept in memory.
+
+Neither was tried with a real tag, and "Around you" was not tried on hardware.
 
 ---
 

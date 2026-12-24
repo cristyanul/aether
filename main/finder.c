@@ -12,8 +12,8 @@ static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 // would end the search.
 #define LOCKED(...) do { portENTER_CRITICAL(&s_mux); __VA_ARGS__; portEXIT_CRITICAL(&s_mux); } while (0)
 
-void finder_ask(uint8_t radio, const uint8_t id[6]) { LOCKED(find_ask(&s_find, radio, id)); }
-void finder_cancel(void)                            { LOCKED(s_find = (find_t){ 0 }); }
+void finder_ask(uint8_t radio, const uint8_t id[6], uint8_t channel) { LOCKED(find_ask(&s_find, radio, id, channel)); }
+void finder_cancel(void) { LOCKED(s_find = (find_t){ 0 }); }
 
 void finder_page(bool open)
 {

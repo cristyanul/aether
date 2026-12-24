@@ -8,6 +8,7 @@
 #include "sentinel_uart.h"
 #include "world_sensor.h"
 #include "finder.h"
+#include "nearby.h"
 #include "esp_log.h"
 #include "host/ble_gap.h"
 #include "host/ble_hs.h"
@@ -70,6 +71,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     }
 
     finder_heard(DC_RADIO_BLE, mac, rssi, 37);
+    nearby_ble(mac, rssi, data, len);
     if (!config_get()->detect_enabled) return 0;  // detection toggled off — drop
 
     dc_sighting_t s = {0};

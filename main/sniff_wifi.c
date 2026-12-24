@@ -7,6 +7,7 @@
 #include "drone_detect.h"
 #include "world_sensor.h"
 #include "finder.h"
+#include "nearby.h"
 #include "esp_wifi.h"
 #include "esp_log.h"
 #include <string.h>
@@ -24,10 +25,14 @@ static volatile uint8_t  s_last_ch;     // last channel a frame arrived on
 
 static void rx_cb(void *buf, wifi_promiscuous_pkt_type_t type)
 {
-    if (type != WIFI_PKT_MGMT) return;
+    if (type != WIFI_PKT_MGMT && type != WIFI_PKT_DATA) return;
     const wifi_promiscuous_pkt_t *p = (const wifi_promiscuous_pkt_t *)buf;
     if (p->rx_ctrl.sig_len < 24) return;   // shorter than a full 802.11 MGMT header — malformed
     const uint8_t *f = p->payload;
+    finder_heard(DC_RADIO_WIFI, &f[10], p->rx_ctrl.rssi, p->rx_ctrl.channel);
+    nearby_wifi(f, p->rx_ctrl.sig_len, p->rx_ctrl.rssi, p->rx_ctrl.channel);
+    // Data frames tell who is around, no more: everything below judges and counts management frames.
+    if (type == WIFI_PKT_DATA) return;
     // Jam-sensing health stats — for ALL mgmt frames, independent of follower detection.
     // Runs before the detect_enabled gate so the jam detector keeps sensing the Wi-Fi
     // band even when follower detection is toggled off. Beacons (0x80) counted too.
@@ -44,8 +49,6 @@ static void rx_cb(void *buf, wifi_promiscuous_pkt_type_t type)
         }
         pcap_capture_push(f, (uint16_t)(p->rx_ctrl.sig_len > 256 ? 256 : p->rx_ctrl.sig_len));
     }
-
-    finder_heard(DC_RADIO_WIFI, &f[10], p->rx_ctrl.rssi, p->rx_ctrl.channel);
 
     // A camera that has joined a network sends no beacons, but now and then another management frame.
     if (f[0] != 0x80 && f[0] != 0x50) world_sensor_on_wifi_sender(&f[10], p->rx_ctrl.rssi);
@@ -111,7 +114,10 @@ void sniff_wifi_drain_health(jam_wifi_sample_t *out)
 
 void sniff_wifi_start(void)
 {
-    wifi_promiscuous_filter_t filt = { .filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT };
+    // Data frames too: a camera that has joined a network sends little else.
+    wifi_promiscuous_filter_t filt = {
+        .filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA,
+    };
     esp_wifi_set_promiscuous_filter(&filt);
     esp_wifi_set_promiscuous_rx_cb(rx_cb);
     esp_wifi_set_promiscuous(true);

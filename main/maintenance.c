@@ -47,6 +47,7 @@
 #include "wifi_uplink.h"
 #include "walk_store.h"
 #include "finder.h"
+#include "nearby.h"
 #include "ring_tag.h"
 
 static const char *TAG = "aether-maint";
@@ -706,6 +707,40 @@ static esp_err_t api_threats_get(httpd_req_t *req) {
     return httpd_resp_sendstr(req, buf);
 }
 
+static void hex(char *out, const uint8_t *b, size_t n) {
+    for (size_t i = 0; i < n; i++) sprintf(out + 2 * i, "%02x", b[i]);
+    out[2 * n] = '\0';
+}
+
+// What was heard around before the page was opened. Names are any bytes from the air, so they go out as hex.
+static esp_err_t api_near_get(httpd_req_t *req) {
+    httpd_resp_set_type(req, "application/json");
+    int o = snprintf(s_resp, sizeof(s_resp), "{\"devices\":[");
+    bool first = true;
+    for (int i = 0; i < NEAR_MAX; i++) {
+        near_dev_t d;
+        uint32_t age_s;
+        if (!nearby_get(i, &d, &age_s)) continue;
+        if (o > (int)sizeof(s_resp) - 256) {   // room for one entry + "]}"
+            if (httpd_resp_send_chunk(req, s_resp, o) != ESP_OK) return ESP_FAIL;
+            o = 0;
+        }
+        char id[13], net[13], name[2 * sizeof(d.name) + 1];
+        hex(id, d.id, 6);
+        hex(net, d.net, 6);
+        hex(name, d.name, d.name_len);
+        o += snprintf(s_resp + o, sizeof(s_resp) - o,
+            "%s{\"id\":\"%s\",\"radio\":\"%s\",\"ap\":%d,\"net\":\"%s\",\"name\":\"%s\","
+            "\"rssi\":%d,\"bytes\":%lu,\"age_s\":%lu}",
+            first ? "" : ",", id, d.kind == NEAR_BLE ? "ble" : "wifi", d.kind == NEAR_AP, net, name,
+            d.rssi, (unsigned long)d.bytes, (unsigned long)age_s);
+        first = false;
+    }
+    o += snprintf(s_resp + o, sizeof(s_resp) - o, "]}");
+    if (httpd_resp_send_chunk(req, s_resp, o) != ESP_OK) return ESP_FAIL;
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
 static bool json_id(const cJSON *root, uint8_t id[6]) {
     const cJSON *it = cJSON_IsObject(root) ? cJSON_GetObjectItemCaseSensitive(root, "id") : NULL;
     if (!cJSON_IsString(it) || !it->valuestring || strlen(it->valuestring) != 12) return false;
@@ -746,7 +781,7 @@ static esp_err_t api_find_post(httpd_req_t *req) {
     httpd_resp_set_status(req, "409 Conflict");
     return httpd_resp_sendstr(req, "{\"status\":\"This board has no status light to show the way with.\"}");
 #else
-    finder_ask(wifi ? DC_RADIO_WIFI : DC_RADIO_BLE, id);
+    finder_ask(wifi ? DC_RADIO_WIFI : DC_RADIO_BLE, id, wifi ? nearby_channel(id) : 0);
     return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
 #endif
 }
@@ -1342,7 +1377,7 @@ static void http_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.lru_purge_enable = true;
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 32; // default is 8; we register 29 and want headroom
+    cfg.max_uri_handlers = 36; // default is 8; we register 32 and want headroom
     cfg.send_wait_timeout = 10;
     cfg.recv_wait_timeout = 10;
     if (httpd_start(&srv, &cfg) != ESP_OK) {
@@ -1364,6 +1399,7 @@ static void http_start(void)
         { .uri = "/api/ota",    .method = HTTP_POST, .handler = api_ota_post },
         { .uri = "/api/threats", .method = HTTP_GET,  .handler = api_threats_get },
         { .uri = "/api/allow",   .method = HTTP_POST, .handler = api_allow_post },
+        { .uri = "/api/near",    .method = HTTP_GET,  .handler = api_near_get },
         { .uri = "/api/find",    .method = HTTP_POST, .handler = api_find_post },
         { .uri = "/api/ring",    .method = HTTP_POST, .handler = api_ring_post },
         { .uri = "/api/safe",    .method = HTTP_POST, .handler = api_safe_post },
