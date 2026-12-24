@@ -10,6 +10,13 @@ const drone = { src: LABEL, label: LABEL, rssi: -60, freq: 2437, has_loc: true, 
 const api = {
     '/api/world': { summary: {}, drones: [drone, { ...drone, label: '=1+1' }],
         recorders: [{ what: LABEL, maker: LABEL, sure: LABEL, rssi: -50, age_s: 70 }] },
+    '/api/near': { devices: [
+        { id: 'aabbccddee01', radio: 'wifi', net: 'aabbccddeeff', name: '', rssi: -50, bytes: 2048, age_s: 4 },
+        { id: 'aabbccddee02', radio: 'ble', net: '000000000000', name: Buffer.from(LABEL).toString('hex'), rssi: -40, bytes: 90, age_s: 5 },
+        { id: 'aabbccddee03', radio: 'wifi', net: '000000000000', name: '', rssi: -70, bytes: 900000, age_s: 6 },
+        { id: 'aabbccddeefe', radio: 'wifi', ap: 1, net: '000000000000', name: 'fffe00c328', rssi: -80, bytes: 9, age_s: 7 },
+        { id: 'aabbccddeeff', radio: 'wifi', ap: 1, net: '000000000000', name: Buffer.from(LABEL).toString('hex'), rssi: -60, bytes: 9, age_s: 8 },
+    ] },
     '/api/events': { log: [
         { kind: 'rogue_ap', boot: 1, uptime_min: 2, ch: 6, rssi: -40, ssid: LABEL },
         { kind: 'drone', boot: 1, uptime_min: 2, src: LABEL, rssi: -40, freq: 2437 },
@@ -28,6 +35,7 @@ const element = () => ({ innerHTML: '', textContent: '', style: {}, getContext: 
 const sockets = [];
 const files = [];
 const page = vm.createContext({
+    TextDecoder,
     document: {
         addEventListener() {},
         getElementById: id => (els[id] ||= element()),
@@ -46,6 +54,7 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../webui/app.js'), 'utf8')
     assert.strictEqual(page.esc(undefined), '');
 
     await page.fetchWorld();
+    await page.fetchNear();
     await page.fetchEvents();
     await page.fetchThreatLog();
     page.renderKindAlerts([{ kind: LABEL, present: 3, baseline: 1, scenes: 2 }]);
@@ -58,11 +67,17 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../webui/app.js'), 'utf8')
     page.renderKindAlerts([{ kind: LABEL, present: 1, baseline: 1, scenes: 3, away: 1 }]);
     assert(els['kind-alerts'].innerHTML.includes('(away from its owner, stayed through 3 moves)'));
     // Case-insensitive: the blip detail writes the radio in capitals.
-    for (const id of ['drone-table', 'recorder-table', 'event-log-table', 'log-table', 'kind-alerts', 'blip-detail']) {
+    for (const id of ['near-table', 'drone-table', 'recorder-table', 'event-log-table', 'log-table', 'kind-alerts', 'blip-detail']) {
         const html = els[id].innerHTML;
         assert(/&lt;img src=x/i.test(html), id + ' did not render the label');
         assert(!/<img/i.test(html), id + ' has raw markup');
     }
+    // Access points by signal, then the others by bytes, each with its network's name.
+    const near = els['near-table'].innerHTML.split('<tr>').slice(2);
+    assert.deepStrictEqual(near.map(r => r.match(/(\d) s ago/)[1]), ['8', '7', '6', '4', '5']);
+    assert(near[1].startsWith('<td>\ufffd\ufffd\ufffd(</td><td>access point</td>'), 'a name that is not UTF-8');
+    assert(near[2].includes('<code>AA:BB:CC:DD:EE:03</code></td><td>not known</td>'));
+    assert(near[3].includes('</td><td>' + page.esc(LABEL) + '</td><td>-50</td><td>2.0</td>'));
     const events = els['event-log-table'].innerHTML;
     assert(events.includes('4 devices were flagged as followers since the last start, but stopped being flagged before'));
     assert(events.includes('7 more drone sightings were not logged (too many at once)'));

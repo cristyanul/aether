@@ -2,7 +2,7 @@
 #pragma once
 #include "find_core.h"
 
-void     finder_ask(uint8_t radio, const uint8_t id[6]);
+void     finder_ask(uint8_t radio, const uint8_t id[6], uint8_t channel);   // find_ask
 void     finder_cancel(void);
 void     finder_page(bool open);          // from the main task: closing the page starts the search, opening ends it
 void     finder_heard(uint8_t radio, const uint8_t id[6], int8_t rssi, uint8_t channel);   // from any task

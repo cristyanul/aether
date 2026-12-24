@@ -302,6 +302,11 @@
                 <div id="blip-detail" class="blip-detail" style="display:none;"></div>
                 <p id="seek-note" role="status" class="radar-caption"></p>
                 <button id="btn-seek-off" class="btn" type="button" hidden>Cancel</button>
+                <details class="trusted-box" open>
+                    <summary>Around you (<span id="near-count">0</span>)</summary>
+                    <p style="margin-top:.4rem;color:#a1a1aa;font-size:0.78rem;">What Aether heard before you opened this page; sensing is paused now. Access points first, then the devices that sent most: a streaming camera is near the top.</p>
+                    <div style="max-height:22rem;overflow:auto;"><table id="near-table" class="log-table"></table></div>
+                </details>
                 <p id="allow-note" role="status" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;min-height:1em;"></p>
                 <button id="btn-safe" class="btn" style="margin-top:1rem;">I'm safe — learn surroundings</button>
                 <p id="safe-note" style="margin-top:0.4rem;color:#a1a1aa;font-size:0.78rem;"></p>

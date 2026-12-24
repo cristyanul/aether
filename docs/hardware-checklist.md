@@ -97,6 +97,15 @@ This step needs temporary log lines, so it is for somebody who can build the fir
 - **Then:** open the page, tap the tag, "Make it ring", close the page, wait a minute, open it again. **Normal:** the tag plays, and the page says that it took the request.
 - **If not:** note the text on the page and the `aether-ring` lines of the serial log. Check that "Free Heap" is as before, that devices are still seen afterwards, and that a paired phone comes back.
 
+## 9a. Around you (with a Wi-Fi camera of your own)
+
+- **Do:** connect the camera to a 2.4 GHz network and watch its picture on a phone. Leave the page of Aether closed for 5 minutes in the same room, then open it.
+- **Look:** "Around you" on the page.
+- **Normal:** your router is among the access points, with its name. The camera is near the top of the other devices, with that network's name (compare the address with the one in the router's list) and clearly more KB than an idle device.
+- **Then:** press "Find it" at the camera, close the page and walk. **Normal:** white flashes within a few seconds, faster next to the camera. Do the same with the router.
+- **If the camera is missing or has few KB:** check that it is not on 5 GHz. Set the router to 20 MHz channel width and try again: if that helps, note it.
+- **Also check:** the picture still running, repeat step 7 (no jamming alarm), and look at the serial log for a watchdog message or a restart.
+
 ## 10. Alerts over Wi-Fi (if you use them)
 
 - **Do:** fill in the webhook, network name and password, save, press "Send test alert", close the page.

@@ -42,6 +42,7 @@ run tracker test/tracker_id_test.c   main/tracker_id.c
 run detect  -O2 test/detect_core_test.c  main/detect_core.c main/sentinel_proto.c
 run place   test/place_core_test.c   main/place_core.c
 run find    test/find_core_test.c    main/find_core.c
+run near    test/near_core_test.c    main/near_core.c main/alert_core.c main/jam_core.c
 run ring    test/ring_core_test.c    main/ring_core.c
 run jam     -O2 test/jam_core_test.c main/jam_core.c   # hours of simulated air
 run evlog   test/event_log_test.c    main/event_log.c main/recorder_id.c main/drone_detect.c main/sentinel_proto.c

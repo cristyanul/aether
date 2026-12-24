@@ -1,9 +1,9 @@
 #include "find_core.h"
 #include <string.h>
 
-void find_ask(find_t *f, uint8_t radio, const uint8_t id[6])
+void find_ask(find_t *f, uint8_t radio, const uint8_t id[6], uint8_t channel)
 {
-    *f = (find_t){ .mode = FIND_ASKED, .radio = radio };
+    *f = (find_t){ .mode = FIND_ASKED, .radio = radio, .channel = channel };
     memcpy(f->id, id, 6);
 }
 

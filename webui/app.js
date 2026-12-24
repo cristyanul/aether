@@ -225,6 +225,7 @@ document.addEventListener('DOMContentLoaded', () => {
             await fetchWorld();
             if (tick % 2 === 0) await fetchSentinel();
             if (tick % 3 === 0) {
+                await fetchNear();
                 await fetchEvents();
                 await fetchThreatLog();
                 await fetchJamLog();
@@ -651,6 +652,34 @@ function findButton(id, radio) {
     b.textContent = 'Find it';
     b.onclick = () => askSeek('/api/find', { id: id, radio: radio });
     return b;
+}
+// What was heard before the page was opened: access points by signal, then the rest by how much they sent, so
+// that a streaming camera comes first.
+async function fetchNear() {
+    try {
+        const res = await fetch('/api/near');
+        const devices = (await res.json()).devices || [];
+        // Names are any bytes from the air, so they come as hex.
+        const text = hex => new TextDecoder().decode(Uint8Array.from(hex.match(/../g) || [], b => parseInt(b, 16)));
+        const label = d => esc(text(d.name)).trim() || '<code>' + fmtMac(d.id) + '</code>';
+        const aps = devices.filter(d => d.ap).sort((a, b) => b.rssi - a.rssi);
+        const rows = aps.concat(devices.filter(d => !d.ap).sort((a, b) => b.bytes - a.bytes));
+        const network = d => {
+            if (d.ap) return 'access point';
+            if (d.radio === 'ble') return 'Bluetooth';
+            const ap = aps.find(a => a.id === d.net);
+            return ap ? label(ap) : /[^0]/.test(d.net) ? '<code>' + fmtMac(d.net) + '</code>' : 'not known';
+        };
+        document.getElementById('near-count').textContent = rows.length;
+        const tbl = document.getElementById('near-table');
+        tbl.innerHTML = '<tr><th>device</th><th>network</th><th>dBm</th><th>KB</th><th>heard</th><th></th></tr>' +
+            (rows.length ? '' : '<tr><td colspan="6" style="color:#a1a1aa;">None heard.</td></tr>') +
+            rows.map(d => '<tr><td>' + label(d) + '</td><td>' + network(d) + '</td><td>' + d.rssi + '</td><td>' +
+                (d.bytes / 1024).toFixed(1) + '</td><td>' + d.age_s + ' s ago</td><td></td></tr>').join('');
+        tbl.querySelectorAll('tr').forEach((tr, i) => {
+            if (i && rows[i - 1]) tr.lastElementChild.appendChild(findButton(rows[i - 1].id, rows[i - 1].radio));
+        });
+    } catch (e) { /* offline */ }
 }
 async function askSeek(url, body) {
     let said = '';

@@ -10,7 +10,7 @@ int main(void)
     find_t f = { 0 };
     find_go(&f, 0);
     assert(!find_running(&f, 0));                      // nobody asked
-    find_ask(&f, 0, id);
+    find_ask(&f, 0, id, 0);
     find_heard(&f, 0, id, -50, 37, 100);
     assert(!f.heard && !find_running(&f, 100));        // the page is still open
     find_go(&f, 1000);
@@ -40,7 +40,7 @@ int main(void)
     assert(find_running(&f, t + FIND_GIVE_UP_MS) && !find_running(&f, t + FIND_GIVE_UP_MS + 1));
     assert(f.mode == FIND_DONE && f.best == -30);
 
-    find_ask(&f, 0, id);
+    find_ask(&f, 0, id, 0);
     find_go(&f, 0);
     find_moved(&f, other);
     find_heard(&f, 0, id, -30, 37, 1);
@@ -48,8 +48,9 @@ int main(void)
     find_heard(&f, 0, other, -60, 37, 2);
     assert(f.heard && f.best == -60);
 
-    find_ask(&f, 1, id);
+    find_ask(&f, 1, id, 6);
     find_go(&f, 5);
+    assert(f.channel == 6);                            // goes straight there, before it is heard
     find_heard(&f, 1, id, -128, 11, 6);
     assert(f.channel == 11 && find_blink_ms(&f, 6) == FIND_SLOW_MS);
     find_stop(&f);

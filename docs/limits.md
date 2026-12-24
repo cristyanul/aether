@@ -97,7 +97,7 @@ In quiet air the page's "CFO listening" share should be about 25 % (39 % of 67 %
 
 - They are recognised by the maker's number in a Bluetooth advertisement or a Wi-Fi address, or by a network name. Each number was checked against the public lists (`tools/check_ids.py`). The number names the maker: it does not say that the device is recording, or that it is a camera at all. Meta's number also covers headsets.
 - Anyone can send such a number, so an alert can be faked.
-- A camera that sends nothing, or uses a radio module of another maker, is not seen. A camera that has joined a Wi-Fi network is mostly silent in the frames Aether reads. Many plate readers use ordinary modules or only the mobile network.
+- A camera that sends nothing, or uses a radio module of another maker, is not seen. A camera that has joined a Wi-Fi network is mostly silent in the frames that this recognition reads; look for it under "Around you". Many plate readers use ordinary modules or only the mobile network.
 - The page shows one line per maker, the one heard last. An alert comes once per maker, again when nothing of that maker was heard for 10 minutes.
 - Your own camera or glasses count too.
 - No such device was tested.
@@ -112,6 +112,19 @@ In quiet air the page's "CFO listening" share should be about 25 % (39 % of 67 %
 - "The tag took the request" does not prove that it was heard.
 - Aether uses a new random address for each connection. The Bluetooth scan stops for up to 15 s while it connects, and a paired phone is disconnected for about a minute.
 - A fake tag cannot pair with Aether over this link: requests to pair are ignored (reading of the code, not tried).
+
+### Around you
+
+- The C6 hears 2.4 GHz only. A device that uses only 5 GHz is not on the list.
+- A camera on a cable, one that records to a memory card, and one on the mobile network are not found. A camera that sends only when something moves may stay quiet.
+- Aether listens on one 20 MHz channel at a time and changes it all the time. The KB are a sample of what was sent, not the total. Compare them only roughly.
+- Data sent 40 MHz wide or in two streams at once cannot be decoded with this setup. A device that sends mostly this way shows fewer KB than it sent (reading of the documentation, not measured).
+- The list does not say what a device is. A laptop or a television that sends much is near the top too.
+- It has room for 48 devices, heard in the last 5 minutes. When it is full, a stronger device replaces the weakest. Somebody who sends many made-up addresses close to you can push real devices out.
+- A phone that changes its address can be listed several times. Many Bluetooth devices send their name only when asked, and Aether does not ask: they are listed by address.
+- Names come from the devices, and anyone can choose them.
+- The receiver now also takes in data frames. Whether it loses management frames because of that in a busy place, and with them some of the jam and follower detection, was not measured.
+- Nothing of this was tried on hardware.
 
 ### Cell towers
 
