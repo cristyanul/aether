@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 468" width="1280" height="468" role="img" aria-labelledby="t d" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">
+<title id="t">Aether</title>
+<desc id="d">The 2.4 GHz band from 2400 to 2484 MHz, with the Wi-Fi, Bluetooth Low Energy and 802.15.4 channels that Aether listens to.</desc>
+<style>
+.p{opacity:.45;animation:ping 8s linear infinite}
+.s{animation:sweep 8s linear infinite}
+@keyframes ping{0%{opacity:1}18%{opacity:.45}100%{opacity:.45}}
+@keyframes sweep{from{transform:translateX(0)}to{transform:translateX(1016px)}}
+@media (prefers-reduced-motion:reduce){.p{animation:none;opacity:.8}.s{display:none}}
+</style>
+<defs><linearGradient id="tail" x1="0" x2="1"><stop offset="0" stop-color="#4fe0e8" stop-opacity="0"/><stop offset="1" stop-color="#4fe0e8" stop-opacity=".16"/></linearGradient>
+<clipPath id="plot"><rect x="200" y="220" width="1016" height="200"/></clipPath></defs>
+<rect x="1" y="1" width="1278" height="466" rx="18" fill="#0b0e13" stroke="#1d2430" stroke-width="2"/>
+<g transform="translate(66 52)" fill="none" stroke="#eef2f6" stroke-width="7" stroke-linecap="square">
+<path transform="translate(0)" d="M0 80 L30 0 L60 80 M12 53 H48"/>
+<path transform="translate(98)" d="M52 0 H0 V80 H52 M0 40 H42"/>
+<path transform="translate(196)" d="M0 0 H60 M30 0 V80"/>
+<path transform="translate(294)" d="M0 0 V80 M58 0 V80 M0 40 H58"/>
+<path transform="translate(392)" d="M52 0 H0 V80 H52 M0 40 H42"/>
+<path transform="translate(490)" d="M0 80 V0 H34 C62 0 62 42 34 42 H0 M32 42 L58 80"/>
+</g>
+<text x="64.0" y="182" font-size="23" fill="#8a94a6" text-anchor="start" font-weight="400">A pocket device that listens to the radio around you</text>
+<text x="1216.0" y="80" font-size="19" fill="#eef2f6" text-anchor="end" font-weight="400">ESP32-C6 · ESP32-S3</text>
+<text x="1216.0" y="110" font-size="18" fill="#8a94a6" text-anchor="end" font-weight="400">Wi-Fi · Bluetooth LE · 802.15.4</text>
+<text x="1216.0" y="138" font-size="18" fill="#8a94a6" text-anchor="end" font-weight="400">and LTE towers</text>
+<path d="M64 208 H1216" stroke="#1d2430" stroke-width="2"/>
+<path d="M200.0 226 V420" stroke="#1d2430" stroke-width="1.5" stroke-dasharray="2 5"/>
+<text x="200.0" y="445" font-size="16" fill="#8a94a6" text-anchor="start" font-weight="400">2400</text>
+<path d="M321.0 226 V420" stroke="#1d2430" stroke-width="1" stroke-dasharray="2 5"/>
+<path d="M441.9 226 V420" stroke="#1d2430" stroke-width="1.5" stroke-dasharray="2 5"/>
+<text x="441.9" y="445" font-size="16" fill="#8a94a6" text-anchor="middle" font-weight="400">2420</text>
+<path d="M562.9 226 V420" stroke="#1d2430" stroke-width="1" stroke-dasharray="2 5"/>
+<path d="M683.8 226 V420" stroke="#1d2430" stroke-width="1.5" stroke-dasharray="2 5"/>
+<text x="683.8" y="445" font-size="16" fill="#8a94a6" text-anchor="middle" font-weight="400">2440</text>
+<path d="M804.8 226 V420" stroke="#1d2430" stroke-width="1" stroke-dasharray="2 5"/>
+<path d="M925.7 226 V420" stroke="#1d2430" stroke-width="1.5" stroke-dasharray="2 5"/>
+<text x="925.7" y="445" font-size="16" fill="#8a94a6" text-anchor="middle" font-weight="400">2460</text>
+<path d="M1046.7 226 V420" stroke="#1d2430" stroke-width="1" stroke-dasharray="2 5"/>
+<path d="M1167.6 226 V420" stroke="#1d2430" stroke-width="1.5" stroke-dasharray="2 5"/>
+<text x="1167.6" y="445" font-size="16" fill="#8a94a6" text-anchor="middle" font-weight="400">2480</text>
+<text x="64.0" y="445" font-size="16" fill="#8a94a6" text-anchor="start" font-weight="400">MHz</text>
+<path d="M200 420 H1216" stroke="#2a3544" stroke-width="2"/>
+<text x="64.0" y="268" font-size="19" fill="#eef2f6" text-anchor="start" font-weight="400">Wi-Fi</text>
+<path class="p" style="animation-delay:0.10s" d="M212.1 292 C234.1 292 226.1 236 262.1 236 H428.2 C464.2 236 456.2 292 478.2 292 Z" fill="#1b3140" stroke="#4fe0e8" stroke-width="1.5"/>
+<text x="345.1" y="270" font-size="17" fill="#eef2f6" text-anchor="middle" font-weight="400">ch 1</text>
+<path class="p" style="animation-delay:2.48s" d="M514.5 292 C536.5 292 528.5 236 564.5 236 H730.6 C766.6 236 758.6 292 780.6 292 Z" fill="#1b3140" stroke="#4fe0e8" stroke-width="1.5"/>
+<text x="647.5" y="270" font-size="17" fill="#eef2f6" text-anchor="middle" font-weight="400">ch 6</text>
+<path class="p" style="animation-delay:4.86s" d="M816.9 292 C838.9 292 830.9 236 866.9 236 H1033.0 C1069.0 236 1061.0 292 1083.0 292 Z" fill="#1b3140" stroke="#4fe0e8" stroke-width="1.5"/>
+<text x="949.9" y="270" font-size="17" fill="#eef2f6" text-anchor="middle" font-weight="400">ch 11</text>
+<path d="M345.1 292 v7" stroke="#8a94a6" stroke-width="1.5"/>
+<path d="M405.6 292 v7" stroke="#8a94a6" stroke-width="1.5"/>
+<path d="M466.1 292 v7" stroke="#8a94a6" stroke-width="1.5"/>
+<path d="M526.6 292 v7" stroke="#8a94a6" stroke-width="1.5"/>
+<path d="M587.0 292 v7" stroke="#8a94a6" stroke-width="1.5"/>
+<path d="M647.5 292 v7" stroke="#8a94a6" stroke-width="1.5"/>
+<path d="M708.0 292 v7" stroke="#8a94a6" stroke-width="1.5"/>
+<path d="M768.5 292 v7" stroke="#8a94a6" stroke-width="1.5"/>
+<path d="M829.0 292 v7" stroke="#8a94a6" stroke-width="1.5"/>
+<path d="M889.4 292 v7" stroke="#8a94a6" stroke-width="1.5"/>
+<path d="M949.9 292 v7" stroke="#8a94a6" stroke-width="1.5"/>
+<path d="M1010.4 292 v7" stroke="#8a94a6" stroke-width="1.5"/>
+<path d="M1070.9 292 v7" stroke="#8a94a6" stroke-width="1.5"/>
+<text x="64.0" y="340" font-size="19" fill="#eef2f6" text-anchor="start" font-weight="400">BLE</text>
+<rect class="p" style="animation-delay:0.19s" x="217.2" y="317" width="14" height="35" rx="3" fill="#4fe0e8"/>
+<text x="224.2" y="311" font-size="14" fill="#4fe0e8" text-anchor="middle" font-weight="400">37</text>
+<rect class="p" style="animation-delay:0.38s" x="241.4" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:0.57s" x="265.6" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:0.76s" x="289.8" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:0.95s" x="314.0" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:1.14s" x="338.1" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:1.33s" x="362.3" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:1.52s" x="386.5" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:1.71s" x="410.7" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:1.90s" x="434.9" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:2.10s" x="459.1" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:2.29s" x="483.3" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:2.48s" x="507.5" y="317" width="14" height="35" rx="3" fill="#4fe0e8"/>
+<text x="514.5" y="311" font-size="14" fill="#4fe0e8" text-anchor="middle" font-weight="400">38</text>
+<rect class="p" style="animation-delay:2.67s" x="531.7" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:2.86s" x="555.9" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:3.05s" x="580.0" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:3.24s" x="604.2" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:3.43s" x="628.4" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:3.62s" x="652.6" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:3.81s" x="676.8" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:4.00s" x="701.0" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:4.19s" x="725.2" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:4.38s" x="749.4" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:4.57s" x="773.6" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:4.76s" x="797.8" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:4.95s" x="822.0" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:5.14s" x="846.1" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:5.33s" x="870.3" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:5.52s" x="894.5" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:5.71s" x="918.7" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:5.90s" x="942.9" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:6.10s" x="967.1" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:6.29s" x="991.3" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:6.48s" x="1015.5" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:6.67s" x="1039.7" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:6.86s" x="1063.9" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:7.05s" x="1088.0" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:7.24s" x="1112.2" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:7.43s" x="1136.4" y="326" width="14" height="26" rx="3" fill="#7b8aa0"/>
+<rect class="p" style="animation-delay:7.62s" x="1160.6" y="317" width="14" height="35" rx="3" fill="#4fe0e8"/>
+<text x="1167.6" y="311" font-size="14" fill="#4fe0e8" text-anchor="middle" font-weight="400">39</text>
+<text x="64.0" y="397" font-size="19" fill="#eef2f6" text-anchor="start" font-weight="400">802.15.4</text>
+<rect class="p" style="animation-delay:0.48s" x="248.5" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="260.5" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">11</text>
+<rect class="p" style="animation-delay:0.95s" x="309.0" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="321.0" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">12</text>
+<rect class="p" style="animation-delay:1.43s" x="369.4" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="381.4" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">13</text>
+<rect class="p" style="animation-delay:1.90s" x="429.9" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="441.9" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">14</text>
+<rect class="p" style="animation-delay:2.38s" x="490.4" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="502.4" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">15</text>
+<rect class="p" style="animation-delay:2.86s" x="550.9" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="562.9" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">16</text>
+<rect class="p" style="animation-delay:3.33s" x="611.3" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="623.3" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">17</text>
+<rect class="p" style="animation-delay:3.81s" x="671.8" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="683.8" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">18</text>
+<rect class="p" style="animation-delay:4.29s" x="732.3" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="744.3" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">19</text>
+<rect class="p" style="animation-delay:4.76s" x="792.8" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="804.8" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">20</text>
+<rect class="p" style="animation-delay:5.24s" x="853.2" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="865.2" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">21</text>
+<rect class="p" style="animation-delay:5.71s" x="913.7" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="925.7" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">22</text>
+<rect class="p" style="animation-delay:6.19s" x="974.2" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="986.2" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">23</text>
+<rect class="p" style="animation-delay:6.67s" x="1034.7" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="1046.7" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">24</text>
+<rect class="p" style="animation-delay:7.14s" x="1095.1" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="1107.1" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">25</text>
+<rect class="p" style="animation-delay:7.62s" x="1155.6" y="376" width="24" height="30" rx="4" fill="#16202c" stroke="#7b8aa0" stroke-width="1.5"/>
+<text x="1167.6" y="396" font-size="14" fill="#eef2f6" text-anchor="middle" font-weight="400">26</text>
+<g clip-path="url(#plot)"><g class="s"><rect x="110" y="222" width="90" height="198" fill="url(#tail)"/><path d="M200 222 V420" stroke="#4fe0e8" stroke-width="2"/></g></g>
+</svg>

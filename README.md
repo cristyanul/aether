@@ -1,12 +1,43 @@
-# Aether
+<h1 align="center">
+  <img src="docs/assets/banner.svg" width="100%" alt="Aether, a pocket device that listens to the radio around you: the 2.4 GHz band with its Wi-Fi, Bluetooth Low Energy and 802.15.4 channels">
+</h1>
+
+<p align="center">
+  <a href="#build-and-flash">Build</a> ·
+  <a href="#first-use">First use</a> ·
+  <a href="#what-it-does">What it does</a> ·
+  <a href="#find-it-and-make-it-ring">Find it</a> ·
+  <a href="#what-it-does-not-see">What it misses</a> ·
+  <a href="docs/limits.md">The numbers</a>
+</p>
 
 Aether is a pocket device that listens to the radio around you. It tries to notice when a phone or a tracking tag stays with you, when a drone or an odd cell tower shows up, and when something is jamming the radio. It can also send out fake devices (decoys), so that you are harder to single out. Decoys are off until you turn them on.
 
+> [!WARNING]
 > **This version has not run on hardware yet.** The programs that make the decisions are tested on a computer. Both firmware images build. Nothing in this version was measured on the boards. Treat every number as an estimate, and start with [What to test first](#what-to-test-first).
 
 Aether is a helper, not a guarantee. A quiet device does not mean that nobody is following you. Read [the limits](docs/limits.md) before you rely on it.
 
----
+## Ask it
+
+| You wonder | Aether listens for |
+|:--|:--|
+| *Is something following me?* | Bluetooth devices, phones searching for Wi-Fi and tracking tags that stay with you |
+| *Is that cell tower what it claims?* | LTE towers that are too strong, out of place or travelling with you (needs the S3) |
+| *Is there a drone?* | Remote ID, DJI DroneID, and with the S3 video and control links |
+| *Is something here recording?* | Camera glasses, police cameras, plate readers, surveillance cameras |
+| *Where is that router, or that camera?* | [Every device heard around you, then the way to it](#find-it-and-make-it-ring) |
+| *Is this Wi-Fi fake? Is someone jamming?* | Copied network names, and a loud band where Wi-Fi stops arriving |
+
+Each answer is a clue, not a verdict. [What it does](#what-it-does) says how each one works.
+
+## The page
+
+<p align="center">
+  <img src="docs/assets/page.png" width="420" alt="The web page on a phone: a radar with three trusted devices and one flagged, above the Around you list with a Find it button for each device">
+</p>
+
+<p align="center"><sub>Shown with made-up data. A dot's distance from the middle is signal strength. Its angle means nothing.</sub></p>
 
 ## The two boards
 
@@ -43,9 +74,8 @@ flowchart LR
 | `GND` | `GND` |
 | `5V` | `5V` (power **only one** board over USB-C while these are connected) |
 
-> **Safety:** never plug USB-C into both boards while their `5V` pins are connected. Remove the `5V` wire first if you want both on USB at once.
-
----
+> [!CAUTION]
+> Never plug USB-C into both boards while their `5V` pins are connected. Remove the `5V` wire first if you want both on USB at once.
 
 ## Build and flash
 
@@ -92,12 +122,15 @@ python3 -m esptool --chip esp32s3 -p PORT -b 460800 \
 
 ### If you update an older Aether
 
+<details>
+<summary>What changes, and how to go back</summary>
+
 - The web page is now part of the firmware. You can update the C6 from its web page: choose `build/aether.bin` under "Firmware Update". The S3 can only be flashed over USB.
 - After the new firmware has started cleanly, it removes the old page files. An older firmware that you install on purpose afterwards has no web page. To go back, flash it over USB together with its page files.
 - Your settings are kept. Devices learned by an older version count as learned, not as trusted by you.
 - Alerts now need the name and password of a Wi-Fi network (see [Alerts](#alerts)).
 
----
+</details>
 
 ## First use
 
@@ -117,11 +150,13 @@ python3 -m esptool --chip esp32s3 -p PORT -b 460800 \
 
 While the page is open, the C6 **does not sense**. The S3 keeps scanning.
 
-Lights: breathing green is normal, blue is the web page, pulsing red and purple is an alert (follower, tower or drone), a fast red double blink is jamming. White flashes or dim violet: a search is running (see [Find it and make it ring](#find-it-and-make-it-ring)).
+<p align="center">
+  <img src="docs/assets/lights.svg" width="100%" alt="Status light. Breathing green: normal. Solid blue: the web page is open. Pulsing red and purple: an alert (follower, tower or drone). Fast red double blink: jamming. White flashes: a search is running, faster when closer. Dim violet: the searched device is not heard.">
+</p>
+
+While a search is running, see [Find it and make it ring](#find-it-and-make-it-ring).
 
 **"I'm safe"** on the page tells Aether that what is around you now is normal. Press it at home, close the page, and stay where you are. For 3 minutes, devices close to you are learned as yours. Towers are learned for as long, and longer if the S3 has not finished a scan by then (one hour at most). A device that changes its address stays trusted only until the change or a restart, unless Aether can follow it to the new one. After every start Aether also trusts close devices for 3 minutes, for that session only.
-
----
 
 ## What it does
 
@@ -137,8 +172,6 @@ Lights: breathing green is normal, blue is the web page, pulsing red and purple 
 
 The LTE scanner covers three frequency bands for the region you choose (Europe, North America or Asia-Pacific). While it knows no tower, for example on the first start or in another region, the first complete result takes about 14 minutes (simulation, not measured).
 
----
-
 ## Find it and make it ring
 
 Tap a device on the "Threat Radar", or pick any device under "Around you".
@@ -149,8 +182,6 @@ Tap a device on the "Threat Radar", or pick any device under "Around you".
 **"Around you"** lists what Aether heard in the minutes before you opened the page, for example the router or a Wi-Fi camera in a hotel room. Access points come first, by signal. Then come the other devices, those that sent most first, so a camera that is streaming is near the top. Leave the page closed for a few minutes in the room, then open it. A camera can also be an access point itself. Not being on the list does not mean that there is no camera (see [docs/limits.md](docs/limits.md)). The list is only kept in memory.
 
 Neither was tried with a real tag, and "Around you" was not tried on hardware.
-
----
 
 ## What transmits
 
@@ -176,8 +207,6 @@ With jamming detected and "Adaptive RF Coexistence" on, decoys pause.
 
 "ESP-NOW Swarm Mode" (off by default) lets several Aethers share reports and decoy identities. It transmits too, but not in Silent Sensor. Its default key is public, so set your own.
 
----
-
 ## Alerts
 
 Off by default. Aether can send alerts two ways.
@@ -185,8 +214,6 @@ Off by default. Aether can send alerts two ways.
 **To a web address (webhook).** For example a topic on ntfy.sh, or Slack or Discord. On the page, switch on "Remote alerting", enter the address, the name of your home network or phone hotspot (2.4 GHz, with a password, not hidden) and its password. Save, then "Send test alert", then close the page. Aether waits until it hears that network, joins, sends, and leaves. It does not sense Wi-Fi during that time. Use `https`. Certificate dates are not checked, because Aether has no clock. Waiting alerts are lost on a restart.
 
 **To your phone over Bluetooth (the companion).** Off by default. **The pairing security of this companion has had no independent review.** Switch on "Phone companion over Bluetooth", save, press "Pair a phone", note the PIN, and close the page. Pairing is open for 5 minutes. Use a Bluetooth app such as nRF Connect, and subscribe to the characteristic whose ID ends in `0004`. The phone can also read the status and change the posture. No phone or app was tested.
-
----
 
 ## Walk recording and replay
 
@@ -201,8 +228,6 @@ Device addresses in the file are scrambled. **The file contains cell tower numbe
 
 To report a problem, send: the "Installed version" from the page, the posture, what happened and what you expected, and the replay output **without its `LTE` lines**. Serial logs can contain the Wi-Fi password of the first start, network names, device addresses and tower numbers. Remove those before you share a log.
 
----
-
 ## What it does not see
 
 The short list. [docs/limits.md](docs/limits.md) has the numbers.
@@ -213,8 +238,6 @@ The short list. [docs/limits.md](docs/limits.md) has the numbers.
 - A device that sends nothing is invisible. So is a phone with Bluetooth off that is not searching for Wi-Fi.
 - It does not know the direction of anything.
 - It can raise false alarms: somebody on the same train, a neighbour's device while people pass by, your own second phone, a new cell tower.
-
----
 
 ## What to test first
 
@@ -230,8 +253,6 @@ Nobody has run this version on the boards. Test in this order. Each step is writ
 8. "Find it" and "Make it ring", with a tag of your own.
 9. Alerts and the phone companion, if you use them.
 
----
-
 ## Tests on a computer
 
 The detection code is plain C without any chip code, so it runs on a computer. It needs a C compiler; `node` is used for the web page test and skipped if missing.
@@ -244,9 +265,10 @@ The detection code is plain C without any chip code, so it runs on a computer. I
 
 `tools/s3_core_test.sh` runs the S3's fast signal code in an emulator (needs Docker).
 
----
-
 ## Messages between the boards
+
+<details>
+<summary>The serial protocol, message by message</summary>
 
 Defined in `main/sentinel_proto.{h,c}`, used by both. One line each, `$<text>*<CRC>`, where the CRC is a 4-digit checksum (CRC-16/CCITT-FALSE).
 
@@ -265,7 +287,7 @@ Defined in `main/sentinel_proto.{h,c}`, used by both. One line each, `$<text>*<C
 | | `CMD,SAFE` | "I'm safe" was pressed |
 | | `CMD,BISTATIC`, `CMD,SELFTEST` | the two radio tests |
 
----
+</details>
 
 ## Acknowledgments
 
